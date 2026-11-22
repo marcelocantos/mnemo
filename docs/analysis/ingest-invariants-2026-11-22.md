@@ -133,7 +133,247 @@ bound)**, **violated** (with the defect number in section 4), **gap**
 
 ## 4. Confirmed defects
 
-(pending)
+Most severe first. Each title is the desired state. "Repro" names the test
+under `docs/analysis/ingest-invariants-2026-11-22/` and its observed output
+(saved in `results/`); every repro asserts the desired state and fails on
+`61357ee`. Tests from the Codex run are marked *(Codex)*: kept after
+re-running them (section 8).
+
+### D4. A unified-search hit shows the row it names — high
+
+*Why high:* on the default MCP search path (`mnemo_search` → `UnifiedSearchOpts`, message corpus
+in the default set), every hit that comes from a compaction summary is displayed with the body,
+role, session and timestamp of an unrelated message, and a vault hit is displayed empty. Content
+from one session is presented as another session's. Compactions are produced continuously, and
+their ids (1…N) always collide with existing message ids.
+
+*Mechanism.* `SearchExcluding` appends compaction results with `MessageID` set to the compaction
+id (`store.go:5275`) and vault results with `MessageID = -docID` (`store.go:5329`). The message
+channel of `UnifiedSearchOpts` turns every result into `scored{id: int64(m.MessageID)}`
+(`search_unified.go:236`), and `hydrateHits` looks the id up in `messages` by rowid
+(`search_unified.go:446-505`), so Title/Body/Meta/TS come from message *N* while the nested
+`Message` still says compaction. `enrichWithSegments` attaches message *N*'s topic span too. The
+MCP renderer prints Title, Meta and Body (`internal/tools/search_unified.go:88-107`).
+
+*Repro.* `codex-2026-11-21/query_test.go.txt` `TestAnalysisQueryCompactionIdentity` *(Codex)*:
+`hit={Kind:message ID:1 Title:user Body:unrelated private material Meta:unrelated-session …}`,
+`nested={SessionID:compacted-session Role:compaction Text:uniqueneedle conclusion}`.
+
+*Smallest fix.* In the message channel, skip results whose `Role` is `compaction` or `vault`
+(`search_unified.go:234`), and give compactions their own corpus kind so they are hydrated from
+`compactions`. Cost: one corpus entry and a hydrate SQL; the `SearchExcluding` path is unchanged.
+
+### D1. A resume decision is re-validated against what other writers committed since — medium
+
+*Why medium:* the loss is permanent, silent and conceals itself (the cursor adopts the new file's
+fingerprint, so neither a later read, the startup walk nor `SourceDrift` will look again), but it
+needs `IngestAll` and the watcher on the same transcript during startup catch-up and an in-place
+rewrite or truncation inside that window.
+
+*Mechanism.* A reader decides its offset from the published cursor (`jsonlResume`) before it holds
+the writer connection; another writer can commit in between. Three forms, all found by TLC and
+mapped to code:
+
+1. *Watcher, Claude, from byte 0* (TLC `Claude.cfg`, 9 steps). The file is unknown, so the
+   watcher's decision is "offset 0". `IngestAll` commits first; the file is then rewritten in
+   place. `ingestClaudeOnce` reads `alreadyIndexed` after BEGIN (`store.go:7597`) and skips every
+   line at or below it *before* any generation check (`store.go:7717`); the final
+   `checkJSONLResume` returns at once because the read started at 0 (`jsonl_lines.go:337`).
+   `putIngestCursor` then stores the rewritten file's prefix hash, size and mtime
+   (`jsonl_lines.go:440-452`, `excluded.offset >= offset` with equal offsets).
+2. *Batch writer, offset-keyed family, from byte 0* (TLC `Offset.cfg`, 10 steps). `IngestAll`'s
+   walk queued the unknown file from 0; the watcher indexes it; it is rewritten in place; the
+   worker parses the rewritten file and `writeParsedFile` writes it as a first read. Every
+   synthetic uuid `codex-<session>-<offset>` is already held by the old record at that offset, so
+   `INSERT OR IGNORE` drops the new record (`store.go:4593`), `appendOffsetCollision` does not fire
+   because the cursor is not at the read's start (`jsonl_lines.go:689-694`), and the fingerprint is
+   replaced.
+3. *A decision older than a restarted generation* (TLC `ClaudeZ`/`OffsetZ` runs, which patch only
+   the start-0 shortcut, 15-16 steps). The watcher decided "resume at O"; the file was truncated
+   and `IngestAll` committed the truncated generation's shorter cursor; the file regrew. The
+   prefix comparison in `checkJSONLResume` covers only `min(published offset, 64 KiB)` bytes, so
+   it passes, and the read starts at O, above the published cursor: the regrown bytes below O are
+   never read. The offset-keyed variant drops a regrown line whose synthetic key matches an old
+   line because the read started below the cursor.
+
+*Repro.* `repro/ingest_test.go.txt` `TestIngestAnalysisZeroOffsetWatchSkipsRewriteClaude` (real
+`ingestFile` parked on the writer connection; output: `rewritten record indexed 0 times … recorded_mtime
+now equals the file's: true … SourceDrift (rewritten=0)`) and
+`TestIngestAnalysisZeroOffsetBatchDropsRewriteCodex` (`rewritten Codex record indexed 0 times`).
+Form 3 is shown by the TLC traces only.
+
+*Smallest fix.* After taking the writer connection, re-anchor every non-restarted read at the
+published cursor: require `snapshot.start <= offsets[path]` and `size >= offsets[path]`, compare
+inode and the prefix of `min(offsets[path], 64 KiB)` with no shortcut for start 0, and skip lines
+at or below `offsets[path]` in `writeParsedFile` as `ingestClaudeOnce` already does; compare
+`appendOffsetCollision`'s cursor with the re-anchored start. A failed check is
+`errTranscriptReplaced` (retry from 0 with replay). This is the model's `"stale"` fix; with it
+TLC finds no CursorSound violation in the configurations of section 3.
+
+### D2. A stale restarted batch never moves the cursor back, and a re-read never duplicates a stored record — medium
+
+*Why medium:* creates permanent, searchable duplicate messages that `DedupeEntries` cannot remove
+(the copy carries a fresh `mnemo-replay:` uuid, so it is not in a `(session_id, uuid)` group), for
+Codex, Grok, Cursor and Omp records without a native id. Needs a transcript replaced while the
+daemon was down and appended during the catch-up.
+
+*Mechanism* (TLC, `OffsetS` family of runs; repro below). `IngestAll`'s walk and the watcher both
+decide "restarted" for a replaced file. The worker parses the replacement; the producer appends;
+the watcher reads the whole replacement and commits an absolute cursor at the new end. The batch
+writer then writes its older parse, also absolute (`writeParsedFile` passes `pf.restarted`,
+`store.go:4735`; `putIngestCursor` replaces the offset, `jsonl_lines.go:440`; `commitIngest`
+publishes it, `store.go:4424`). The cursor moves back over records already stored. The next read
+starts at the regressed cursor; each record's synthetic uuid is taken, and because the cursor
+equals the read's start and the session carries `rewritten_at`, `appendOffsetCollision`
+(`jsonl_lines.go:678`) calls `allocate`, which checks only uuid occupancy, not content
+(`jsonl_lines.go:647`), and the record is stored again.
+
+*Repro.* `TestIngestAnalysisStaleRestartedBatchRegressesCursor`: `cursor moved back from 496 to 328
+for the same generation`, `appended record stored 2 times, want 1`.
+
+*Smallest fix.* Two lines of defence, either suffices for the duplicate: (a) an absolute write
+whose stored generation is the snapshot's (same stored prefix hash for `min(stored offset, 64 KiB)`
+and stored offset ≤ snapshot size) uses `MAX` (model fix `"regress"`); (b) in the collision path,
+consult `appendReplay.counts[key]` and skip a record whose content is already stored (model fix
+`"collide"`).
+
+### D3. Every configured root is walked and keyed by one canonical spelling — medium
+
+*Why medium:* configuration-dependent (a symlinked `~/.claude`, `~/.codex`, `projects` directory
+or `extra_project_dirs` entry, as dotfile managers such as stow create), but systematic for an
+affected user: catch-up loss, double reads, duplicate rows.
+
+*Mechanism.* `projectDirs()` returns the configured paths as given (`store.go:577`), and
+`IngestAll` walks them with `filepath.Walk` (`store.go:3885`, and the same pattern for the other
+four families). The watcher resolves roots with `EvalSymlinks` (`fswatch/watch.go`,
+`normalizeRoots`) and canonicalises every event path (`store.go:4953`). Cursors are keyed by the
+path string.
+
+- *(a) Root is a symlink.* `filepath.Walk` `lstat`s the root, sees a symlink, and does not descend:
+  the startup catch-up indexes nothing under that root. Files are picked up only when written
+  again. Repro `TestIngestAnalysisSymlinkRootStartupWalk`: `indexed 0 records, want 1`.
+- *(b) A parent is a symlink.* The walk keys the cursor by the link spelling, the watcher by the
+  resolved one: one file, two cursors, each read independently; the watcher's key starts at 0, so
+  the whole file is read again and every record without a uuid is stored twice. Repro
+  `TestIngestAnalysisSymlinkParentTwoCursors` (real `IngestAll` + real `Watch` on FSEvents):
+  `one transcript has 2 cursors`, `anonymous summary record stored 2 times`.
+- *(c)* With (b), once a session carries `rewritten_at`, each append is stored twice for
+  offset-keyed families (the second key's read starts at its own cursor; `appendOffsetCollision`
+  treats the record the first key stored as a new line). Repro
+  `TestIngestAnalysisSymlinkParentDuplicatesCodexAppends`: `append stored 2 times`.
+
+An existing test already meets (b) and tolerates it: `TestSafetyPollRecoversSilentAppend`
+(`watch_ingest_test.go:158`, "Offsets may use a non-EvalSymlinks spelling").
+
+*Smallest fix.* Resolve each root once with `EvalSymlinks` where roots are set (`SetCodexRoots`,
+`New`, `SetExtraProjectDirs`, …) and walk the resolved root, so every key has the watcher's spelling.
+
+### D5. A Codex tail batch keeps the session's header attributes — medium
+
+*Why medium:* realistic on the normal path: Codex writes `session_meta` when a session starts and
+the first turn later, so the watcher's first batch is often header-only. A subagent session is then
+classified `interactive` and enters the default search; tail entries carry no model.
+
+*Mechanism.* `parseCodexFile` keeps `isSubagent`, `currentModel` and the header id in locals of one
+call (`codex.go:154-160`); a batch that does not contain `session_meta`/`turn_context` sets
+`project = codexProject(cwd)` instead of `subagents` (`codex.go:336`) and stamps no model. The
+first batch that inserts a message fixes `session_summary.session_type` (schema trigger
+`messages_ai`). The same applies to the session id when the header id differs from the file name
+(U3).
+
+*Repro* *(Codex)* `providers_test.go.txt`: `TestAnalysisCodexHeaderOnlyBatchRetainsSubagent`
+(`header source=subagent; indexed session_type=interactive`), `TestAnalysisCodexTailKeepsModel`
+(`tail stored model="" … full parse model="synthetic-model"`).
+
+*Smallest fix.* Persist the header state per session (it already reaches `session_meta`: read
+`source`/`project`/model back from `session_meta` when a batch has no header), or parse the first
+line of the file on a tail read.
+
+### D12. A dropped-events notice from FSEvents leads to a rescan — medium-low
+
+*Why medium-low:* only matters after an event overflow, but that is exactly when it is needed: a
+transcript created during the overflow is not indexed until the daemon restarts or the file is
+written again (the safety poll knows only paths that already have a cursor).
+
+*Mechanism.* `loop` maps `MustScanSubDirs` to `OpWrite` for the directory path
+(`fswatch/watch_darwin.go:75-80`) and then filters it through `Interest`, which accepts only
+transcript file names (`watch_darwin.go:83`, `filter.go`). Even if it got through, `Store.Watch`
+acts only on `.jsonl`/`store.db` paths.
+
+*Repro.* `repro/fswatch_rescan_test.go.txt`: `MustScanSubDirs … was not delivered; only 1 file
+event(s) were`.
+
+*Smallest fix.* Deliver the directory event, and in `Store.Watch` walk that directory and enqueue
+its transcripts (bounded, debounced).
+
+### D7. A Cursor record's timestamp does not depend on where the batch starts — low-medium
+
+*Mechanism.* `parseCursorFile` gives an untimed line the last user line's `<timestamp>` seen *in
+this batch*, starting from the file's mtime (`cursor.go:149-182`). A tail batch starting at an
+assistant line stamps it with the file's current mtime. Same pattern in `parseOmpFile`
+(`omp.go:148`).
+
+*Repro* *(Codex)* `TestAnalysisCursorTimestampIndependentOfBatch`: `full=2026-04-01T10:00:00Z
+tail=2026-04-01T12:00:00Z`.
+
+*Smallest fix.* Read back the session's last stored timestamp (or the previous line's) when a batch
+does not start at 0.
+
+### D8. A Cursor `(UTC+10)` timestamp keeps its offset — low-medium
+
+*Mechanism.* `cursorParseTimestamp` strips the parenthesised zone and parses the rest as UTC
+(`cursor.go:443-449`): every such time is off by the zone offset.
+
+*Repro* *(Codex)* `TestAnalysisCursorUTCOffsetPreserved`: `got=2026-04-01T20:00:00Z
+want=2026-04-01T10:00:00Z`.
+
+*Smallest fix.* Parse the `(UTC±h[:mm])` suffix into a fixed zone before `time.Parse` with
+`time.ParseInLocation`.
+
+### D6. A rotated Omp transcript does not duplicate records first read without model context — low
+
+*Mechanism.* `enrichOmpRaw` stamps the batch's model into `raw` (`omp.go:410`); `replayRecord`
+drops stamped models for Grok, Cursor and Codex but not Omp (`jsonl_lines.go:612`), so a replay key
+differs from the stored one for a record first read in a tail batch, and the record is stored again
+under a `mnemo-replay:` uuid.
+
+*Repro* *(Codex)* `TestAnalysisOmpReplayDoesNotDuplicateAfterModelContext`: `before=1 after inode
+replacement=2`.
+
+*Smallest fix.* Add `"omp"` to the `dropStampedModel` sources in `replayRecord`.
+
+### D9. The stemmed index holds only rows that exist, are not noise, and carry their current text — low
+
+*Why low:* a race inside the one-time 🎯T197 backfill. `stem-backfill` and `self-noise-backfill`
+are sibling startup phases (`store.go:1690-1735`) that run together on an upgrade boot, and live
+ingest (Cursor blob refresh) and a user-run `DedupeEntries` can overlap it too.
+
+*Mechanism.* `readStemBatch` reads rows on the read pool; `writeStemBatch` later inserts those
+values in a separate write transaction, checking only that the stem docsize row is absent
+(`stem.go:521-601`). A row deleted, flipped to noise or refreshed in between is written as it was:
+a deleted row's posting counts towards `LIMIT` when no session filter is on and is then dropped
+(a committed match is missed), a noise row becomes searchable, and a refreshed row keeps stale
+terms (a later FTS `delete` with the new text then corrupts the posting list).
+
+*Repro* *(Codex)* `query_test.go.txt`: `TestAnalysisQueryStemDeletedCandidateHidesCommittedRow`
+(`committed_matching_rows=1 … stem_hits=2 limit_one_search_hits=0`), `TestAnalysisQueryStemNoiseRace`
+(`noise=1 legacy_hits=0 stem_hits=1 search_hits=1`). Both drive the real functions in the racing
+order.
+
+*Smallest fix.* Insert from the content table inside the write transaction:
+`INSERT INTO messages_fts_stem(rowid, …) SELECT id, … FROM messages_v WHERE id = ? AND is_noise = 0`.
+
+### D10. Removing a duplicate message removes its persisted tool output — low
+
+*Mechanism.* `dedupeDeleteBatch` deletes messages and entries and their FTS rows but not
+`tool_outputs` (`dedupe.go:160-210`); the orphan stays in `tool_outputs_fts` and is returned by the
+`tool_output` corpus with `msg:<deleted id>`.
+
+*Repro* *(Codex)* `TestAnalysisQueryDedupeToolOutput`.
+
+*Smallest fix.* `DELETE FROM tool_outputs WHERE message_id IN (SELECT id FROM messages WHERE entry_id = ?)`
+before the message delete (the `tool_outputs_ad` triggers maintain both FTS tables).
+
 
 ## 5. Design findings
 

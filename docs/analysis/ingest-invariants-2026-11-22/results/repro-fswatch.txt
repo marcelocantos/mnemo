@@ -1,0 +1,7 @@
+=== RUN   TestIngestAnalysisMustScanSubDirsReachesConsumer
+    zz_analysis_00_fswatch_rescan_test.go:48: delivered: [{Path:/Users/someone/.claude/projects/-Users-someone-work-repo/session.jsonl Op:2}]
+    zz_analysis_00_fswatch_rescan_test.go:54: MustScanSubDirs for /Users/someone/.claude/projects/-Users-someone-work-repo was not delivered; only 1 file event(s) were
+--- FAIL: TestIngestAnalysisMustScanSubDirsReachesConsumer (2.08s)
+FAIL
+FAIL	github.com/marcelocantos/mnemo/internal/store/fswatch	2.443s
+FAIL
