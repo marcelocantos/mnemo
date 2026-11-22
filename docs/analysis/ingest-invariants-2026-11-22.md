@@ -10,6 +10,26 @@ committed?
 
 Status: in progress. Sections are filled and committed as they are done.
 
+**Answer in brief.** Not in every case. On the ordinary path (append-only files, events
+delivered, one writer at a time) each keyed line is indexed once, in file order, with its own
+timestamp, and a crash at any point is safe: rows and cursor commit together (I2). The
+guarantees break in five places:
+
+1. *Two writers at startup.* `IngestAll` and the watcher run concurrently, and a resume decision
+   taken before the other's commit is not re-validated: lines lost for good with the drift
+   fingerprint overwritten (D1), or the cursor moved back and records duplicated (D2).
+2. *Symlinked roots.* The walk and the watcher spell paths differently: a symlinked root is never
+   walked, and a symlinked parent gives one file two cursors (D3).
+3. *State that lives only inside one batch.* Codex header attributes (D5), Cursor timestamps
+   (D7, D8), the Omp replay key (D6).
+4. *Recovery that needs an event.* The poll recovers growth of known files only; FSEvents' own
+   rescan notice is dropped (D12, U1, U10).
+5. *Documented gaps.* Same size and mtime (🎯T204), changes past the 64 KiB prefix.
+
+On the query side no session is ever removed, but the default unified search shows an unrelated
+message for every compaction hit (D4), the stem backfill can index deleted or noise rows (D9),
+and the default `interactive` filter hides sessions run in worktrees (F3).
+
 ## 1. What the system is
 
 Read from the code at `61357ee`, not from the design documents.
