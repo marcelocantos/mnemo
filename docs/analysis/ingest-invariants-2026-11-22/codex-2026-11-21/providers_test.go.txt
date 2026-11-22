@@ -1,0 +1,186 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+// Overlay onto internal/store/provider_invariants_analysis_test.go.
+// These checks assert desired behavior and intentionally fail on 61357ee.
+package store
+
+import (
+	"database/sql"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func providerAuditRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	t.Setenv("MNEMO_HOME", root)
+	t.Setenv("CURSOR_HOME", root)
+	return root
+}
+
+func TestAnalysisCursorTimestampIndependentOfBatch(t *testing.T) {
+	root := providerAuditRoot(t)
+	path := readerCursor.pathFor(t, root)
+	first := `{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>2026-04-01T10:00:00Z</timestamp><user_query>synthetic earlier question</user_query>"}]}}` + "\n"
+	tail := `{"role":"assistant","message":{"content":[{"type":"text","text":"synthetic later answer"}]}}` + "\n"
+	writeLines(t, path, first+tail)
+	later := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(path, later, later); err != nil {
+		t.Fatal(err)
+	}
+	full, err := parseCursorFile(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := parseCursorFile(path, int64(len(first)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(full.messages) != 2 || len(resumed.messages) != 1 {
+		t.Fatal("fixture did not parse")
+	}
+	t.Logf("full=%s tail=%s", full.messages[1].timestamp, resumed.messages[0].timestamp)
+	if full.messages[1].timestamp != resumed.messages[0].timestamp {
+		t.Error("same source record changes timestamp with ingest batch boundary")
+	}
+}
+
+func TestAnalysisCursorUTCOffsetPreserved(t *testing.T) {
+	providerAuditRoot(t)
+	input := "Wednesday, Apr 1, 2026, 8:00 PM (UTC+10)"
+	want := "2026-04-01T10:00:00Z"
+	got := cursorParseTimestamp(input)
+	t.Logf("input=%q got=%s want=%s", input, got, want)
+	if got != want {
+		t.Error("explicit UTC offset discarded")
+	}
+}
+
+func TestAnalysisCodexTailKeepsModel(t *testing.T) {
+	root := providerAuditRoot(t)
+	path := readerCodex.pathFor(t, root)
+	first := `{"timestamp":"2026-04-01T10:00:00Z","type":"turn_context","payload":{"model":"synthetic-model"}}` + "\n"
+	tail := readerCodex.line("synthetic model tail")
+	writeLines(t, path, first)
+	s := newReaderStore(t, readerCodex, root)
+	readerCodex.ingest(t, s, path)
+	writeLines(t, path, first+tail)
+	readerCodex.ingest(t, s, path)
+	var model sql.NullString
+	if err := s.readDB.QueryRow(`SELECT model FROM entries_v WHERE session_id = ?`, codexSessionID(path)).Scan(&model); err != nil {
+		t.Fatal(err)
+	}
+	full, err := parseCodexFile(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("tail stored model=%q valid=%t full parse model=%q", model.String, model.Valid, full.model)
+	if !model.Valid || model.String != "synthetic-model" {
+		t.Error("tail loses model from preceding turn_context")
+	}
+}
+
+func TestAnalysisCodexHeaderIDStableOnTail(t *testing.T) {
+	root := providerAuditRoot(t)
+	path := readerCodex.pathFor(t, root)
+	const authoritative = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	first := `{"timestamp":"2026-04-01T10:00:00Z","type":"session_meta","payload":{"id":"` + authoritative + `"}}` + "\n" + readerCodex.line("synthetic first line")
+	tail := readerCodex.line("synthetic appended line")
+	writeLines(t, path, first)
+	s := newReaderStore(t, readerCodex, root)
+	readerCodex.ingest(t, s, path)
+	writeLines(t, path, first+tail)
+	readerCodex.ingest(t, s, path)
+	var got string
+	if err := s.readDB.QueryRow(`SELECT session_id FROM messages_v WHERE text = ?`, "synthetic appended line").Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("header session=%s filename session=%s tail stored session=%s", authoritative, codexSessionID(path), got)
+	if got != authoritative {
+		t.Error("header-authoritative session identity changed at ingest boundary")
+	}
+}
+
+func TestAnalysisOmpReplayDoesNotDuplicateAfterModelContext(t *testing.T) {
+	root := providerAuditRoot(t)
+	path := readerOmp.pathFor(t, root)
+	model := `{"type":"model_change","id":"model1","model":"synthetic-model","timestamp":"2026-04-01T10:00:00Z"}` + "\n"
+	first := readerOmp.line("synthetic omp prefix")
+	tail := readerOmp.line("synthetic omp tail")
+	writeLines(t, path, model+first)
+	s := newReaderStore(t, readerOmp, root)
+	readerOmp.ingest(t, s, path)
+	writeLines(t, path, model+first+tail)
+	readerOmp.ingest(t, s, path)
+	before := countText(t, s, "synthetic omp tail")
+	// An inode replacement replays the same complete transcript. The tail
+	// was first parsed without model context, but now has model stamped.
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	writeLines(t, path, model+first+tail)
+	readerOmp.ingest(t, s, path)
+	after := countText(t, s, "synthetic omp tail")
+	t.Logf("identical native record: before=%d after inode replacement=%d", before, after)
+	if before != 1 || after != 1 {
+		t.Error("same OMP record is duplicated after rotation because parser-stamped model changes replay identity")
+	}
+}
+
+func TestAnalysisCursorStoreDuplicateJSONLResult(t *testing.T) {
+	root := providerAuditRoot(t)
+	path := readerCursor.pathFor(t, root)
+	const text = "synthetic tool duplicate marker"
+	line := `{"role":"tool","content":[{"type":"text","text":"` + text + `","tool_use_id":"call-one"}]}` + "\n"
+	writeLines(t, path, line)
+	s := newReaderStore(t, readerCursor, root)
+	readerCursor.ingest(t, s, path)
+	dbPath := filepath.Join(root, "chats", "workspace", cursorSessUUID, "store.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, stmt := range []string{`CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB)`, `CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)`} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	blob := `{"role":"tool","content":[{"type":"tool-result","toolCallId":"call-one","toolName":"Read","result":"` + text + `"}]}`
+	if _, err := db.Exec(`INSERT INTO blobs (id, data) VALUES (?, ?)`, "blob-one", []byte(blob)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ingestCursorStoreFile(dbPath); err != nil {
+		t.Fatal(err)
+	}
+	n := countText(t, s, text)
+	t.Logf("same session and tool_call_id projected in JSONL and store.db: messages=%d", n)
+	if n != 1 {
+		t.Error("same tool result indexed from both providers of the Cursor projection")
+	}
+}
+
+func TestAnalysisCodexHeaderOnlyBatchRetainsSubagent(t *testing.T) {
+	root := providerAuditRoot(t)
+	path := readerCodex.pathFor(t, root)
+	first := `{"timestamp":"2026-04-01T10:00:00Z","type":"session_meta","payload":{"id":"` + codexSessionID(path) + `","source":{"subagent":"spawn"}}}` + "\n"
+	writeLines(t, path, first)
+	s := newReaderStore(t, readerCodex, root)
+	readerCodex.ingest(t, s, path)
+	writeLines(t, path, first+readerCodex.line("synthetic subagent response"))
+	readerCodex.ingest(t, s, path)
+	var got string
+	if err := s.readDB.QueryRow(`SELECT session_type FROM session_summary WHERE session_id = ?`, codexSessionID(path)).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("header source=subagent; indexed session_type=%s", got)
+	if got != "subagent" {
+		t.Error("header-only first batch loses subagent attribution")
+	}
+}

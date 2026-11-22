@@ -1,0 +1,459 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+// Reproductions for docs/analysis/ingest-invariants-2026-11-22.md.
+//
+// Each test asserts the DESIRED state, so on master 61357ee each one
+// fails, and its failure message is the observed defect. They drive the
+// production functions in the order a TLC counterexample (or a real
+// Watch/IngestAll run) puts them; the comments name the code each step
+// stands for. Overlay this file into internal/store with ../run.go.
+package store
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// iaWaitBlocked waits until some goroutine's stack contains every marker.
+// It is how a test knows the watcher callback has made its resume decision
+// and is parked on the single writer connection (newWriterState).
+func iaWaitBlocked(t *testing.T, markers ...string) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	buf := make([]byte, 1<<20)
+	for time.Now().Before(deadline) {
+		n := runtime.Stack(buf, true)
+		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+			all := true
+			for _, m := range markers {
+				if !strings.Contains(g, m) {
+					all = false
+					break
+				}
+			}
+			if all {
+				return
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("no goroutine reached %v", markers)
+}
+
+func iaCursor(t *testing.T, s *Store, path string) (off int64, prefix, mtime string) {
+	t.Helper()
+	var p, m *string
+	if err := s.readDB.QueryRow(`SELECT offset, prefix_sha256, recorded_mtime FROM ingest_state WHERE path = ?`, path).
+		Scan(&off, &p, &m); err != nil {
+		t.Fatal(err)
+	}
+	if p != nil {
+		prefix = *p
+	}
+	if m != nil {
+		mtime = *m
+	}
+	return off, prefix, mtime
+}
+
+// iaRewriteSameSize replaces old with repl (same length) in place and moves
+// mtime forward, as an editor saving in place would.
+func iaRewriteSameSize(t *testing.T, path, old, repl string) {
+	t.Helper()
+	if err := iaRewrite(path, old, repl); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// iaRewrite is iaRewriteSameSize for use off the test goroutine.
+func iaRewrite(path, old, repl string) error {
+	if len(old) != len(repl) {
+		return fmt.Errorf("fixture: %q and %q differ in length", old, repl)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	nb := strings.Replace(string(b), old, repl, 1)
+	if nb == string(b) {
+		return fmt.Errorf("fixture: %q not in file", old)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteAt([]byte(nb), 0); err != nil {
+		f.Close()
+		return err
+	}
+	f.Close()
+	later := time.Now().Add(2 * time.Second)
+	return os.Chtimes(path, later, later)
+}
+
+// iaRotate renames a new file over path (a new inode).
+func iaRotate(t *testing.T, path, body string) {
+	t.Helper()
+	tmp := path + ".new"
+	if err := os.WriteFile(tmp, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func iaAppend(t *testing.T, path, body string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(body); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+}
+
+// D1, TLC trace Claude.cfg. IngestAll and the watcher both meet a
+// transcript mnemo has no cursor for. The watcher's resume decision is
+// "offset 0, not restarted". IngestAll commits first. The file is then
+// rewritten in place. The watcher's scan skips every line at or below the
+// cursor IngestAll published (store.go:7717), and checkJSONLResume returns
+// at once for a read that started at byte 0 (jsonl_lines.go:337), so the
+// rewrite is never compared with anything. putIngestCursor then records
+// the rewritten file's prefix hash, size and mtime as the fingerprint.
+func TestIngestAnalysisZeroOffsetWatchSkipsRewriteClaude(t *testing.T) {
+	root := t.TempDir()
+	s := newReaderStore(t, readerClaudeWatch, root)
+	path := readerClaudeWatch.pathFor(t, root)
+	first, second := readerClaudeWatch.line("alpha-old"), readerClaudeWatch.line("bravo")
+	writeLines(t, path, first+second)
+
+	// IngestAll: consider() queues the unknown file from byte 0
+	// (store.go:3855); a worker parses it (store.go:4027).
+	pfB, err := parseFile(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// runWriter holds the single writer connection (store.go:4445).
+	ws, err := s.newWriterState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The watcher callback: ingestFile -> ingestClaudeOnce. jsonlResume
+	// chooses offset 0; newWriterState waits for the connection.
+	errCh := make(chan error, 1)
+	go func() { errCh <- s.ingestFile(path) }()
+	iaWaitBlocked(t, "ingestClaudeOnce", "newWriterState")
+
+	// runWriter writes IngestAll's parse (store.go:4497).
+	if err := s.writeParsedFile(ws, pfB); err != nil {
+		t.Fatal(err)
+	}
+	// The producer rewrites the first record in place, same size, before
+	// the watcher's scan opens the file.
+	orig := openTranscript
+	var once sync.Once
+	var hookErr error
+	openTranscript = func(p string) (transcriptFile, error) {
+		if p == path {
+			once.Do(func() { hookErr = iaRewrite(path, "alpha-old", "alpha-new") })
+		}
+		return orig(p)
+	}
+	t.Cleanup(func() { openTranscript = orig })
+	// commitIngest hands the connection to the parked watcher.
+	if err := s.commitIngest(ws); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("watcher ingest: %v", err)
+	}
+	if hookErr != nil {
+		t.Fatal(hookErr)
+	}
+
+	// Later passes: another event, the startup walk, and drift detection.
+	if err := s.ingestFile(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.IngestAll(); err != nil {
+		t.Fatal(err)
+	}
+	drift := s.SourceDrift()
+	off, _, mtime := iaCursor(t, s, path)
+	info, _ := os.Stat(path)
+	t.Logf("cursor=%d size=%d recorded_mtime=%s file_mtime=%s drift=%+v",
+		off, info.Size(), mtime, fingerprintMtime(info), drift)
+	if n := countText(t, s, "alpha-new"); n != 1 {
+		t.Errorf("rewritten record indexed %d times, want 1: the watcher skipped it and "+
+			"stamped the rewritten file's fingerprint (recorded_mtime now equals the file's: %v), "+
+			"so no later pass or SourceDrift (rewritten=%d) can find it",
+			n, mtime == fingerprintMtime(info), drift.Rewritten)
+	}
+}
+
+// D1, TLC trace Offset.cfg, through IngestAll's batch writer. The walk
+// queued an unknown Codex rollout from byte 0. The watcher indexes it
+// first. The file is rewritten in place. IngestAll's worker parses the
+// rewritten file from byte 0 as a first read: checkJSONLResume returns at
+// once for start 0, every synthetic uuid (codex-<session>-<offset>) is
+// already taken by the old record at that offset, so INSERT OR IGNORE
+// drops the new one, and the cursor adopts the new fingerprint.
+func TestIngestAnalysisZeroOffsetBatchDropsRewriteCodex(t *testing.T) {
+	root := t.TempDir()
+	s := newReaderStore(t, readerCodex, root)
+	path := readerCodex.pathFor(t, root)
+	readerCodex.prepare(t, s, root, path)
+	writeLines(t, path, readerCodex.line("alpha-old")+readerCodex.line("bravo"))
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := s.jsonlResume(path, info) // IngestAll consider(), store.go:3855
+	if d.caughtUp || d.restarted || d.offset != 0 {
+		t.Fatalf("walk decision = %+v, want offset 0", d)
+	}
+	if err := s.ingestCodexFile(path); err != nil { // the watcher
+		t.Fatal(err)
+	}
+	iaRewriteSameSize(t, path, "alpha-old", "alpha-new")
+	pf, err := parseCodexFile(path, d.offset) // IngestAll worker, store.go:4027
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := s.newWriterState() // runWriter
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.writeParsedFile(ws, pf); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.commitIngest(ws); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ingestCodexFile(path); err != nil { // a later event or poll
+		t.Fatal(err)
+	}
+	drift := s.SourceDrift()
+	if n := countText(t, s, "alpha-new"); n != 1 {
+		t.Errorf("rewritten Codex record indexed %d times, want 1 (drift rewritten=%d)", n, drift.Rewritten)
+	}
+}
+
+// D2, TLC trace OffsetZ.cfg. A rollout is replaced (new inode) while the
+// daemon is down. At startup IngestAll's walk and the watcher both decide
+// "restarted". IngestAll's worker parses the replacement; the producer
+// appends; the watcher reads the replacement from byte 0 and commits an
+// absolute cursor at the new end. IngestAll's batch writer then writes its
+// older parse, also absolute (jsonl_lines.go:440), and moves the cursor
+// back. The next read re-reads the appended record; appendOffsetCollision
+// (jsonl_lines.go:678) sees cursor == start and a rewritten_at tag and
+// gives the already-stored record a fresh mnemo-replay uuid: a duplicate.
+func TestIngestAnalysisStaleRestartedBatchRegressesCursor(t *testing.T) {
+	root := t.TempDir()
+	s := newReaderStore(t, readerCodex, root)
+	path := readerCodex.pathFor(t, root)
+	readerCodex.prepare(t, s, root, path)
+	writeLines(t, path, readerCodex.line("original generation record"))
+	if err := s.ingestCodexFile(path); err != nil {
+		t.Fatal(err)
+	}
+
+	x, y, z := readerCodex.line("replacement x"), readerCodex.line("replacement y"), readerCodex.line("appended z marker")
+	iaRotate(t, path, x+y)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := s.jsonlResume(path, info) // IngestAll consider()
+	if !d.restarted {
+		t.Fatalf("walk decision = %+v, want restarted", d)
+	}
+	pfB, err := parseCodexFile(path, 0) // IngestAll worker
+	if err != nil {
+		t.Fatal(err)
+	}
+	pfB.restarted, pfB.sourceClass = true, d.statusClass // store.go:4031
+
+	iaAppend(t, path, z)
+	if err := s.ingestCodexFile(path); err != nil { // the watcher, restarted
+		t.Fatal(err)
+	}
+	want := int64(len(x + y + z))
+	if off, _, _ := iaCursor(t, s, path); off != want {
+		t.Fatalf("watcher cursor = %d, want %d", off, want)
+	}
+
+	ws, err := s.newWriterState() // runWriter writes the older parse
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.writeParsedFile(ws, pfB); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.commitIngest(ws); err != nil {
+		t.Fatal(err)
+	}
+	off, _, _ := iaCursor(t, s, path)
+	if off != want {
+		t.Errorf("cursor moved back from %d to %d for the same generation", want, off)
+	}
+	if err := s.ingestCodexFile(path); err != nil { // next event or poll
+		t.Fatal(err)
+	}
+	if n := countText(t, s, "appended z marker"); n != 1 {
+		t.Errorf("appended record stored %d times, want 1", n)
+	}
+}
+
+// D3a. A configured root that is itself a symlink. filepath.Walk lstat()s
+// the root, sees a symlink rather than a directory, and never descends
+// (store.go:3885), so the startup catch-up indexes nothing under it. The
+// watcher resolves roots with EvalSymlinks (fswatch/watch.go) and would
+// index a file only once it is written again.
+func TestIngestAnalysisSymlinkRootStartupWalk(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real-projects")
+	if err := os.MkdirAll(filepath.Join(real, "proj"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "projects")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	writeLines(t, filepath.Join(real, "proj", "sess-a.jsonl"), readerClaudeWatch.line("symlink root catchup marker"))
+	s := newTestStore(t, link)
+	if err := s.IngestAll(); err != nil {
+		t.Fatal(err)
+	}
+	if n := countText(t, s, "symlink root catchup marker"); n != 1 {
+		t.Errorf("startup catch-up under a symlinked root indexed %d records, want 1", n)
+	}
+}
+
+// D3b. A root reached through a symlinked parent (for example ~/.claude
+// linked elsewhere). IngestAll keys the cursor by the walk spelling; the
+// watcher canonicalises event paths with EvalSymlinks (store.go:4953).
+// One file gets two cursors. The watcher's key starts at 0, so the whole
+// file is read again and every record without a uuid is stored twice.
+func TestIngestAnalysisSymlinkParentTwoCursors(t *testing.T) {
+	base := t.TempDir()
+	realHome := filepath.Join(base, "real-dot-claude")
+	if err := os.MkdirAll(filepath.Join(realHome, "projects", "proj"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkHome := filepath.Join(base, "dot-claude")
+	if err := os.Symlink(realHome, linkHome); err != nil {
+		t.Fatal(err)
+	}
+	projects := filepath.Join(linkHome, "projects")
+	realPath := filepath.Join(realHome, "projects", "proj", "sess-b.jsonl")
+	summary := `{"type":"summary","summary":"anonymous summary marker","leafUuid":"leaf-1"}` + "\n"
+	writeLines(t, realPath, summary+readerClaudeWatch.line("before watch"))
+
+	s := newTestStore(t, projects)
+	if err := s.IngestAll(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Watch(ctx) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	time.Sleep(1500 * time.Millisecond) // FSEvents stream start
+	iaAppend(t, realPath, readerClaudeWatch.line("appended after watch"))
+
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) && countText(t, s, "appended after watch") == 0 {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if countText(t, s, "appended after watch") == 0 {
+		t.Skip("watcher did not deliver an event in 20s on this volume")
+	}
+	rows, err := s.readDB.Query(`SELECT path, offset FROM ingest_state WHERE path LIKE ?`, "%sess-b.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys []string
+	for rows.Next() {
+		var p string
+		var o int64
+		if err := rows.Scan(&p, &o); err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, fmt.Sprintf("%s@%d", p, o))
+	}
+	rows.Close()
+	var summaries int
+	if err := s.readDB.QueryRow(`SELECT COUNT(*) FROM entries_v WHERE session_id = 'sess-b' AND type = 'summary'`).
+		Scan(&summaries); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("cursors for one file: %v; summary entries: %d", keys, summaries)
+	if len(keys) != 1 {
+		t.Errorf("one transcript has %d cursors, want 1: %v", len(keys), keys)
+	}
+	if summaries != 1 {
+		t.Errorf("anonymous summary record stored %d times, want 1", summaries)
+	}
+}
+
+// D3c. The same two spellings for a Codex rollout once its session has a
+// rewritten_at tag: each append is stored twice, because the second key's
+// read starts at its own cursor and appendOffsetCollision treats the
+// record the first key already stored as a new line at a reused offset.
+// Function-level: ingestCodexFile with the walk spelling stands for
+// IngestAll and the safety poll, with the resolved spelling for the
+// watcher (store.go:4953).
+func TestIngestAnalysisSymlinkParentDuplicatesCodexAppends(t *testing.T) {
+	base := t.TempDir()
+	realHome := filepath.Join(base, "real-dot-codex")
+	if err := os.MkdirAll(filepath.Join(realHome, "sessions"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkHome := filepath.Join(base, "dot-codex")
+	if err := os.Symlink(realHome, linkHome); err != nil {
+		t.Fatal(err)
+	}
+	name := "rollout-2026-06-30T10-00-00-019ee2a8-189f-7540-a035-1cc6ee7bd02f.jsonl"
+	walkPath := filepath.Join(linkHome, "sessions", name)
+	realPath := filepath.Join(realHome, "sessions", name)
+	s := newTestStore(t, t.TempDir())
+	s.SetCodexRoots([]string{filepath.Join(linkHome, "sessions")})
+
+	writeLines(t, realPath, readerCodex.line("first generation"))
+	if err := s.ingestCodexFile(walkPath); err != nil { // IngestAll
+		t.Fatal(err)
+	}
+	if err := s.ingestCodexFile(realPath); err != nil { // watcher event
+		t.Fatal(err)
+	}
+	iaRotate(t, realPath, readerCodex.line("second generation, longer first line"))
+	for _, p := range []string{realPath, walkPath} { // event, then poll
+		if err := s.ingestCodexFile(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	iaAppend(t, realPath, readerCodex.line("append after rewrite"))
+	for _, p := range []string{realPath, walkPath} { // event, then poll
+		if err := s.ingestCodexFile(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := countText(t, s, "append after rewrite"); n != 1 {
+		t.Errorf("append stored %d times through two spellings of one file, want 1", n)
+	}
+}

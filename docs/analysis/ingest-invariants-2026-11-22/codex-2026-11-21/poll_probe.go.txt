@@ -1,0 +1,71 @@
+//go:build ignore
+
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+// Run explicitly with: GOWORK=off go run docs/analysis/ingest-model/poll_probe.go
+package main
+
+import (
+	"fmt"
+	"time"
+
+	"github.com/marcelocantos/mnemo/internal/store/fswatch"
+)
+
+func main() {
+	const ticks = 1000
+	const cold = "synthetic-cold.jsonl"
+	for _, hotCount := range []int{500, 499} {
+		poller := fswatch.NewPollTracker(time.Minute, fswatch.DefaultPollMaxPerTick)
+		offsets := map[string]int64{cold: 1}
+		var live []string
+		for i := 0; i < hotCount; i++ {
+			path := fmt.Sprintf("synthetic-hot-%03d.jsonl", i)
+			live = append(live, path)
+			offsets[path] = 1
+		}
+		coldProbes := 0
+		for tick := 0; tick < ticks; tick++ {
+			poller.Candidates(fswatch.CandidatesArgs{
+				Offsets: offsets, Live: live,
+				Now: time.Unix(int64(tick*5), 0),
+				NeedsIngest: func(path string, offset int64) (bool, error) {
+					if path == cold {
+						coldProbes++
+					}
+					return path == cold, nil
+				},
+			})
+		}
+		fmt.Printf("live=%d ticks=%d probes=%d cold_probes=%d cold_ever_seen=%v\n",
+			hotCount, ticks, poller.StatCallCount(), coldProbes, poller.Stated(cold))
+		if hotCount == 500 && coldProbes != 0 {
+			panic("starvation counterexample no longer reproduces")
+		}
+		if hotCount == 499 && coldProbes == 0 {
+			panic("positive control never reached cold path")
+		}
+	}
+	// An incomplete final line keeps size > cursor forever. Once 500 such
+	// files are in the hot set, the same starvation needs no live processes.
+	poller := fswatch.NewPollTracker(time.Minute, fswatch.DefaultPollMaxPerTick)
+	offsets := map[string]int64{cold: 1}
+	for i := 0; i < 500; i++ {
+		path := fmt.Sprintf("synthetic-incomplete-%03d.jsonl", i)
+		offsets[path] = 1
+		poller.NoteIncomplete(path)
+	}
+	for tick := 0; tick < ticks; tick++ {
+		poller.Candidates(fswatch.CandidatesArgs{
+			Offsets:     offsets,
+			Now:         time.Unix(int64(tick*5), 0),
+			NeedsIngest: func(string, int64) (bool, error) { return true, nil },
+		})
+	}
+	fmt.Printf("incomplete=500 ticks=%d probes=%d cold_ever_seen=%v\n",
+		ticks, poller.StatCallCount(), poller.Stated(cold))
+	if poller.Stated(cold) {
+		panic("incomplete-set starvation counterexample no longer reproduces")
+	}
+}

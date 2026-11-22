@@ -1,0 +1,172 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+package store
+
+import (
+	"context"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestAnalysisQueryStemDeletedCandidateHidesCommittedRow(t *testing.T) {
+	t.Setenv("MNEMO_HOME", t.TempDir())
+	root := t.TempDir()
+	path := writeJSONL(t, root, "project", "victim-session", []map[string]any{msg("user", "lostneedle", "2026-11-21T00:00:00Z")})
+	s := newTestStore(t, root)
+	if err := s.ingestFile(path); err != nil {
+		t.Fatal(err)
+	}
+	var victim int64
+	if err := s.readDB.QueryRow("SELECT id FROM entries WHERE session_id = ?", "victim-session").Scan(&victim); err != nil {
+		t.Fatal(err)
+	}
+	live := insertPlain(t, s, "live-session", "project", "lostneedle "+strings.Repeat("padding ", 100))
+	mustExec(t, s, `INSERT INTO messages_fts_stem(messages_fts_stem,rowid,text,role,project,session_id) SELECT 'delete',id,text,role,project,session_id FROM messages`)
+	mustExec(t, s, `UPDATE fts_stem_progress SET status='running',marker_rowid=?,initial_marker=? WHERE corpus='message'`, live+1, live+1)
+	job := stemJobs()[0]
+	recs, err := s.readStemBatch(context.Background(), job, live+1, 10)
+	if err != nil || len(recs) != 2 {
+		t.Fatalf("recs=%d err=%v", len(recs), err)
+	}
+	if _, _, err := s.dedupeDeleteBatch(context.Background(), []int64{victim}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := s.writeStemBatch(context.Background(), job, recs); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.markStemComplete(context.Background(), "message"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Search("lostneedle", 1, "all", "", 0, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var committed int
+	if err := s.readDB.QueryRow("SELECT COUNT(*) FROM messages WHERE id = ?", live).Scan(&committed); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("committed_matching_rows=%d legacy_hits=%d stem_hits=%d limit_one_search_hits=%d", committed, ftsCount(t, s, "messages_fts", "lostneedle"), ftsCount(t, s, "messages_fts_stem", "lostneedle"), len(got))
+	if committed != 1 || len(got) != 0 {
+		t.Fatal("committed-row miss not reproduced")
+	}
+}
+
+// These are witness tests: passing means the printed defect was reproduced.
+func TestAnalysisQueryCompactionIdentity(t *testing.T) {
+	t.Setenv("MNEMO_HOME", t.TempDir())
+	s := newTestStore(t, t.TempDir())
+	insertPlain(t, s, "unrelated-session", "project", "unrelated private material")
+	id, err := s.PutCompaction(Compaction{SessionID: "compacted-session", Summary: "uniqueneedle conclusion", GeneratedAt: time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.UnifiedSearch("uniqueneedle", []string{"message"}, 10, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Hits) != 1 {
+		t.Fatalf("hits=%+v", got.Hits)
+	}
+	h := got.Hits[0]
+	t.Logf("compaction_id=%d hit=%+v nested=%+v", id, h, h.Message)
+	if h.Message == nil || h.Message.SessionID != "compacted-session" || h.Meta != "unrelated-session" || h.Body != "unrelated private material" {
+		t.Fatal("identity contamination not reproduced")
+	}
+}
+
+func TestAnalysisQuerySourceRemoval(t *testing.T) {
+	t.Setenv("MNEMO_HOME", t.TempDir())
+	root := t.TempDir()
+	path := writeJSONL(t, root, "project", "removed-source-session", []map[string]any{msg("user", "archivedneedle durable content", "2026-11-21T00:00:00Z")})
+	s := newTestStore(t, root)
+	if err := s.ingestFile(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReconcileSourceState(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Search("archivedneedle", 10, "all", "", 0, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status string
+	if err := s.readDB.QueryRow("SELECT source_status FROM session_meta WHERE session_id = ?", "removed-source-session").Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("removed source: hits=%d source_status=%s", len(got), status)
+	if len(got) != 1 {
+		t.Fatal("durable-source retention failed")
+	}
+}
+
+func TestAnalysisQueryStemNoiseRace(t *testing.T) {
+	t.Setenv("MNEMO_HOME", t.TempDir())
+	s := newTestStore(t, t.TempDir())
+	id := insertPlain(t, s, "noise-session", "project", "echoneedle old tool result")
+	// Model a row predating porter migration: legacy postings exist, stem absent.
+	mustExec(t, s, `INSERT INTO messages_fts_stem(messages_fts_stem,rowid,text,role,project,session_id) SELECT 'delete',id,text,role,project,session_id FROM messages WHERE id=?`, id)
+	mustExec(t, s, `UPDATE messages SET content_type='tool_use',tool_name='mnemo_search' WHERE id=?`, id)
+	mustExec(t, s, `UPDATE fts_stem_progress SET status='running',marker_rowid=?,initial_marker=? WHERE corpus='message'`, id+1, id+1)
+	job := stemJobs()[0]
+	recs, err := s.readStemBatch(context.Background(), job, id+1, 10)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("read batch len=%d err=%v", len(recs), err)
+	}
+	// Real startup phases can overlap in precisely this gap.
+	flipped, err := s.SelfNoiseBackfill(context.Background())
+	if err != nil || flipped.ToolUses != 1 {
+		t.Fatalf("flip=%+v err=%v", flipped, err)
+	}
+	if _, _, _, err := s.writeStemBatch(context.Background(), job, recs); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.markStemComplete(context.Background(), "message"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Search("echoneedle", 10, "all", "", 0, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var noise int
+	if err := s.readDB.QueryRow("SELECT is_noise FROM messages WHERE id=?", id).Scan(&noise); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("noise=%d legacy_hits=%d stem_hits=%d search_hits=%d", noise, ftsCount(t, s, "messages_fts", "echoneedle"), ftsCount(t, s, "messages_fts_stem", "echoneedle"), len(got))
+	if noise != 1 || len(got) != 1 {
+		t.Fatal("stem resurrection not reproduced")
+	}
+}
+
+func TestAnalysisQueryDedupeToolOutput(t *testing.T) {
+	t.Setenv("MNEMO_HOME", t.TempDir())
+	root := t.TempDir()
+	path := writeJSONL(t, root, "project", "dedupe-session", []map[string]any{msg("user", "preview", "2026-11-21T00:00:00Z")})
+	s := newTestStore(t, root)
+	if err := s.ingestFile(path); err != nil {
+		t.Fatal(err)
+	}
+	var entry, mid int64
+	if err := s.readDB.QueryRow("SELECT entry_id,id FROM messages WHERE session_id=?", "dedupe-session").Scan(&entry, &mid); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, s, `INSERT INTO tool_outputs(message_id,session_id,project,source,text) VALUES(?,'dedupe-session','project','tool_use_result','orphanneedle body')`, mid)
+	_, _, err := s.dedupeDeleteBatch(context.Background(), []int64{entry})
+	t.Logf("dedupe error=%v", err)
+	if err != nil {
+		return
+	}
+	got, err := s.UnifiedSearch("orphanneedle", []string{"tool_output"}, 10, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("tool output after deleting backing message: %+v", got.Hits)
+	if len(got.Hits) != 1 {
+		t.Fatal("orphan not reproduced")
+	}
+}

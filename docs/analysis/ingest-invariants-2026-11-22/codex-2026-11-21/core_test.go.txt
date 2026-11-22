@@ -1,0 +1,215 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+package store
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/marcelocantos/mnemo/internal/store/fswatch"
+)
+
+func analysisStore(t *testing.T) (*Store, string) {
+	t.Helper()
+	root := t.TempDir()
+	t.Setenv(MnemoHomeEnv, root)
+	t.Setenv("CURSOR_HOME", root)
+	return newTestStore(t, root), root
+}
+
+func TestAnalysisPollMissesRewritesAndUnknown(t *testing.T) {
+	for _, shorter := range []bool{false, true} {
+		t.Run(fmt.Sprint(shorter), func(t *testing.T) {
+			s, root := analysisStore(t)
+			path := filepath.Join(root, "poll.jsonl")
+			old := readerClaudeWatch.line("oldmarker")
+			if shorter {
+				old += readerClaudeWatch.line("anotheroldmarker")
+			}
+			writeLines(t, path, old)
+			if err := s.ingestFile(path); err != nil {
+				t.Fatal(err)
+			}
+			writeLines(t, path, readerClaudeWatch.line("newmarker"))
+			unknown := filepath.Join(root, "unknown.jsonl")
+			writeLines(t, unknown, readerClaudeWatch.line("unknownmarker"))
+			poll := fswatch.NewPollTracker(time.Minute, 500)
+			var calls int
+			for range 10 {
+				s.safetyPoll(poll, func(p string) { calls++; s.ingestJSONLPath(p) })
+			}
+			if calls != 0 || countText(t, s, "newmarker") != 0 || countText(t, s, "unknownmarker") != 0 {
+				t.Fatal("expected omitted nomination")
+			}
+			if err := s.ingestFile(path); err != nil {
+				t.Fatal(err)
+			}
+			if countText(t, s, "newmarker") != 1 {
+				t.Fatal("direct event failed to recover rewrite")
+			}
+			t.Logf("CONFIRMED shorter=%v: 10 polls nominated 0 paths; direct ingest recovered rewrite", shorter)
+		})
+	}
+}
+
+func TestAnalysisRewritePastPrefix(t *testing.T) {
+	s, root := analysisStore(t)
+	path := filepath.Join(root, "prefix.jsonl")
+	format := `{"type":"user","uuid":"same","timestamp":"2026-11-20T00:00:00Z","padding":"%s","message":{"content":"%s"}}` + "\n"
+	padding := strings.Repeat("p", 70<<10)
+	old := fmt.Sprintf(format, padding, "olddeepmarker")
+	replacement := fmt.Sprintf(format, padding, "newdeepmarker")
+	writeLines(t, path, old)
+	if err := s.ingestFile(path); err != nil {
+		t.Fatal(err)
+	}
+	writeLines(t, path, replacement+readerClaudeWatch.line("appendedmarker"))
+	if err := s.ingestFile(path); err != nil {
+		t.Fatal(err)
+	}
+	if countText(t, s, "newdeepmarker") != 0 || countText(t, s, "appendedmarker") != 1 {
+		t.Fatal("unexpected rewrite result")
+	}
+	assertJSONLOffset(t, s, path, len(replacement+readerClaudeWatch.line("appendedmarker")))
+	t.Log("CONFIRMED prefix-preserving rewrite: newdeepmarker absent, appendedmarker present, cursor at EOF")
+}
+
+func TestAnalysisOverlappingBatchDuplicatesAnonymous(t *testing.T) {
+	s, root := analysisStore(t)
+	path := filepath.Join(root, "overlap.jsonl")
+	body := `{"type":"user","timestamp":"2026-11-20T00:00:00Z","message":{"content":"anonymousmarker"}}` + "\n"
+	writeLines(t, path, body)
+	// Startup worker parsed before Watch obtained and committed its writer transaction.
+	pf, err := parseFile(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ingestFile(path); err != nil {
+		t.Fatal(err)
+	}
+	ws, err := s.newWriterState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.tx.Rollback()
+	if err := s.writeParsedFile(ws, pf); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.commitIngest(ws); err != nil {
+		t.Fatal(err)
+	}
+	if n := countText(t, s, "anonymousmarker"); n != 2 {
+		t.Fatalf("wanted duplicate witness, got %d", n)
+	}
+	t.Log("CONFIRMED one physical anonymous record indexed twice by overlapping startup and watch")
+}
+
+func TestAnalysisReplayChangesOrder(t *testing.T) {
+	s, root := analysisStore(t)
+	path := filepath.Join(root, "order.jsonl")
+	a, b, c := readerClaudeWatch.line("ordera"), readerClaudeWatch.line("orderb"), readerClaudeWatch.line("orderc")
+	writeLines(t, path, a+c)
+	if err := s.ingestFile(path); err != nil {
+		t.Fatal(err)
+	}
+	writeLines(t, path, a+b+c)
+	if err := s.ingestFile(path); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.readDB.Query(`SELECT text FROM messages_v WHERE session_id='order' ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var x string
+		if err := rows.Scan(&x); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, x)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(got, ",") != "ordera,orderc,orderb" {
+		t.Fatalf("unexpected order %v", got)
+	}
+	t.Logf("archive insertion order=%v, replacement file order=[ordera orderb orderc]", got)
+}
+
+func TestAnalysisCrashAtomicity(t *testing.T) {
+	if mode := os.Getenv("MNEMO_ANALYSIS_CRASH"); mode != "" {
+		root := os.Getenv("MNEMO_ANALYSIS_ROOT")
+		s, err := New(filepath.Join(root, "crash.db"), root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.AwaitStartup()
+		pf, err := parseFile(filepath.Join(root, "crash.jsonl"), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ws, err := s.newWriterState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.writeParsedFile(ws, pf); err != nil {
+			t.Fatal(err)
+		}
+		if mode == "after" {
+			if err := ws.tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		os.Exit(77) // Deliberately bypass Close and deferred rollback, as a killed process does.
+	}
+	for _, mode := range []string{"before", "after"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv(MnemoHomeEnv, root)
+			t.Setenv("CURSOR_HOME", root)
+			body := readerClaudeWatch.line("crashmarker")
+			path := filepath.Join(root, "crash.jsonl")
+			writeLines(t, path, body)
+			cmd := exec.Command(os.Args[0], "-test.run=^TestAnalysisCrashAtomicity$")
+			cmd.Env = append(os.Environ(), "MNEMO_ANALYSIS_CRASH="+mode, "MNEMO_ANALYSIS_ROOT="+root)
+			out, err := cmd.CombinedOutput()
+			if e, ok := err.(*exec.ExitError); !ok || e.ExitCode() != 77 {
+				t.Fatalf("child %v: %s", err, out)
+			}
+			s, err := New(filepath.Join(root, "crash.db"), root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.AwaitStartup()
+			defer s.Close()
+			want := 0
+			if mode == "after" {
+				want = 1
+			}
+			if n := countText(t, s, "crashmarker"); n != want {
+				t.Fatalf("rows=%d want=%d", n, want)
+			}
+			var off int64
+			s.mu.Lock()
+			off = s.offsets[path]
+			s.mu.Unlock()
+			if (off == int64(len(body))) != (want == 1) {
+				t.Fatalf("cursor=%d rows=%d", off, want)
+			}
+			if err := s.ingestFile(path); err != nil {
+				t.Fatal(err)
+			}
+			if n := countText(t, s, "crashmarker"); n != 1 {
+				t.Fatalf("restart rows=%d", n)
+			}
+			t.Logf("PASS crash %s SQL commit: recovered rows=%d cursor=%d; retry exactly once", mode, want, off)
+		})
+	}
+}

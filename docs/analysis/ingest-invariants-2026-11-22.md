@@ -89,7 +89,43 @@ read pool.
 
 ## 2. Invariants
 
-(pending)
+Each is a sentence a test or the model checks. "Line" means a complete
+JSONL line (newline-terminated, or a complete JSON object at EOF). A
+*generation* is one inode with one content history in which bytes below
+any committed cursor never change; a rotation, truncation or in-place
+rewrite starts a new one. Status key: **holds (argument)**, **holds (model,
+bound)**, **violated** (with the defect number in section 4), **gap**
+(documented limitation, confirmed), **unknown**.
+
+### Ingest
+
+| # | Invariant | Maintained by | How it can break | Status |
+|---|---|---|---|---|
+| I1 | A committed offset is 0, or the byte just past a newline, or the end of a complete JSON object at EOF. | `scanJSONL` stops before an unterminated tail (`jsonl_lines.go:294`); `legacyJSONLBoundary` repairs old cursors. | A legacy cursor inside a line (repaired), a proper prefix of a JSON object that is itself valid JSON (impossible: braces must close). | holds (argument; 🎯T203 tests) |
+| I2 | Rows and the cursor that covers them commit in one transaction; a crash at any point leaves both or neither. | `putIngestCursor` runs in the write transaction; `commitIngest` publishes memory only after `Commit`. | A write outside the transaction. `adoptCursorStoreFingerprint` writes outside one but only adopts a fingerprint. | holds (argument; model `CursorSound` outside D1; subprocess crash test, section 8) |
+| I3 | Every line below a committed cursor, in the generation that cursor names (its prefix hash, size and mtime), is stored. | I2, plus `checkJSONLResume` and `snapshot.check` before the cursor is written. | A writer that records the fingerprint of a generation whose lines it never read or compared. | **violated** (D1) |
+| I4 | Published memory (`Store.offsets`, `gens`) equals the durable cursor after every commit. | `commitIngest` under `s.mu`, same MAX/absolute rule as the SQL. | Publication rule differing from the SQL rule. Legacy prefix stamped in memory only (documented). | holds (model `MemMirrorsDb`, all configs) |
+| I5 | Within one generation the committed cursor never decreases. | `MAX(old, new)` for non-absolute writes. | An absolute (restarted) write of an older parse of the same generation committing after a newer one. | **violated** (D2) |
+| I6 | A keyed record (native uuid, synthetic `<family>-<session>-<offset>`, Omp id) is stored at most once per session. | `idx_entries_session_uuid*` + `INSERT OR IGNORE`; replay consumes stored content. | `appendOffsetCollision` assigning a fresh uuid to a record that is already stored; replay keys that differ for the same record because a parser stamped batch-dependent fields into `raw`. | **violated** (D2, D3c, D6) |
+| I7 | A record without a uuid is stored at most once. | `ingestClaudeOnce` skips lines at or below the published cursor. Nothing in `writeParsedFile`. | Two readers covering the same byte range: `IngestAll` vs the watcher, or two cursors for one file. | **violated** (D3b; Codex overlap test) |
+| I8 | Each physical transcript has exactly one cursor. | Nothing: cursors are keyed by path spelling. | The walk spelling (unresolved) and the watcher spelling (`EvalSymlinks`) differ under a symlinked parent. | **violated** (D3b) |
+| I9 | Every complete line of a file under a configured root is eventually indexed when the file only grows. | Watcher events; the safety poll for known paths whose size passed the cursor; `IngestAll` at each start. | A root that is itself a symlink (the walk never descends); an unknown path whose events were all dropped (poll knows only cursor keys); poll starvation by ≥500 hot paths. | **violated** (D3a); dropped-event loss confirmed (section 7 U1); starvation needs ≥500 hot paths |
+| I10 | After a rotation, truncation or in-place rewrite, every complete line of the new content is eventually indexed, and the session is tagged. | `jsonlResume` (inode, size, fingerprint, prefix), `snapshot.check`, restart with replay. | Same size and mtime with the same or unknown inode (🎯T204 gap); a change past the 64 KiB prefix window; a truncation or same-size rewrite with no event (poll nominates growth only); the D1 race. | **violated** (D1); gaps confirmed |
+| I11 | Within a session, message ids increase in file order for appended lines. | One writer at a time; lines inserted in scan order. | Duplicates (D2, D3) land at the end; a rewrite's new lines land after all old ones (by design, 🎯T68.6). | holds for appends without D2/D3 (argument) |
+| I12 | Every line of one file is stored under one session id, whatever the batch boundary. | Parser-specific: Claude stem; Codex filename uuid, overridden by a `session_meta` id seen in the batch; Grok `summary.json` id or directory. | A Codex tail batch that does not contain `session_meta` falls back to the filename id. | violated only when the header id differs from the filename id (Codex test; not seen in real data) |
+| I13 | A line's stored timestamp is a function of the line, not of the batch boundary or the ingest time. | Each parser reads the record's own timestamp. | Missing timestamp → `time.Now()` (Claude, Codex, Grok); Cursor assistant lines inherit the previous user line's tag in a full read but the file mtime in a tail read; Cursor `(UTC+10)` offsets are dropped. | **violated** (D7, D8) |
+| I14 | Session attributes taken from a header (subagent, model) do not depend on the batch boundary. | Nothing: parsers keep header state per call. | A Codex tail batch without `session_meta` / `turn_context`. | **violated** (D5) |
+| I15 | A failed file in a batch rolls back alone and is retried; the others commit. | `SAVEPOINT ingest_file` per file; `queueIngestRetry`. | The self-tool-use cache is cleared for the whole batch (acknowledged in a comment); harmless. | holds (argument; 🎯T208 tests) |
+
+### Query
+
+| # | Invariant | Maintained by | How it can break | Status |
+|---|---|---|---|---|
+| Q1 | Every search hit names a row that exists, and its displayed title, body and session are that row's. | Per-corpus hydration by rowid. | The message channel of `UnifiedSearch` passes compaction and vault results from `SearchExcluding` on as message ids. | **violated** (D4) |
+| Q2 | A committed, non-noise message that matches is returned unless `limit` better hits exist. | FTS triggers on insert; filters inside the FTS query before `LIMIT`. | Stale FTS rowids (rows deleted after a stem batch was read) count towards `LIMIT` when no filter is on, then are dropped. | violated under a race (D9) |
+| Q3 | A deleted or noise message is not returned. | Explicit FTS `delete` commands on every update/delete path. | The stem backfill writes rows read before a delete, a noise flip or a text refresh; `DedupeEntries` leaves `tool_outputs` rows of deleted messages. | violated under a race (D9); orphan tool output (D10) |
+| Q4 | A session whose source file was removed stays searchable and is tagged `deleted_at`. | Ingest never deletes; `ReconcileSourceState` tags. | — | holds (Codex test re-run, section 8) |
+
 
 ## 3. Models and checks
 
