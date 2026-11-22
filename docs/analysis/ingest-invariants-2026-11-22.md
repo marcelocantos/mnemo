@@ -8,7 +8,8 @@ restarts and crashes mid-transaction? And on the query side: can a search
 return a line from a session that was removed, or miss one that is
 committed?
 
-Status: in progress. Sections are filled and committed as they are done.
+Status: complete, except the runs listed at the end of section 3, which stopped when the scratch
+volume (`/Volumes/Storage`) stopped answering at 10:51 on 2026-11-23.
 
 **Answer in brief.** Not in every case. On the ordinary path (append-only files, events
 delivered, one writer at a time) each keyed line is indexed once, in file order, with its own
@@ -122,9 +123,9 @@ bound)**, **violated** (with the defect number in section 4), **gap**
 | # | Invariant | Maintained by | How it can break | Status |
 |---|---|---|---|---|
 | I1 | A committed offset is 0, or the byte just past a newline, or the end of a complete JSON object at EOF. | `scanJSONL` stops before an unterminated tail (`jsonl_lines.go:294`); `legacyJSONLBoundary` repairs old cursors. | A legacy cursor inside a line (repaired), a proper prefix of a JSON object that is itself valid JSON (impossible: braces must close). | holds (argument; 🎯T203 tests) |
-| I2 | Rows and the cursor that covers them commit in one transaction; a crash at any point leaves both or neither. | `putIngestCursor` runs in the write transaction; `commitIngest` publishes memory only after `Commit`. | A write outside the transaction. `adoptCursorStoreFingerprint` writes outside one but only adopts a fingerprint. | holds (argument; model `CursorSound` outside D1; subprocess crash test, section 8) |
+| I2 | Rows and the cursor that covers them commit in one transaction; a crash at any point leaves both or neither. | `putIngestCursor` runs in the write transaction; `commitIngest` publishes memory only after `Commit`. | A write outside the transaction. `adoptCursorStoreFingerprint` writes outside one but only adopts a fingerprint. | holds (argument; Codex subprocess crash test re-run, section 8; the model's crash/restart steps reached no counterexample of their own) |
 | I3 | Every line below a committed cursor, in the generation that cursor names (its prefix hash, size and mtime), is stored. | I2, plus `checkJSONLResume` and `snapshot.check` before the cursor is written. | A writer that records the fingerprint of a generation whose lines it never read or compared. | **violated** (D1) |
-| I4 | Published memory (`Store.offsets`, `gens`) equals the durable cursor after every commit. | `commitIngest` under `s.mu`, same MAX/absolute rule as the SQL. | Publication rule differing from the SQL rule. Legacy prefix stamped in memory only (documented). | holds (model `MemMirrorsDb`, all configs) |
+| I4 | Published memory (`Store.offsets`, `gens`) equals the durable cursor after every commit. | `commitIngest` under `s.mu`, same MAX/absolute rule as the SQL. | Publication rule differing from the SQL rule. Legacy prefix stamped in memory only (documented). | holds (argument; no `MemMirrorsDb` counterexample in any explored state, no complete run; section 3) |
 | I5 | Within one generation the committed cursor never decreases. | `MAX(old, new)` for non-absolute writes. | An absolute (restarted) write of an older parse of the same generation committing after a newer one. | **violated** (D2) |
 | I6 | A keyed record (native uuid, synthetic `<family>-<session>-<offset>`, Omp id) is stored at most once per session. | `idx_entries_session_uuid*` + `INSERT OR IGNORE`; replay consumes stored content. | `appendOffsetCollision` assigning a fresh uuid to a record that is already stored; replay keys that differ for the same record because a parser stamped batch-dependent fields into `raw`. | **violated** (D2, D3c, D6) |
 | I7 | A record without a uuid is stored at most once. | `ingestClaudeOnce` skips lines at or below the published cursor. Nothing in `writeParsedFile`. | Two readers covering the same byte range: `IngestAll` vs the watcher, or two cursors for one file. | **violated** (D3b; Codex overlap test) |
@@ -219,7 +220,20 @@ The first version of the `"regress"` fix (stored prefix compared with the *snaps
 stale snapshot is the shorter one. That fix was corrected (section 4, D2) and the remaining
 configurations re-run as round 3.
 
-*Round 3*: (pending)
+*Round 3* (the corrected `"regress"` fix, then `CursorMonotonic` refined to compare only cursors
+of the file's current generation): `ClaudeSR` found one more stale-write trace, a restarted parse
+of an empty file landing after the file had been rewritten (section 4, D2, last paragraph). With
+the other fixes that write is harmless (the next read indexes the new record), so the property was
+refined rather than another fix added.
+
+*Not completed.* The re-run of every configuration under the refined property (`ClaudeS`,
+`OffsetS`, `ClaudeSR`, `OffsetSR`, `OffsetSRC`, `ClaudeAnonSR`, `OffsetAlias`, `ClaudeAnonAlias`,
+`DropEvents`, `KeepMtime`, `PrefixWindow`) was queued behind other sessions' jobs and then
+cancelled when the scratch volume holding TLC and its state stopped answering. So no
+configuration with all fixes applied has been checked to completion: the model shows each defect
+and that each fix removes the counterexample TLC found first, not that the fixes together are
+sufficient. `MemMirrorsDb` and `NoDuplicate` were never the first violation in any run (no
+counterexample found within the explored states), which is weaker than a complete run.
 
 
 ## 4. Confirmed defects
@@ -362,9 +376,10 @@ at or below `offsets[path]` in `writeParsedFile` as `ingestClaudeOnce` already d
 caller decide again (a new error that `ingestParsed`/`ingestFile` and the batch writer's retry
 queue treat as "re-run `jsonlResume`"); returning `errTranscriptReplaced` also works but restarts
 from 0 and tags the session `rewritten_at` when nothing was rewritten. This is the model's
-`"stale"` fix; section 3 gives the TLC results with it applied, and `fixes/fix-d1-stale-decision.patch`
-(re-validation only, via `errTranscriptReplaced`) is checked against the reproductions in
-section 3 as well.
+`"stale"` fix: with it, the first counterexample TLC finds is no longer a `CursorSound` one but
+D2 (section 3, round 2). `fixes/fix-d1-stale-decision.patch` is the re-validation half, via
+`errTranscriptReplaced`; its run against the reproductions and the existing ingest tests was
+stopped by the volume outage, so it is unvalidated.
 
 ### D2. A stale restarted batch never moves the cursor back, and a re-read never duplicates a stored record — medium-low
 
