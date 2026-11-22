@@ -563,6 +563,13 @@ are excluded whenever a filter is on.
   across processes and every stale-decision race of D1/D2 applies. By reading; the stall needs a
   second backend (an upgrade handoff) and a 2 s pause, which this machine's load (one-minute load
   above 190 during this run) makes less unlikely than it sounds.
+- **U10. On Windows, a directory created together with its parent gets no watch.** The fsnotify
+  backend adds a watch for a directory when it sees that directory's `Create`
+  (`fswatch/watch_other.go:118-140`), not for subdirectories that already exist by then. Codex
+  creates `sessions/<YYYY>/<MM>/<DD>/` in one call, so on the first day of a month (and of a year)
+  the day directory is never watched; its rollouts get no events, the poll knows no cursor for
+  them, and they wait for the next start. Also: a file created in a new directory before the watch
+  is added loses its `Create` (later writes are seen). By reading; Windows was not run here.
 - **U8. A stale `store.db` parse can move its fingerprint back** (absolute writes for every
   `store.db`, `store.go:4735`); the next poll re-reads, so it should self-heal. Not tested.
 
