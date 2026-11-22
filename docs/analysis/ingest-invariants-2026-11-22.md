@@ -327,9 +327,13 @@ Form 3 is shown by the TLC traces only.
 published cursor: require `snapshot.start <= offsets[path]` and `size >= offsets[path]`, compare
 inode and the prefix of `min(offsets[path], 64 KiB)` with no shortcut for start 0, and skip lines
 at or below `offsets[path]` in `writeParsedFile` as `ingestClaudeOnce` already does; compare
-`appendOffsetCollision`'s cursor with the re-anchored start. A failed check is
-`errTranscriptReplaced` (retry from 0 with replay). This is the model's `"stale"` fix; section 3
-gives the TLC results with it applied.
+`appendOffsetCollision`'s cursor with the re-anchored start. A failed check should make the
+caller decide again (a new error that `ingestParsed`/`ingestFile` and the batch writer's retry
+queue treat as "re-run `jsonlResume`"); returning `errTranscriptReplaced` also works but restarts
+from 0 and tags the session `rewritten_at` when nothing was rewritten. This is the model's
+`"stale"` fix; section 3 gives the TLC results with it applied, and `fixes/fix-d1-stale-decision.patch`
+(re-validation only, via `errTranscriptReplaced`) is checked against the reproductions in
+section 3 as well.
 
 ### D2. A stale restarted batch never moves the cursor back, and a re-read never duplicates a stored record — medium-low
 
