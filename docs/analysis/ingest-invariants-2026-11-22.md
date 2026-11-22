@@ -389,8 +389,8 @@ re-read costs time and duplicates only records without a uuid. A stale restarted
 is never rejected: `snapshot.check` has no prefix to compare and returns early
 (`jsonl_lines.go:377`), so it can reset the cursor to 0 after the file has grown and been rewritten
 (round 3 found this with the other fixes applied, where the next read then indexes the new record
-correctly; without the `"collide"` fix the re-read from 0 duplicates every stored record of a
-tagged offset-keyed session).
+correctly; without the `"collide"` fix the re-read from 0 of a tagged offset-keyed session stores
+again every line whose offset key is already taken, by the mechanism the repro shows).
 
 *Repro.* `TestIngestAnalysisStaleRestartedBatchRegressesCursor`: `cursor moved back from 496 to 328
 for the same generation`, `appended record stored 2 times, want 1`.
