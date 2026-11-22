@@ -1,0 +1,23 @@
+ClaudeSR.cfg, round 3 (corrected "regress" fix, CursorMonotonic before refinement).
+TLC: Action property CursorMonotonic is violated; 379,820 distinct states; trace 15; 2 min 23 s.
+Copied by hand from trace_diff.py output printed during the run (the raw TLC output stayed on the
+scratch volume, which stopped answering). Variables that did not change, and snap/dec/dirty/tries,
+are omitted. Step 1 is Init with content <<1>>, B starting.
+
+--- 2: <Decide("B")>          B: resume at 0 (unknown file)
+--- 3: <Parse("B")>
+--- 4: <Write("B")>           dbC.off=1 sig=<<1>> gepoch=0; rows {1}
+--- 5: <Crash>
+--- 6: <Restart>              mem.off=1 sig=<<1>> ino unknown; B starts again
+--- 7: <Truncate>             content=<<>> epoch=1 mtime=2
+--- 8: <Deliver>              W1 starts
+--- 9: <Decide("W1")>         restarted (shorter)
+--- 10: <Decide("B")>         restarted (shorter)
+--- 11: <Parse("B")>          B's snapshot: <<>> (size 0, epoch 1)
+--- 12: <AppendLine>          content=<<2>> mtime=3
+--- 13: <Write("W1")>         restarted: rows {1,2}; dbC.off=1 sig=<<2>> gepoch=1; tag
+--- 14: <Rewrite>             content=<<3>> epoch=2 mtime=4 (same size)
+--- 15: <Write("B")>          B's empty snapshot passes SnapOK (nothing to compare);
+                              the stored generation (<<2>>) is no longer the file, so the
+                              corrected regress fix allows the absolute write:
+                              dbC.off=0 sig=<<>> gepoch=1  -> CursorMonotonic (old form) fails

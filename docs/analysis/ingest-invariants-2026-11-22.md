@@ -155,8 +155,9 @@ bound)**, **violated** (with the defect number in section 4), **gap**
 `ingest-invariants-2026-11-22/model/MnemoIngest.tla` models one transcript path end to end. A
 line is one unit and an offset is a line count; a record id (rid) is a line's content identity,
 so the same rid in two generations is the same record. The file can be appended to, renamed over
-(a copy of the same records, or the same plus one), truncated in place, or rewritten in place at
-the same size (optionally keeping mtime: the 🎯T204 gap). Actors:
+(a copy of the same records, the same plus one, or the same with its first record replaced),
+truncated in place, or rewritten in place at the same size (optionally keeping mtime: the 🎯T204
+gap). Actors:
 
 | Model | Code |
 |---|---|
@@ -177,13 +178,17 @@ look past it:
 - `"stale"`: after taking the connection, a non-restarted read is re-anchored at the published
   cursor (start ≤ cursor, file not shorter than it, inode and prefix equal, no start-0 shortcut;
   lines at or below it skipped by every writer; the collision test uses the re-anchored start).
-- `"regress"`: a restarted write of the generation already stored uses `MAX`.
+- `"regress"`: a restarted write uses `MAX` when the stored generation is still the file (the
+  file's first `min(stored offset, window)` lines equal the stored prefix), as
+  `fixes/fix-d2-regress.patch`.
 - `"collide"`: `appendOffsetCollision` first skips a record whose content is already stored.
 
 Properties: `NoDuplicate` (I6/I7), `CursorSound` (I3), `MemMirrorsDb` (I4), `NoLossWhenQuiet`
 (I9/I10: when no actor, event, retry or poll nomination is pending, every line of the file is
-stored), and the action property `CursorMonotonic` (I5: within one generation, tracked by a ghost
-epoch, the cursor never decreases).
+stored), and the action property `CursorMonotonic` (I5: while the stored and the new cursor both
+belong to the file's current generation, tracked by a ghost epoch, the cursor never decreases;
+rounds 1-2 and the first round-3 run used an earlier form that compared any two cursors of the
+same epoch).
 
 Bounds: 3 records, 3 file mutations (2 with `Alias`), 1 crash, prefix window 9 lines (larger than
 any file, so the 64 KiB gap is off) except `PrefixWindow`. No symmetry: rids carry positions.
@@ -222,7 +227,9 @@ configurations re-run as round 3.
 
 *Round 3* (the corrected `"regress"` fix, then `CursorMonotonic` refined to compare only cursors
 of the file's current generation): `ClaudeSR` found one more stale-write trace, a restarted parse
-of an empty file landing after the file had been rewritten (section 4, D2, last paragraph). With
+of an empty file landing after the file had been rewritten (section 4, D2;
+`results/tlc-round3/ClaudeSR.trace.txt`, copied by hand because the raw output stayed on the
+volume). With
 the other fixes that write is harmless (the next read indexes the new record), so the property was
 refined rather than another fix added.
 
