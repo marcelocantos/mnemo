@@ -244,6 +244,11 @@ under `docs/analysis/ingest-invariants-2026-11-22/` and its observed output
 `61357ee`. Tests from the Codex run are marked *(Codex)*: kept after
 re-running them (section 8).
 
+The "smallest fix" for D1, D2, D3, D4 and D6 is also written as a diff under `fixes/` (never
+applied to the tree; `run.go -patch` overlays it on sandbox copies). Their validation run, against
+these reproductions and the existing ingest tests, was stopped by the volume outage: they are
+unvalidated sketches.
+
 ### D4. A unified-search hit shows the row it names — high
 
 *Why high:* on the default MCP search path (`mnemo_search` → `UnifiedSearchOpts`, message corpus
@@ -412,7 +417,12 @@ correctly; without the `"collide"` fix the re-read from 0 of a tagged offset-key
 again every line whose offset key is already taken, by the mechanism the repro shows).
 
 *Repro.* `TestIngestAnalysisStaleRestartedBatchRegressesCursor`: `cursor moved back from 496 to 328
-for the same generation`, `appended record stored 2 times, want 1`.
+for the same generation`, `appended record stored 2 times, want 1`. It calls the functions `IngestAll`
+uses, in the trace's order. A version through the unmodified `IngestAll()`
+(`TestIngestAnalysisStaleRestartedRealIngestAll`) did not reach the interleaving under this
+machine's load: `runWriter` committed before the watcher had parked on the connection, and the
+test reports that (`results/repro-real-ingestall-v2.txt`); its corrected orchestration was not
+run before the volume outage.
 
 *Smallest fix.* Two lines of defence, either suffices for the duplicate: (a) an absolute write
 uses `MAX` when the stored generation is still the file: the file is the snapshot's inode, at least
