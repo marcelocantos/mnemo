@@ -745,4 +745,7 @@ unknown there, so every inode-based check in section 2 falls back to the prefix 
 **Runs:** all test runs used `run.go` (private `GOCACHE`, `HOME`, `TMPDIR`, agent homes and
 `MNEMO_HOME` under `scratch-root`; `GOPROXY=off`; `GOMAXPROCS=2`; `-p=1`) through Pueue. No
 installed service, live database, real transcript or MCP tool was touched. No product code or
-existing test was changed.
+existing test was changed. The scratch directory
+(`/Volumes/Storage/worktrees/mnemo-ingest-analysis-2026-11-22`: private build cache, TLC state,
+raw outputs) could not be removed because that volume stopped answering; everything the report
+cites was copied into `ingest-invariants-2026-11-22/results/` first, except the cancelled runs.
