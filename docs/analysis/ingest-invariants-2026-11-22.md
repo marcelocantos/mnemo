@@ -129,7 +129,52 @@ bound)**, **violated** (with the defect number in section 4), **gap**
 
 ## 3. Models and checks
 
-(pending)
+### The model
+
+`ingest-invariants-2026-11-22/model/MnemoIngest.tla` models one transcript path end to end. A
+line is one unit and an offset is a line count; a record id (rid) is a line's content identity,
+so the same rid in two generations is the same record. The file can be appended to, renamed over
+(a copy of the same records, or the same plus one), truncated in place, or rewritten in place at
+the same size (optionally keeping mtime: the 🎯T204 gap). Actors:
+
+| Model | Code |
+|---|---|
+| `Decide(a)` = `Resume(k)` | `jsonlResume` (`jsonl_lines.go:143`), including inode stamping |
+| `Parse(a)` snapshot (inode, size, mtime, content) | `scanJSONL` bounded by the size at open |
+| `Write(a)`, one atomic step | the writer transaction on the single connection: `checkJSONLResume`, replay (`loadTranscriptReplay`/`next`/`allocate`), `INSERT OR IGNORE` on the family's key, `appendOffsetCollision`, `tagSourceStatus`, `putIngestCursor` with `snapshot.check`, `Commit`, `commitIngest` publication |
+| `W1` (and `W2` with `Alias`) | `Watch` → debouncer (one callback per key in flight, a dirty bit re-runs once) → `ingestFile`. The Claude family parses inside the transaction and skips lines at or below the cursor read after BEGIN (`ingestClaudeOnce`); other families parse, then write (`ingestParsedOnce`); a replaced file is retried once from 0, then queued |
+| `Poll(k)` | `safetyPoll`/`PollTracker`: known keys only, nominated on retry or `size > cursor` |
+| `B` | `IngestAll`: walk-time decision, worker parse, batch write (`writeParsedFile`); a failed write queues a retry |
+| `Crash`, `Restart` | process death; `New` reloads `ingest_state` (no inode); `IngestAll` runs again |
+
+Record keys follow the family: `Family = "claude"` keys by native uuid (or none, for rids in
+`Anon`), `Family = "offset"` keys by line position (Codex/Grok/Cursor/Omp without id). `Alias =
+TRUE` gives the file two keys (walk spelling `P2` for `IngestAll` and the poll, resolved spelling
+`P1` for the watcher). `Fixes` switches on candidate fixes, so each finding can be patched out to
+look past it:
+
+- `"stale"`: after taking the connection, a non-restarted read is re-anchored at the published
+  cursor (start ≤ cursor, file not shorter than it, inode and prefix equal, no start-0 shortcut;
+  lines at or below it skipped by every writer; the collision test uses the re-anchored start).
+- `"regress"`: a restarted write of the generation already stored uses `MAX`.
+- `"collide"`: `appendOffsetCollision` first skips a record whose content is already stored.
+
+Properties: `NoDuplicate` (I6/I7), `CursorSound` (I3), `MemMirrorsDb` (I4), `NoLossWhenQuiet`
+(I9/I10: when no actor, event, retry or poll nomination is pending, every line of the file is
+stored), and the action property `CursorMonotonic` (I5: within one generation, tracked by a ghost
+epoch, the cursor never decreases).
+
+Bounds: 3 records, 3 file mutations (2 with `Alias`), 1 crash, prefix window 9 lines (larger than
+any file, so the 64 KiB gap is off) except `PrefixWindow`. No symmetry: rids carry positions.
+Checked with TLC 2026.02.28, `-workers 2`, BFS. `model/gen_cfgs.py` writes the configurations;
+`model/trace_diff.py` prints a counterexample as per-step changes. Abstractions to keep in mind:
+partial lines are not modelled (🎯T203 is covered by tests), the Claude watcher's mid-stream
+commits are folded into one commit, and one file and one session are modelled.
+
+### Results
+
+(pending: filled as runs finish)
+
 
 ## 4. Confirmed defects
 
