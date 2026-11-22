@@ -347,7 +347,9 @@ Write(a) ==
            \* The published generation is the file now (and SnapOK shows the
            \* snapshot is a prefix of the file now): an absolute write would
            \* only move the cursor back over it.
-           sameGen == c.exists /\ c.gino = ino /\ c.off <= Len(content)
+           \* As fixes/fix-d2-regress.patch: prefix only (the inode is not
+           \* persisted).
+           sameGen == c.exists /\ c.off <= Len(content)
                       /\ c.sig = Sig(content, c.off)
            absolute == s.restarted /\ ~("regress" \in Fixes /\ sameGen)
            newOff == IF absolute THEN s.end ELSE Max(c.off, s.end)
