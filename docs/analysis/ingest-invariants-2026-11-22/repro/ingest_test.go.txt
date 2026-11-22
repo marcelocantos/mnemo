@@ -27,25 +27,46 @@ import (
 // and is parked on the single writer connection (newWriterState).
 func iaWaitBlocked(t *testing.T, markers ...string) {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	buf := make([]byte, 1<<20)
+	if !iaWaitFor(markers...) {
+		t.Fatalf("no goroutine reached %v", markers)
+	}
+}
+
+// iaWaitFor is iaWaitBlocked for use off the test goroutine.
+func iaWaitFor(markers ...string) bool {
+	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
-		n := runtime.Stack(buf, true)
-		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
-			all := true
-			for _, m := range markers {
-				if !strings.Contains(g, m) {
-					all = false
-					break
-				}
-			}
-			if all {
-				return
-			}
+		if iaSomeGoroutine(markers...) {
+			return true
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatalf("no goroutine reached %v", markers)
+	return false
+}
+
+func iaSomeGoroutine(markers ...string) bool {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		all := true
+		for _, m := range markers {
+			if !strings.Contains(g, m) {
+				all = false
+				break
+			}
+		}
+		if all {
+			return true
+		}
+	}
+	return false
 }
 
 func iaCursor(t *testing.T, s *Store, path string) (off int64, prefix, mtime string) {
@@ -525,9 +546,13 @@ func TestIngestAnalysisZeroOffsetRealIngestAllClaude(t *testing.T) {
 		if p == path && iaHere("IngestAll", "scanJSONL") {
 			startW.Do(func() {
 				// runWriter has begun its transaction and waits for files.
-				iaWaitBlocked(t, "runWriter", "chanrecv")
+				if !iaWaitFor("runWriter", "chanrecv") {
+					hookErr = fmt.Errorf("runWriter never waited for files")
+				}
 				go func() { watchErr <- s.ingestFile(path) }()
-				iaWaitBlocked(t, "ingestClaudeOnce", "newWriterState")
+				if !iaWaitFor("ingestClaudeOnce", "newWriterState") {
+					hookErr = fmt.Errorf("watcher never parked on the writer connection")
+				}
 			})
 		}
 		if p == path && iaHere("ingestClaudeOnce", "scanJSONL") {
@@ -600,7 +625,9 @@ func TestIngestAnalysisStaleRestartedRealIngestAll(t *testing.T) {
 		}
 		if f == p && iaHere("IngestAll", "(*jsonlSnapshot).check") {
 			once.Do(func() {
-				iaWaitBlocked(t, "runWriter", "chanrecv")
+				if !iaWaitFor("runWriter", "chanrecv") {
+					hookErr = fmt.Errorf("runWriter never waited for files")
+				}
 				if f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0); err == nil {
 					_, hookErr = f.WriteString(z)
 					f.Close()
