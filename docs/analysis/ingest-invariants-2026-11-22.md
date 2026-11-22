@@ -208,80 +208,6 @@ MCP renderer prints Title, Meta and Body (`internal/tools/search_unified.go:88-1
 (`search_unified.go:234`), and give compactions their own corpus kind so they are hydrated from
 `compactions`. Cost: one corpus entry and a hydrate SQL; the `SearchExcluding` path is unchanged.
 
-### D1. A resume decision is re-validated against what other writers committed since — medium
-
-*Why medium:* the loss is permanent, silent and conceals itself (the cursor adopts the new file's
-fingerprint, so neither a later read, the startup walk nor `SourceDrift` will look again), but it
-needs `IngestAll` and the watcher on the same transcript during startup catch-up and an in-place
-rewrite or truncation inside that window.
-
-*Mechanism.* A reader decides its offset from the published cursor (`jsonlResume`) before it holds
-the writer connection; another writer can commit in between. Three forms, all found by TLC and
-mapped to code:
-
-1. *Watcher, Claude, from byte 0* (TLC `Claude.cfg`, 9 steps). The file is unknown, so the
-   watcher's decision is "offset 0". `IngestAll` commits first; the file is then rewritten in
-   place. `ingestClaudeOnce` reads `alreadyIndexed` after BEGIN (`store.go:7597`) and skips every
-   line at or below it *before* any generation check (`store.go:7717`); the final
-   `checkJSONLResume` returns at once because the read started at 0 (`jsonl_lines.go:337`).
-   `putIngestCursor` then stores the rewritten file's prefix hash, size and mtime
-   (`jsonl_lines.go:440-452`, `excluded.offset >= offset` with equal offsets).
-2. *Batch writer, offset-keyed family, from byte 0* (TLC `Offset.cfg`, 10 steps). `IngestAll`'s
-   walk queued the unknown file from 0; the watcher indexes it; it is rewritten in place; the
-   worker parses the rewritten file and `writeParsedFile` writes it as a first read. Every
-   synthetic uuid `codex-<session>-<offset>` is already held by the old record at that offset, so
-   `INSERT OR IGNORE` drops the new record (`store.go:4593`), `appendOffsetCollision` does not fire
-   because the cursor is not at the read's start (`jsonl_lines.go:689-694`), and the fingerprint is
-   replaced.
-3. *A decision older than a restarted generation* (TLC `ClaudeZ`/`OffsetZ` runs, which patch only
-   the start-0 shortcut, 15-16 steps). The watcher decided "resume at O"; the file was truncated
-   and `IngestAll` committed the truncated generation's shorter cursor; the file regrew. The
-   prefix comparison in `checkJSONLResume` covers only `min(published offset, 64 KiB)` bytes, so
-   it passes, and the read starts at O, above the published cursor: the regrown bytes below O are
-   never read. The offset-keyed variant drops a regrown line whose synthetic key matches an old
-   line because the read started below the cursor.
-
-*Repro.* `repro/ingest_test.go.txt` `TestIngestAnalysisZeroOffsetWatchSkipsRewriteClaude` (real
-`ingestFile` parked on the writer connection; output: `rewritten record indexed 0 times … recorded_mtime
-now equals the file's: true … SourceDrift (rewritten=0)`) and
-`TestIngestAnalysisZeroOffsetBatchDropsRewriteCodex` (`rewritten Codex record indexed 0 times`).
-Form 3 is shown by the TLC traces only.
-
-*Smallest fix.* After taking the writer connection, re-anchor every non-restarted read at the
-published cursor: require `snapshot.start <= offsets[path]` and `size >= offsets[path]`, compare
-inode and the prefix of `min(offsets[path], 64 KiB)` with no shortcut for start 0, and skip lines
-at or below `offsets[path]` in `writeParsedFile` as `ingestClaudeOnce` already does; compare
-`appendOffsetCollision`'s cursor with the re-anchored start. A failed check is
-`errTranscriptReplaced` (retry from 0 with replay). This is the model's `"stale"` fix; section 3
-gives the TLC results with it applied.
-
-### D2. A stale restarted batch never moves the cursor back, and a re-read never duplicates a stored record — medium
-
-*Why medium:* creates permanent, searchable duplicate messages that `DedupeEntries` cannot remove
-(the copy carries a fresh `mnemo-replay:` uuid, so it is not in a `(session_id, uuid)` group), for
-Codex, Grok, Cursor and Omp records without a native id. Needs a transcript replaced while the
-daemon was down and appended during the catch-up.
-
-*Mechanism* (repro below; section 3 gives the TLC runs). `IngestAll`'s walk and the watcher both
-decide "restarted" for a replaced file. The worker parses the replacement; the producer appends;
-the watcher reads the whole replacement and commits an absolute cursor at the new end. The batch
-writer then writes its older parse, also absolute (`writeParsedFile` passes `pf.restarted`,
-`store.go:4735`; `putIngestCursor` replaces the offset, `jsonl_lines.go:440`; `commitIngest`
-publishes it, `store.go:4424`). The cursor moves back over records already stored. The next read
-starts at the regressed cursor; each record's synthetic uuid is taken, and because the cursor
-equals the read's start and the session carries `rewritten_at`, `appendOffsetCollision`
-(`jsonl_lines.go:678`) calls `allocate`, which checks only uuid occupancy, not content
-(`jsonl_lines.go:647`), and the record is stored again.
-
-*Repro.* `TestIngestAnalysisStaleRestartedBatchRegressesCursor`: `cursor moved back from 496 to 328
-for the same generation`, `appended record stored 2 times, want 1`.
-
-*Smallest fix.* Two lines of defence, either suffices for the duplicate: (a) an absolute write
-whose stored generation is the snapshot's (same stored prefix hash for `min(stored offset, 64 KiB)`
-and stored offset ≤ snapshot size) uses `MAX` (model fix `"regress"`); (b) in the collision path,
-consult `appendReplay.counts[key]` and skip a record whose content is already stored (model fix
-`"collide"`).
-
 ### D3. Every configured root is walked and keyed by one canonical spelling — medium
 
 *Why medium:* configuration-dependent (a symlinked `~/.claude`, `~/.codex`, `projects` directory
@@ -333,6 +259,81 @@ first batch that inserts a message fixes `session_summary.session_type` (schema 
 *Smallest fix.* Persist the header state per session (it already reaches `session_meta`: read
 `source`/`project`/model back from `session_meta` when a batch has no header), or parse the first
 line of the file on a tail read.
+
+### D1. A resume decision is re-validated against what other writers committed since — medium-low
+
+*Why medium-low:* the loss is permanent, silent and conceals itself (the cursor adopts the new
+file's fingerprint, so neither a later read, the startup walk nor `SourceDrift` will look again),
+but it needs `IngestAll` and the watcher on the same transcript during startup catch-up and a
+rewrite or truncation inside that window. The producers mostly append; a sync client that
+replaces files (a synced `~/.claude`) would make it common.
+
+*Mechanism.* A reader decides its offset from the published cursor (`jsonlResume`) before it holds
+the writer connection; another writer can commit in between. Three forms, all found by TLC and
+mapped to code:
+
+1. *Watcher, Claude, from byte 0* (TLC `Claude.cfg`, 9 steps). The file is unknown, so the
+   watcher's decision is "offset 0". `IngestAll` commits first; the file is then rewritten in
+   place. `ingestClaudeOnce` reads `alreadyIndexed` after BEGIN (`store.go:7597`) and skips every
+   line at or below it *before* any generation check (`store.go:7717`); the final
+   `checkJSONLResume` returns at once because the read started at 0 (`jsonl_lines.go:337`).
+   `putIngestCursor` then stores the rewritten file's prefix hash, size and mtime
+   (`jsonl_lines.go:440-452`, `excluded.offset >= offset` with equal offsets).
+2. *Batch writer, offset-keyed family, from byte 0* (TLC `Offset.cfg`, 10 steps). `IngestAll`'s
+   walk queued the unknown file from 0; the watcher indexes it; it is rewritten in place; the
+   worker parses the rewritten file and `writeParsedFile` writes it as a first read. Every
+   synthetic uuid `codex-<session>-<offset>` is already held by the old record at that offset, so
+   `INSERT OR IGNORE` drops the new record (`store.go:4593`), `appendOffsetCollision` does not fire
+   because the cursor is not at the read's start (`jsonl_lines.go:689-694`), and the fingerprint is
+   replaced.
+3. *A decision older than a restarted generation* (TLC `ClaudeZ`/`OffsetZ` runs, which patch only
+   the start-0 shortcut, 15-16 steps). The watcher decided "resume at O"; the file was truncated
+   and `IngestAll` committed the truncated generation's shorter cursor; the file regrew. The
+   prefix comparison in `checkJSONLResume` covers only `min(published offset, 64 KiB)` bytes, so
+   it passes, and the read starts at O, above the published cursor: the regrown bytes below O are
+   never read. The offset-keyed variant drops a regrown line whose synthetic key matches an old
+   line because the read started below the cursor.
+
+*Repro.* `repro/ingest_test.go.txt` `TestIngestAnalysisZeroOffsetWatchSkipsRewriteClaude` (real
+`ingestFile` parked on the writer connection; output: `rewritten record indexed 0 times … recorded_mtime
+now equals the file's: true … SourceDrift (rewritten=0)`) and
+`TestIngestAnalysisZeroOffsetBatchDropsRewriteCodex` (`rewritten Codex record indexed 0 times`).
+Form 3 is shown by the TLC traces only.
+
+*Smallest fix.* After taking the writer connection, re-anchor every non-restarted read at the
+published cursor: require `snapshot.start <= offsets[path]` and `size >= offsets[path]`, compare
+inode and the prefix of `min(offsets[path], 64 KiB)` with no shortcut for start 0, and skip lines
+at or below `offsets[path]` in `writeParsedFile` as `ingestClaudeOnce` already does; compare
+`appendOffsetCollision`'s cursor with the re-anchored start. A failed check is
+`errTranscriptReplaced` (retry from 0 with replay). This is the model's `"stale"` fix; section 3
+gives the TLC results with it applied.
+
+### D2. A stale restarted batch never moves the cursor back, and a re-read never duplicates a stored record — medium-low
+
+*Why medium-low:* creates permanent, searchable duplicate messages that `DedupeEntries` cannot remove
+(the copy carries a fresh `mnemo-replay:` uuid, so it is not in a `(session_id, uuid)` group), for
+Codex, Grok, Cursor and Omp records without a native id. Needs a transcript whose first 64 KiB changed (or that
+shrank) while the daemon was down, and an append during the catch-up.
+
+*Mechanism* (repro below; section 3 gives the TLC runs). `IngestAll`'s walk and the watcher both
+decide "restarted" for a replaced file. The worker parses the replacement; the producer appends;
+the watcher reads the whole replacement and commits an absolute cursor at the new end. The batch
+writer then writes its older parse, also absolute (`writeParsedFile` passes `pf.restarted`,
+`store.go:4735`; `putIngestCursor` replaces the offset, `jsonl_lines.go:440`; `commitIngest`
+publishes it, `store.go:4424`). The cursor moves back over records already stored. The next read
+starts at the regressed cursor; each record's synthetic uuid is taken, and because the cursor
+equals the read's start and the session carries `rewritten_at`, `appendOffsetCollision`
+(`jsonl_lines.go:678`) calls `allocate`, which checks only uuid occupancy, not content
+(`jsonl_lines.go:647`), and the record is stored again.
+
+*Repro.* `TestIngestAnalysisStaleRestartedBatchRegressesCursor`: `cursor moved back from 496 to 328
+for the same generation`, `appended record stored 2 times, want 1`.
+
+*Smallest fix.* Two lines of defence, either suffices for the duplicate: (a) an absolute write
+whose stored generation is the snapshot's (same stored prefix hash for `min(stored offset, 64 KiB)`
+and stored offset ≤ snapshot size) uses `MAX` (model fix `"regress"`); (b) in the collision path,
+consult `appendReplay.counts[key]` and skip a record whose content is already stored (model fix
+`"collide"`).
 
 ### D12. A dropped-events notice from FSEvents leads to a rescan — medium-low
 
@@ -474,7 +475,10 @@ latency is `known keys / 500` ticks (100,000 keys: about 17 minutes), and every 
 (`fswatch/poll.go:152-164`).
 
 **F7. Tests that cannot see concurrency, and one that tolerates a defect.** No test runs
-`IngestAll` and the watcher on one file; the resume tests drive one reader at a time.
+`IngestAll` and the watcher on one file; the resume tests drive one reader at a time (the T209
+fix `b8c2f5b` closed one stale-writer case in `ingestClaudeOnce` with a synthetic interleaving,
+not the batch path). `TestHitsResolveToTheirOwnRows` checks message, doc and commit hits but no
+compaction or vault result, which is where the message channel mixes id spaces (D4).
 `TestSafetyPollRecoversSilentAppend` accepts "some path stated" because the offsets use a
 different spelling (`watch_ingest_test.go:158`): it meets D3b and passes. On macOS every
 `t.TempDir()` is under `/var` → `/private/var`, so every Watch-based test runs with two cursor
