@@ -1,0 +1,60 @@
+--- 1: <Initial predicate>
+    epoch = 0
+    dbC = [ P1 |-> [ off |-> 0, sig |-> <<>>, rsize |-> 0, rmtime |-> 0, have |-> FALSE, gino |-> 0, gepoch |-> 0, gcontent |-> <<>>, exists |-> FALSE ] ]
+    content = <<1>>
+    mtime = 1
+    tag = FALSE
+    dirty = [W1 |-> FALSE]
+    snap = [ W1 |-> [ ino |-> 0, size |-> 0, mtime |-> 0, content |-> <<>>, epoch |-> 0, start |-> 0, end |-> 0, restarted |-> FALSE ], B |-> [ ino |-> 0, size |-> 0, mtime |-> 0, content |-> <<>>, epoch |-> 0, start |-> 0, end |-> 0, restarted |-> FALSE ] ]
+    evt = FALSE
+    dec = [ W1 |-> [off |-> 0, restarted |-> FALSE], B |-> [off |-> 0, restarted |-> FALSE] ]
+    nextIno = 2
+    st = [W1 |-> "idle", B |-> "start"]
+    nextRid = 2
+    muts = 0
+    ino = 1
+    crashes = 0
+    rows = {}
+    up = TRUE
+    skipped = {}
+    nextKey = 1
+    retry = [P1 |-> FALSE]
+    tries = [W1 |-> 0, B |-> 0]
+    mem = [ P1 |-> [ off |-> 0, sig |-> <<>>, rsize |-> 0, rmtime |-> 0, have |-> FALSE, ino |-> 0, known |-> FALSE ] ]
+--- 2: <AppendLine>
+    content = <<1, 2>>
+    mtime = 2
+    evt = TRUE
+    nextRid = 3
+    muts = 1
+--- 3: <Decide("B")>
+    st = [W1 |-> "idle", B |-> "decided"]
+    mem = [ P1 |-> [ off |-> 0, sig |-> <<>>, rsize |-> 0, rmtime |-> 0, have |-> FALSE, ino |-> 1, known |-> FALSE ] ]
+--- 4: <Deliver>
+    evt = FALSE
+    st = [W1 |-> "start", B |-> "decided"]
+--- 5: <Decide("W1")>
+    st = [W1 |-> "decided", B |-> "decided"]
+--- 6: <Parse("W1")>
+    snap = [ W1 |-> [ ino |-> 1, size |-> 2, mtime |-> 2, content |-> <<1, 2>>, epoch |-> 0, start |-> 0, end |-> 2, restarted |-> FALSE ], B |-> [ ino |-> 0, size |-> 0, mtime |-> 0, content |-> <<>>, epoch |-> 0, start |-> 0, end |-> 0, restarted |-> FALSE ] ]
+    st = [W1 |-> "parsed", B |-> "decided"]
+--- 7: <Write("W1")>
+    dbC = [ P1 |-> [ off |-> 2, sig |-> <<1, 2>>, rsize |-> 2, rmtime |-> 2, have |-> TRUE, gino |-> 1, gepoch |-> 0, gcontent |-> <<1, 2>>, exists |-> TRUE ] ]
+    st = [W1 |-> "end", B |-> "decided"]
+    rows = {[key |-> <<"o", 1>>, rid |-> 1], [key |-> <<"o", 2>>, rid |-> 2]}
+    mem = [ P1 |-> [ off |-> 2, sig |-> <<1, 2>>, rsize |-> 2, rmtime |-> 2, have |-> TRUE, ino |-> 1, known |-> TRUE ] ]
+--- 8: <Rewrite>
+    epoch = 1
+    content = <<3, 2>>
+    mtime = 3
+    evt = TRUE
+    nextRid = 4
+    muts = 2
+--- 9: <Parse("B")>
+    snap = [ W1 |-> [ ino |-> 1, size |-> 2, mtime |-> 2, content |-> <<1, 2>>, epoch |-> 0, start |-> 0, end |-> 2, restarted |-> FALSE ], B |-> [ ino |-> 1, size |-> 2, mtime |-> 3, content |-> <<3, 2>>, epoch |-> 1, start |-> 0, end |-> 2, restarted |-> FALSE ] ]
+    st = [W1 |-> "end", B |-> "parsed"]
+--- 10: <Write("B")>
+    dbC = [ P1 |-> [ off |-> 2, sig |-> <<3, 2>>, rsize |-> 2, rmtime |-> 3, have |-> TRUE, gino |-> 1, gepoch |-> 1, gcontent |-> <<3, 2>>, exists |-> TRUE ] ]
+    st = [W1 |-> "end", B |-> "end"]
+    skipped = {2, 3}
+    mem = [ P1 |-> [ off |-> 2, sig |-> <<3, 2>>, rsize |-> 2, rmtime |-> 3, have |-> TRUE, ino |-> 1, known |-> TRUE ] ]
