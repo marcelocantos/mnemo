@@ -348,7 +348,11 @@ mapped to code:
 `ingestFile` parked on the writer connection; output: `rewritten record indexed 0 times … recorded_mtime
 now equals the file's: true … SourceDrift (rewritten=0)`) and
 `TestIngestAnalysisZeroOffsetBatchDropsRewriteCodex` (`rewritten Codex record indexed 0 times`).
-Form 3 is shown by the TLC traces only.
+Form 1 also reproduces through the unmodified entry points, `IngestAll()` and the watcher's
+`ingestFile`, with only the `openTranscript` test seam used to order them:
+`TestIngestAnalysisZeroOffsetRealIngestAllClaude` (`rewritten record indexed 0 times through
+IngestAll + watcher … drift rewritten=0`, `results/repro-real-ingestall-v2.txt`). Form 3 is shown
+by the TLC traces only.
 
 *Smallest fix.* After taking the writer connection, re-anchor every non-restarted read at the
 published cursor: require `snapshot.start <= offsets[path]` and `size >= offsets[path]`, compare
