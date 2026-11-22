@@ -385,7 +385,12 @@ The stale absolute writer need not be `IngestAll`: TLC (`OffsetS`, 13 steps,
 `ingestParsed` retry from 0 (after a rotation made its first write fail) parses the replacement,
 `IngestAll` commits a longer read, and the watcher's retry then commits absolute. For the Claude
 family (`ClaudeS`, 14 steps) the cursor regresses but no message is duplicated (native uuids); the
-re-read costs time and duplicates only records without a uuid.
+re-read costs time and duplicates only records without a uuid. A stale restarted parse of an *empty* file
+is never rejected: `snapshot.check` has no prefix to compare and returns early
+(`jsonl_lines.go:377`), so it can reset the cursor to 0 after the file has grown and been rewritten
+(round 3 found this with the other fixes applied, where the next read then indexes the new record
+correctly; without the `"collide"` fix the re-read from 0 duplicates every stored record of a
+tagged offset-keyed session).
 
 *Repro.* `TestIngestAnalysisStaleRestartedBatchRegressesCursor`: `cursor moved back from 496 to 328
 for the same generation`, `appended record stored 2 times, want 1`.
@@ -694,14 +699,17 @@ adoption, parse head), `omp.go` (uuid); `search_unified.go` (channels, hydration
 `defect-hunts-2026-11-20.md`, `docs/audits/mutation-audit-2026-11-20.md` (skimmed for what the
 T209 tests cover), all 16 Codex partial files.
 
-**Skimmed:** `selfnoise.go` (the update and its FTS maintenance), `compactions.go` and
+**Also read in full later:** `fswatch/watch_other.go`, `selfnoise.go`, the e2e transcript journey
+(`internal/e2e/e2e_test.go`), `TestHitsResolveToTheirOwnRows`, `parseOmpFile`.
+
+**Skimmed:** `compactions.go` and
 `segments_compaction.go` (id spaces), `fswatch/filter.go`, `docs/design/grok-ingest.md`,
 `docs/design/cursor-ingest.md`, the existing resume, watch and partial-line tests.
 
 **Not reached:** the packer (`compress.go`, `compress_auto.go`) and its interplay with ingest
 (`raw_z`/`uuid_m`, 🎯T170 is covered by its own tests), `tooloutputs.go` backfill, segmentation
-(`segments*.go`, `streamseg`), images, mirrors, vault, federation, hours, the Windows watcher
-(`fswatch/watch_other.go`), the Cursor blob-refresh path in depth, the compactor, the e2e suite,
+(`segments*.go`, `streamseg`), images, mirrors, vault, federation, hours, the Cursor blob-refresh
+path beyond its FTS maintenance, the compactor, the e2e suite,
 `omp.go` beyond its uuid and timestamp. Windows was not run (only darwin/arm64 here); the inode is
 unknown there, so every inode-based check in section 2 falls back to the prefix hash.
 
