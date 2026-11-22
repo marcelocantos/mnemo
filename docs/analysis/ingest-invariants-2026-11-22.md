@@ -143,7 +143,7 @@ bound)**, **violated** (with the defect number in section 4), **gap**
 |---|---|---|---|---|
 | Q1 | Every search hit names a row that exists, and its displayed title, body and session are that row's. | Per-corpus hydration by rowid. | The message channel of `UnifiedSearch` passes compaction and vault results from `SearchExcluding` on as message ids. | **violated** (D4) |
 | Q2 | A committed, non-noise message that matches is returned unless `limit` better hits exist. | FTS triggers on insert; filters inside the FTS query before `LIMIT`. | Stale FTS rowids (rows deleted after a stem batch was read) count towards `LIMIT` when no filter is on, then are dropped. | violated under a race (D9) |
-| Q3 | A deleted or noise message is not returned. | Explicit FTS `delete` commands on every update/delete path. | The stem backfill writes rows read before a delete, a noise flip or a text refresh; `DedupeEntries` leaves `tool_outputs` rows of deleted messages. | violated under a race (D9); orphan tool output (D10) |
+| Q3 | A deleted or noise message is not returned. | Explicit FTS `delete` commands on every update/delete path. | The stem backfill writes rows read before a delete or a noise flip; `DedupeEntries` leaves `tool_outputs` rows of deleted messages. | violated under a race (D9); orphan tool output (D10) |
 | Q4 | A session whose source file was removed stays searchable and is tagged `deleted_at`. | Ingest never deletes; `ReconcileSourceState` tags. | — | holds (Codex test re-run, section 8) |
 
 
@@ -415,18 +415,19 @@ replacement=2`.
 
 *Smallest fix.* Add `"omp"` to the `dropStampedModel` sources in `replayRecord`.
 
-### D9. The stemmed index holds only rows that exist, are not noise, and carry their current text — low
+### D9. The stemmed index holds only rows that exist and are not noise — low
 
 *Why low:* a race inside the one-time 🎯T197 backfill. `stem-backfill` and `self-noise-backfill`
-are sibling startup phases (`store.go:1690-1735`) that run together on an upgrade boot, and live
-ingest (Cursor blob refresh) and a user-run `DedupeEntries` can overlap it too.
+are sibling startup phases (`store.go:1690-1735`) that run together on an upgrade boot, and a
+user-run `DedupeEntries` can overlap it too.
 
 *Mechanism.* `readStemBatch` reads rows on the read pool; `writeStemBatch` later inserts those
 values in a separate write transaction, checking only that the stem docsize row is absent
-(`stem.go:521-601`). A row deleted, flipped to noise or refreshed in between is written as it was:
-a deleted row's posting counts towards `LIMIT` when no session filter is on and is then dropped
-(a committed match is missed), a noise row becomes searchable, and a refreshed row keeps stale
-terms (a later FTS `delete` with the new text then corrupts the posting list).
+(`stem.go:521-601`). A row deleted or flipped to noise in between is written as it was: a deleted
+row's posting counts towards `LIMIT` when no session filter is on and is then dropped (a committed
+match is missed), and a noise row becomes searchable. (A Cursor blob refresh in the same window is
+safe: `refreshSidecarMessage` inserts the stem row itself, so the backfill's docsize probe then
+skips it.)
 
 *Repro* *(Codex)* `query_test.go.txt`: `TestAnalysisQueryStemDeletedCandidateHidesCommittedRow`
 (`committed_matching_rows=1 … stem_hits=2 limit_one_search_hits=0`), `TestAnalysisQueryStemNoiseRace`
