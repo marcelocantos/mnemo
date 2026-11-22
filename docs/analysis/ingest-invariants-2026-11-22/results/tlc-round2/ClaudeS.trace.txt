@@ -1,0 +1,78 @@
+--- 1: <Initial predicate>
+    epoch = 0
+    dbC = [ P1 |-> [ off |-> 0, sig |-> <<>>, rsize |-> 0, rmtime |-> 0, have |-> FALSE, gino |-> 0, gepoch |-> 0, gcontent |-> <<>>, exists |-> FALSE ] ]
+    content = <<1>>
+    mtime = 1
+    tag = FALSE
+    dirty = [W1 |-> FALSE]
+    snap = [ W1 |-> [ ino |-> 0, size |-> 0, mtime |-> 0, content |-> <<>>, epoch |-> 0, start |-> 0, end |-> 0, restarted |-> FALSE ], B |-> [ ino |-> 0, size |-> 0, mtime |-> 0, content |-> <<>>, epoch |-> 0, start |-> 0, end |-> 0, restarted |-> FALSE ] ]
+    evt = FALSE
+    dec = [ W1 |-> [off |-> 0, restarted |-> FALSE], B |-> [off |-> 0, restarted |-> FALSE] ]
+    nextIno = 2
+    st = [W1 |-> "idle", B |-> "start"]
+    nextRid = 2
+    muts = 0
+    ino = 1
+    crashes = 0
+    rows = {}
+    up = TRUE
+    skipped = {}
+    nextKey = 1
+    retry = [P1 |-> FALSE]
+    tries = [W1 |-> 0, B |-> 0]
+    mem = [ P1 |-> [ off |-> 0, sig |-> <<>>, rsize |-> 0, rmtime |-> 0, have |-> FALSE, ino |-> 0, known |-> FALSE ] ]
+--- 2: <AppendLine>
+    content = <<1, 2>>
+    mtime = 2
+    evt = TRUE
+    nextRid = 3
+    muts = 1
+--- 3: <Deliver>
+    evt = FALSE
+    st = [W1 |-> "start", B |-> "start"]
+--- 4: <Decide("W1")>
+    st = [W1 |-> "parsed", B |-> "start"]
+--- 5: <Write("W1")>
+    dbC = [ P1 |-> [ off |-> 2, sig |-> <<1, 2>>, rsize |-> 2, rmtime |-> 2, have |-> TRUE, gino |-> 1, gepoch |-> 0, gcontent |-> <<1, 2>>, exists |-> TRUE ] ]
+    st = [W1 |-> "end", B |-> "start"]
+    rows = {[key |-> <<"n", 1>>, rid |-> 1], [key |-> <<"n", 2>>, rid |-> 2]}
+    mem = [ P1 |-> [ off |-> 2, sig |-> <<1, 2>>, rsize |-> 2, rmtime |-> 2, have |-> TRUE, ino |-> 1, known |-> TRUE ] ]
+--- 6: <Rotate>
+    epoch = 1
+    mtime = 3
+    evt = TRUE
+    nextIno = 3
+    muts = 2
+    ino = 2
+--- 7: <Deliver>
+    dirty = [W1 |-> TRUE]
+    evt = FALSE
+--- 8: <Finish("W1")>
+    dirty = [W1 |-> FALSE]
+    st = [W1 |-> "start", B |-> "start"]
+--- 9: <Decide("W1")>
+    dec = [W1 |-> [off |-> 0, restarted |-> TRUE], B |-> [off |-> 0, restarted |-> FALSE]]
+    st = [W1 |-> "parsed", B |-> "start"]
+--- 10: <Decide("B")>
+    dec = [W1 |-> [off |-> 0, restarted |-> TRUE], B |-> [off |-> 0, restarted |-> TRUE]]
+    st = [W1 |-> "parsed", B |-> "decided"]
+--- 11: <Parse("B")>
+    snap = [ W1 |-> [ ino |-> 0, size |-> 0, mtime |-> 0, content |-> <<>>, epoch |-> 0, start |-> 0, end |-> 0, restarted |-> FALSE ], B |-> [ ino |-> 2, size |-> 2, mtime |-> 3, content |-> <<1, 2>>, epoch |-> 1, start |-> 0, end |-> 2, restarted |-> TRUE ] ]
+    st = [W1 |-> "parsed", B |-> "parsed"]
+--- 12: <AppendLine>
+    content = <<1, 2, 3>>
+    mtime = 4
+    evt = TRUE
+    nextRid = 4
+    muts = 3
+--- 13: <Write("W1")>
+    dbC = [ P1 |-> [ off |-> 3, sig |-> <<1, 2, 3>>, rsize |-> 3, rmtime |-> 4, have |-> TRUE, gino |-> 2, gepoch |-> 1, gcontent |-> <<1, 2, 3>>, exists |-> TRUE ] ]
+    tag = TRUE
+    st = [W1 |-> "end", B |-> "parsed"]
+    rows = { [key |-> <<"n", 1>>, rid |-> 1], [key |-> <<"n", 2>>, rid |-> 2], [key |-> <<"n", 3>>, rid |-> 3] }
+    nextKey = 2
+    mem = [ P1 |-> [ off |-> 3, sig |-> <<1, 2, 3>>, rsize |-> 3, rmtime |-> 4, have |-> TRUE, ino |-> 2, known |-> TRUE ] ]
+--- 14: <Write("B")>
+    dbC = [ P1 |-> [ off |-> 2, sig |-> <<1, 2>>, rsize |-> 2, rmtime |-> 3, have |-> TRUE, gino |-> 2, gepoch |-> 1, gcontent |-> <<1, 2>>, exists |-> TRUE ] ]
+    st = [W1 |-> "end", B |-> "end"]
+    mem = [ P1 |-> [ off |-> 2, sig |-> <<1, 2>>, rsize |-> 2, rmtime |-> 3, have |-> TRUE, ino |-> 2, known |-> TRUE ] ]

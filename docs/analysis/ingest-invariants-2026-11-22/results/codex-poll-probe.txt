@@ -1,0 +1,3 @@
+live=500 ticks=1000 probes=500000 cold_probes=0 cold_ever_seen=false
+live=499 ticks=1000 probes=500000 cold_probes=1000 cold_ever_seen=true
+incomplete=500 ticks=1000 probes=500000 cold_ever_seen=false

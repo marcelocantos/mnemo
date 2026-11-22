@@ -1,20 +1,24 @@
---- a/internal/store/jsonl_lines.go	2026-11-23 09:25:20
-+++ b/internal/store/jsonl_lines.go	2026-11-23 09:25:20
-@@ -429,6 +429,19 @@
+--- a/internal/store/jsonl_lines.go	2026-11-23 09:41:22
++++ b/internal/store/jsonl_lines.go	2026-11-23 09:41:22
+@@ -429,6 +429,23 @@
  			sum = prefixHash(b)
  		}
  	}
-+	// A restarted read of the generation already stored must not move
-+	// its cursor back: same stored prefix, stored offset within the file.
++	// A restarted read must not move the cursor back over the generation
++	// that is still the file: snapshot.check (above) shows the snapshot is
++	// a prefix of the file now; if the stored prefix is the file's prefix
++	// too, the stored cursor belongs to this generation.
 +	if absolute && snapshot != nil {
 +		var storedOff int64
 +		var storedPrefix sql.NullString
 +		err := ws.tx.QueryRow(`SELECT offset, prefix_sha256 FROM ingest_state WHERE path = ?`, path).
 +			Scan(&storedOff, &storedPrefix)
-+		if err == nil && storedPrefix.Valid && storedOff <= snapshot.info.Size() &&
-+			prefixLen(storedOff) <= len(snapshot.prefix) &&
-+			storedPrefix.String == prefixHash(snapshot.prefix[:prefixLen(storedOff)]) {
-+			absolute = false
++		if err == nil && storedPrefix.Valid {
++			if info, serr := os.Stat(path); serr == nil && os.SameFile(info, snapshot.info) && storedOff <= info.Size() {
++				if b, perr := prefixSample(path, prefixLen(storedOff)); perr == nil && prefixHash(b) == storedPrefix.String {
++					absolute = false
++				}
++			}
 +		}
 +	}
  	abs := 0

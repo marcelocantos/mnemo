@@ -354,14 +354,24 @@ equals the read's start and the session carries `rewritten_at`, `appendOffsetCol
 (`jsonl_lines.go:678`) calls `allocate`, which checks only uuid occupancy, not content
 (`jsonl_lines.go:647`), and the record is stored again.
 
+The stale absolute writer need not be `IngestAll`: TLC (`OffsetS`, 13 steps,
+`results/tlc-round2/OffsetS.trace.txt`) finds the same regression when the watcher's own
+`ingestParsed` retry from 0 (after a rotation made its first write fail) parses the replacement,
+`IngestAll` commits a longer read, and the watcher's retry then commits absolute. For the Claude
+family (`ClaudeS`, 14 steps) the cursor regresses but no message is duplicated (native uuids); the
+re-read costs time and duplicates only records without a uuid.
+
 *Repro.* `TestIngestAnalysisStaleRestartedBatchRegressesCursor`: `cursor moved back from 496 to 328
 for the same generation`, `appended record stored 2 times, want 1`.
 
 *Smallest fix.* Two lines of defence, either suffices for the duplicate: (a) an absolute write
-whose stored generation is the snapshot's (same stored prefix hash for `min(stored offset, 64 KiB)`
-and stored offset ≤ snapshot size) uses `MAX` (model fix `"regress"`); (b) in the collision path,
-consult `appendReplay.counts[key]` and skip a record whose content is already stored (model fix
-`"collide"`).
+uses `MAX` when the stored generation is still the file: the file is the snapshot's inode, at least
+as long as the stored offset, and its first `min(stored offset, 64 KiB)` bytes hash to the stored
+prefix (model fix `"regress"`; `fixes/fix-d2-regress.patch`). A first version compared the stored
+prefix with the *snapshot* and required the stored offset to fit inside it; TLC showed that
+condition is false in exactly the D2 case, because the stale snapshot is the shorter one. (b) In
+the collision path, consult `appendReplay.counts[key]` and skip a record whose content is already
+stored (model fix `"collide"`; `fixes/fix-d2-collide.patch`).
 
 ### D12. A dropped-events notice from FSEvents leads to a rescan — medium-low
 

@@ -57,8 +57,10 @@ CONSTANTS
                    \*             are skipped (as ingestClaudeOnce already does)
                    \*             and appendOffsetCollision compares the cursor
                    \*             with the re-anchored start
-                   \*   "regress" a restarted write of the generation already
-                   \*             stored does not move the cursor back
+                   \*   "regress" a restarted write does not move the cursor back
+                   \*             when the published generation is still the file
+                   \*             (inode, and prefix of the file at the published
+                   \*             offset)
                    \*   "collide" appendOffsetCollision first consumes a stored
                    \*             record with the same content
 
@@ -342,8 +344,11 @@ Write(a) ==
                     skip |-> {}]
            acc == InsLoop(s, from + 1, collide, s.restarted, acc0)
            c == dbC[k]
-           sameGen == c.exists /\ c.gino = s.ino /\ c.off <= s.size
-                      /\ c.sig = Sig(s.content, c.off)
+           \* The published generation is the file now (and SnapOK shows the
+           \* snapshot is a prefix of the file now): an absolute write would
+           \* only move the cursor back over it.
+           sameGen == c.exists /\ c.gino = ino /\ c.off <= Len(content)
+                      /\ c.sig = Sig(content, c.off)
            absolute == s.restarted /\ ~("regress" \in Fixes /\ sameGen)
            newOff == IF absolute THEN s.end ELSE Max(c.off, s.end)
            adv == absolute \/ s.end >= c.off
