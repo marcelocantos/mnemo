@@ -422,19 +422,174 @@ before the message delete (the `tool_outputs_ad` triggers maintain both FTS tabl
 
 ## 5. Design findings
 
-(pending)
+Not defects on their own; each is the condition several defects grew from, or a cost.
+
+**F1. Two write paths keep different invariants (most important).** `ingestClaudeOnce`
+(`store.go:7543`) writes inside its scan, commits every 200 ms, and re-anchors at the cursor it
+reads after BEGIN; `writeParsedFile` (`store.go:4537`, used by `IngestAll` for every family and by
+the watcher for five of six families) parses first, writes later, does not re-anchor, and relies on
+`appendOffsetCollision`. D1 forms 2-3 and D2 live in that difference, and the Codex overlap test
+(anonymous record stored twice) is the same gap. *Change:* one write routine that takes the
+connection, re-reads the published cursor and generation, re-anchors or restarts, and only then
+inserts; `ingestClaudeOnce` keeps its chunked commits by feeding it chunks. *Cost:* a refactor of
+~250 lines in one package; the existing 🎯T203-T209 tests cover the behaviour it must keep.
+
+**F2. Record identity is derived from byte offsets for four families (important).** Codex, Grok,
+Cursor and Omp-without-id records are keyed `<family>-<session>-<offset>`, so identity is a
+property of the file's layout, not of the record. Every rewrite therefore needs the replay
+multiset, a collision heuristic keyed to a sticky status tag (F4), and per-family exceptions for
+fields the parser stamps (D6). *Change:* key new synthetic records by content: SHA-256 of the raw
+line plus its occurrence index in the session. Replay then reduces to `INSERT OR IGNORE`, and
+`appendOffsetCollision` can go. *Cost:* new keys for new rows only (old rows keep theirs; the
+append-only schema is untouched); a migration of the replay code; tests for repeated identical
+lines.
+
+**F3. Default search hides sessions run in worktrees (important for this owner).**
+`session_summary.session_type` is set by the first message's `project` (`project LIKE
+'%worktrees%'` → `worktree`, schema trigger `messages_ai`), and every search defaults to
+`interactive`. A Claude session started in `~/.t3/worktrees/<repo>/<branch>` has a project
+directory containing `worktrees`, so its messages are absent from default results; the same work
+through Codex (project = repo name) is present. Repro
+`TestIngestAnalysisWorktreeSessionsHiddenByDefault`: `default hits=0 all hits=1`. The behaviour is
+documented in the tool schema, so this is a design finding, but on this machine most Claude
+sessions run in T3 worktrees. *Change:* classify from `session_meta` (a cwd inside a linked git
+worktree) for every family, and default to all session types except `subagent`/`ephemeral`.
+*Cost:* a trigger body change (allowed by the schema policy) and a reclassification pass.
+
+**F4. An informational tag is control state.** `source_status` (`rewritten_at`, `truncated_at`)
+is documented as informational, never cleared, and also written asynchronously by
+`ReconcileSourceState`; yet `appendOffsetCollision` changes insert behaviour for the rest of the
+session's life when it is set. *Change:* decide collisions from the ingest generation (stored
+prefix hash versus the snapshot's), not from the tag. *Cost:* small, once F1 exists.
+
+**F5. Cursors are keyed by path spelling, and only the watcher canonicalises.** The root cause of
+D3. *Change:* canonicalise roots once where they are set, and assert in a test that `IngestAll`
+and `Watch` produce the same key under a symlinked parent. *Cost:* small.
+
+**F6. The safety poll recovers growth only.** It probes known keys and nominates `size > cursor`
+(`store.go:5151`); a truncation, a same-size rewrite or a new file with no event waits for the next
+start, and D12 drops FSEvents' own rescan request. The probe already pays a `stat`; comparing the
+recorded size+mtime fingerprint would cover truncations and rewrites at no extra cost. Cold-path
+latency is `known keys / 500` ticks (100,000 keys: about 17 minutes), and every tick sorts all keys
+(`fswatch/poll.go:152-164`).
+
+**F7. Tests that cannot see concurrency, and one that tolerates a defect.** No test runs
+`IngestAll` and the watcher on one file; the resume tests drive one reader at a time.
+`TestSafetyPollRecoversSilentAppend` accepts "some path stated" because the offsets use a
+different spelling (`watch_ingest_test.go:158`): it meets D3b and passes. On macOS every
+`t.TempDir()` is under `/var` → `/private/var`, so every Watch-based test runs with two cursor
+spellings. *Change:* the parking technique of `TestIngestAnalysisZeroOffsetWatchSkipsRewriteClaude`
+(hold the writer connection, wait for the other reader to park on it) turns each TLC trace into a
+regression test.
+
+**F8. Errors turned into success on the write path.** The `session_meta` upsert result is
+discarded in both write paths (`store.go:4680`, `store.go:7781`), `session_chains` inserts are
+`_, _ =` (`store.go:4698`, `4712`), a tool-output insert failure is logged and the offset still
+advances (`store.go:4654`), `RowsAffected` errors are ignored in the Claude path (`store.go:7646`),
+and `backfillSessionMeta` ignores `Begin`/`Prepare`/`Exec` errors (`store.go:7210`). Because a
+consumed byte range is never re-read, a lost metadata write is permanent. *Change:* return them,
+as 🎯T208 did for row inserts.
+
+**F9. The batch writer holds the only writer connection while it waits on its channel.**
+`runWriter` begins the next transaction immediately after each commit and commits only when a
+parsed file arrives after 200 ms (`store.go:4439-4520`); during a slow parse the watcher cannot
+write at all. Liveness only. *Change:* commit when the channel is empty, or begin lazily.
+
 
 ## 6. Query side
 
-(pending)
+**Can a search return a line from a session that was removed?** Sessions are never removed: a
+deleted source is tagged `deleted_at` and stays searchable by design (Q4, re-run Codex test). The
+only row deletions are `DedupeEntries` and phantom `session_meta` rows. What a search can return
+that it should not:
+
+- a line from an *unrelated* session, displayed as a compaction hit (D4): the real defect on this
+  side;
+- the persisted tool output of a message `DedupeEntries` deleted (D10);
+- a message flipped to noise during the stem backfill (D9).
+
+**Can it miss a committed line?** Yes:
+
+- the stemmed index can hold postings for rows deleted after the backfill read them; with no
+  session filter, those count towards `LIMIT` and are then dropped (D9);
+- a raw hit covered by a matched compaction span is suppressed in favour of the summary
+  (`store.go:5288`), and through `UnifiedSearch` that summary is displayed as an unrelated message
+  (D4): the reader sees neither;
+- by default, every Claude session run in a directory containing `worktrees` (F3);
+- the inverse of D5: a Codex subagent session misclassified `interactive` *adds* noise to the
+  default results.
+
+The FTS filters themselves (`filterClause`, `ftsquery.go:156`) run before `LIMIT` and inside the
+query, so a filtered search does not drop rows after the fact (🎯T196 holds), and stale rowids
+are excluded whenever a filter is on.
+
 
 ## 7. Unconfirmed suspicions
 
-(pending)
+- **U1. A new transcript whose every event is dropped is not indexed until restart.** The poll
+  knows only paths with a cursor (re-run Codex test `TestAnalysisPollMissesRewritesAndUnknown`:
+  10 polls, 0 nominations for an unknown file and for same-size and shorter rewrites). The
+  mechanism is confirmed; how often FSEvents or the 256-slot channel (`watch_darwin.go:90`)
+  actually drops events was not measured.
+- **U2. Poll starvation.** With ≥500 paths in the hot set (live ∪ recent ∪ incomplete), the
+  round-robin never reaches a cold path (Codex probe `codex-2026-11-21/poll_probe.go.txt`, re-run
+  below). Needs ≥500 open sessions, recent events or permanently partial files; not realistic now.
+- **U3. A Codex header id that differs from the file name splits the session** (Codex test
+  `TestAnalysisCodexHeaderIDStableOnTail`). No evidence that real rollouts differ.
+- **U4. A Cursor tool result present in both the JSONL transcript and `store.db` is stored twice**
+  (Codex test `TestAnalysisCursorStoreDuplicateJSONLResult`). `docs/design/cursor-ingest.md:109`
+  measured zero `tool_result` records in agent-transcript JSONL, so this needs a future format.
+- **U5. Two Codex rollouts carrying the same `session_meta` id would collide on offset keys** and
+  drop lines whose start offsets coincide. Not tested; Codex resume appends to the same file as far
+  as I know.
+- **U6. A crash between a Claude mid-stream commit and the final commit leaves `session_meta`
+  unwritten** (it is upserted only in the final commit, `store.go:7781`); a later read takes the
+  topic from a later message. By reading only.
+- **U7. A producer that dies mid-line and a second writer that appends** produce one invalid line
+  that loses both records. Inherent to JSONL; by reading only.
+- **U8. A stale `store.db` parse can move its fingerprint back** (absolute writes for every
+  `store.db`, `store.go:4735`); the next poll re-reads, so it should self-heal. Not tested.
+
 
 ## 8. Prior partial work (Codex, 2026-11-21)
 
-(pending)
+The 16 files in `analysis-partials-2026-11-21/mnemo-filler_analysis-2026-11-21/` were read in full.
+The three Go test files and the poll probe are copied unchanged under
+`ingest-invariants-2026-11-22/codex-2026-11-21/` and were re-run against `61357ee` with this
+directory's `run.go` (results: `results/codex-2026-11-21-rerun.txt`). Their convention differs
+from mine: the `core` and `query` tests are *witness* tests (PASS = the defect reproduced), the
+`providers` tests assert the desired state (FAIL = defect present).
+
+| Codex test | Result on 61357ee | Kept? |
+|---|---|---|
+| `TestAnalysisPollMissesRewritesAndUnknown` | reproduced | kept → U1, F6 |
+| `TestAnalysisRewritePastPrefix` | reproduced | kept: the documented 64 KiB gap (`jsonl_lines.go:22`) |
+| `TestAnalysisOverlappingBatchDuplicatesAnonymous` | reproduced | kept → I7, F1 (realistic only for uuid-less record types such as `summary`; user/assistant records carry uuids) |
+| `TestAnalysisReplayChangesOrder` | reproduced | kept → I11, by design (🎯T68.6) |
+| `TestAnalysisCrashAtomicity` (subprocess `os.Exit` before/after `Commit`) | holds | kept → I2 |
+| `TestAnalysisQueryStemDeletedCandidateHidesCommittedRow` | reproduced | kept → D9 |
+| `TestAnalysisQueryCompactionIdentity` | reproduced | kept → D4 |
+| `TestAnalysisQuerySourceRemoval` | holds | kept → Q4 |
+| `TestAnalysisQueryStemNoiseRace` | reproduced | kept → D9 (phases checked: `stem-backfill` and `self-noise-backfill` are siblings) |
+| `TestAnalysisQueryDedupeToolOutput` | reproduced | kept → D10 |
+| `TestAnalysisCursorTimestampIndependentOfBatch` | defect present | kept → D7 |
+| `TestAnalysisCursorUTCOffsetPreserved` | defect present | kept → D8 |
+| `TestAnalysisCodexTailKeepsModel` | defect present | kept → D5 |
+| `TestAnalysisCodexHeaderIDStableOnTail` | defect present | kept as U3 (inputs not seen in practice) |
+| `TestAnalysisOmpReplayDoesNotDuplicateAfterModelContext` | defect present | kept → D6 |
+| `TestAnalysisCursorStoreDuplicateJSONLResult` | defect present | kept as U4 (inputs not seen in practice) |
+| `TestAnalysisCodexHeaderOnlyBatchRetainsSubagent` | defect present | kept → D5 |
+| `poll_probe.go` | see U2 | kept → U2 |
+
+Redone, not kept: the TLA+ files (`Ingest.tla`, `PollRecovery.tla`, `PollStarvation.tla` and
+their configs). `Ingest.tla` models one immutable append-only file with a two-actor lock and
+checks only that the cursor equals the committed prefix; it has no rotation, truncation, rewrite,
+resume decision or replay, so it cannot reach D1 or D2. `PollStarvation.tla` assumes its
+conclusion (`coldSeen` is set only when `ReserveColdSlot` is TRUE), and `PollRecovery.tla` encodes
+the poll's growth-only rule as a guard and then checks it. `MnemoIngest.tla` replaces all three.
+The two `run.go` runners are replaced by `ingest-invariants-2026-11-22/run.go`, which also points
+every agent home and `TMPDIR` into the sandbox.
+
 
 ## 9. Coverage
 

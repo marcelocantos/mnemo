@@ -126,14 +126,18 @@ AppendLine ==
     /\ UNCHANGED <<ino, nextIno, epoch, rows, nextKey, dbC, tag, mem, up, crashes,
                    st, dec, snap, tries, dirty, retry, skipped>>
 
-\* Rename a new file over the path. The new file is either the same records
-\* (a copy, e.g. an editor's atomic save) or the same records plus one new.
+\* Rename a new file over the path. The new file is the same records (a
+\* copy, e.g. an editor's atomic save), the same plus one new, or the same
+\* with its first record replaced by a new one.
 Rotate ==
     /\ AllowRotate /\ muts < MaxMuts
-    /\ \E extend \in BOOLEAN :
-         /\ extend => nextRid <= MaxRids
-         /\ content' = IF extend THEN Append(content, nextRid) ELSE content
-         /\ nextRid' = IF extend THEN nextRid + 1 ELSE nextRid
+    /\ \E kind \in {"copy", "extend", "replace"} :
+         /\ kind # "copy" => nextRid <= MaxRids
+         /\ kind = "replace" => Len(content) > 0
+         /\ content' = CASE kind = "copy"   -> content
+                          [] kind = "extend" -> Append(content, nextRid)
+                          [] kind = "replace" -> [content EXCEPT ![1] = nextRid]
+         /\ nextRid' = IF kind = "copy" THEN nextRid ELSE nextRid + 1
     /\ ino' = nextIno /\ nextIno' = nextIno + 1
     /\ mtime' = mtime + 1 /\ muts' = muts + 1 /\ epoch' = epoch + 1
     /\ Event
@@ -199,9 +203,10 @@ Resume(k) ==
     ELSE IF m.off >= Len(content) THEN [kind |-> "caughtup"]
     ELSE [kind |-> "resume", off |-> m.off]
 
-\* jsonlResume stamps the inode it saw when the generation had none.
+\* jsonlResume stamps the inode it saw when the generation had none, in the
+\* fingerprint and prefix branches only, which a zero cursor never reaches.
 StampIno(k, r) ==
-    IF r.kind # "restart" /\ mem[k].ino = 0
+    IF r.kind # "restart" /\ mem[k].ino = 0 /\ mem[k].off > 0
     THEN mem' = [mem EXCEPT ![k].ino = ino]
     ELSE UNCHANGED mem
 
@@ -246,22 +251,29 @@ Fail(a) ==
             /\ UNCHANGED <<dec, tries>>
     /\ UNCHANGED <<fileVars, dbVars, mem, up, crashes, snap, dirty, evt, skipped>>
 
-\* scanJSONL refuses a file already shorter than the chosen offset.
+\* scanJSONL refuses a file already shorter than the chosen offset. The
+\* IngestAll worker re-parses at once from 0 as restarted (store.go:4016);
+\* the watcher's ingestParsed retries once from 0, then queues.
 ParseTruncated(a) ==
     /\ up /\ st[a] = "decided"
     /\ Len(content) < dec[a].off
-    /\ Fail(a)
+    /\ IF a = "B" /\ ~dec[a].restarted
+       THEN /\ dec' = [dec EXCEPT ![a] = [off |-> 0, restarted |-> TRUE]]
+            /\ UNCHANGED <<fileVars, dbVars, mem, up, crashes, st, snap, tries, dirty,
+                           evt, retry, skipped>>
+       ELSE Fail(a)
 
 -----------------------------------------------------------------------------
 \* The write transaction.
 
 \* snapshot.check: same inode, not shorter, same mtime at the same size,
-\* same prefix sample, and (when grown) the consumed range unchanged.
+\* the same first min(size at open, PW) lines, and (when grown) the
+\* consumed range unchanged.
 SnapOK(s) ==
     /\ s.ino = ino
     /\ Len(content) >= s.size
     /\ (Len(content) = s.size => mtime = s.mtime)
-    /\ Prefix(content, PW) = Prefix(s.content, PW)
+    /\ Prefix(content, Min(s.size, PW)) = Prefix(s.content, PW)
     /\ (Len(content) > s.size =>
           SubSeq(content, s.start + 1, s.end) = SubSeq(s.content, s.start + 1, s.end))
 
