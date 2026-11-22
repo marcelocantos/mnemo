@@ -273,7 +273,8 @@ call (`codex.go:154-160`); a batch that does not contain `session_meta`/`turn_co
 `project = codexProject(cwd)` instead of `subagents` (`codex.go:336`) and stamps no model. The
 first batch that inserts a message fixes `session_summary.session_type` (schema trigger
 `messages_ai`). The same applies to the session id when the header id differs from the file name
-(U3).
+(U3). `parseOmpFile` has the same shape by reading: `project` and the stamped model come from the
+`session` and `model_change` records only when they are in the batch (`omp.go:155-181`).
 
 *Repro* *(Codex)* `providers_test.go.txt`: `TestAnalysisCodexHeaderOnlyBatchRetainsSubagent`
 (`header source=subagent; indexed session_type=interactive`), `TestAnalysisCodexTailKeepsModel`
