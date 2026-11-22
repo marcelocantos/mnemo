@@ -241,9 +241,12 @@ An existing test already meets (b) and tolerates it: `TestSafetyPollRecoversSile
 
 ### D5. A Codex tail batch keeps the session's header attributes — medium
 
-*Why medium:* realistic on the normal path: Codex writes `session_meta` when a session starts and
-the first turn later, so the watcher's first batch is often header-only. A subagent session is then
-classified `interactive` and enters the default search; tail entries carry no model.
+*Why medium:* on the normal watcher path. Every tail batch that starts after the turn's
+`turn_context` line stores its entries (including the synthetic `[codex tokens]` usage entries)
+with no model, so Codex usage cannot be attributed to a model for those turns. A batch that holds
+only the `session_meta` header (the watcher reads 300 ms after the first write) loses the subagent
+flag for the whole session, which is then classified `interactive` and enters the default search;
+how often a subagent's header and first message are split across batches was not measured.
 
 *Mechanism.* `parseCodexFile` keeps `isSubagent`, `currentModel` and the header id in locals of one
 call (`codex.go:154-160`); a batch that does not contain `session_meta`/`turn_context` sets
