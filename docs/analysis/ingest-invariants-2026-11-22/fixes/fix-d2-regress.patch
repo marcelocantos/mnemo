@@ -1,0 +1,22 @@
+--- a/internal/store/jsonl_lines.go	2026-11-23 09:25:20
++++ b/internal/store/jsonl_lines.go	2026-11-23 09:25:20
+@@ -429,6 +429,19 @@
+ 			sum = prefixHash(b)
+ 		}
+ 	}
++	// A restarted read of the generation already stored must not move
++	// its cursor back: same stored prefix, stored offset within the file.
++	if absolute && snapshot != nil {
++		var storedOff int64
++		var storedPrefix sql.NullString
++		err := ws.tx.QueryRow(`SELECT offset, prefix_sha256 FROM ingest_state WHERE path = ?`, path).
++			Scan(&storedOff, &storedPrefix)
++		if err == nil && storedPrefix.Valid && storedOff <= snapshot.info.Size() &&
++			prefixLen(storedOff) <= len(snapshot.prefix) &&
++			storedPrefix.String == prefixHash(snapshot.prefix[:prefixLen(storedOff)]) {
++			absolute = false
++		}
++	}
+ 	abs := 0
+ 	if absolute {
+ 		abs = 1

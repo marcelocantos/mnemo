@@ -1,0 +1,13 @@
+--- a/internal/store/search_unified.go	2026-11-23 09:25:20
++++ b/internal/store/search_unified.go	2026-11-23 09:25:20
+@@ -233,6 +233,10 @@
+ 			}
+ 			for i := range msgs {
+ 				m := msgs[i]
++				// Compaction and vault results carry ids from other tables.
++				if m.Role == "compaction" || m.Role == "vault" {
++					continue
++				}
+ 				sc := scored{id: int64(m.MessageID), mag: -m.Rank / terms, msg: &m}
+ 				if m.UseFairScore {
+ 					sc.mag = m.FairScore

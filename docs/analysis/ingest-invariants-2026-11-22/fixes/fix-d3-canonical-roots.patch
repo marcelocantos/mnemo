@@ -1,0 +1,59 @@
+--- a/internal/store/store.go	2026-11-23 09:25:20
++++ b/internal/store/store.go	2026-11-23 09:25:20
+@@ -3874,6 +3874,7 @@
+ 	// walked alongside the Claude project dirs; the worker routes each
+ 	// file to the right parser by path (🎯T99).
+ 	for _, dir := range append(s.projectDirs(), s.codexDirs()...) {
++		dir = canonicalRoot(dir)
+ 		if _, err := os.Stat(dir); err != nil {
+ 			if os.IsNotExist(err) {
+ 				slog.Warn("project dir unavailable, skipping", "dir", dir)
+@@ -3893,6 +3894,7 @@
+ 	// Grok session roots (🎯T110): only updates.jsonl — siblings
+ 	// (events/chat_history/rewind_points) must not hit the Claude parser.
+ 	for _, dir := range s.grokDirs() {
++		dir = canonicalRoot(dir)
+ 		if _, err := os.Stat(dir); err != nil {
+ 			if os.IsNotExist(err) {
+ 				slog.Warn("grok dir unavailable, skipping", "dir", dir)
+@@ -3911,6 +3913,7 @@
+ 	}
+ 	// Cursor project roots (🎯T149): only agent-transcripts/<id>/<id>.jsonl.
+ 	for _, dir := range s.cursorDirs() {
++		dir = canonicalRoot(dir)
+ 		if _, err := os.Stat(dir); err != nil {
+ 			if os.IsNotExist(err) {
+ 				slog.Warn("cursor dir unavailable, skipping", "dir", dir)
+@@ -3929,6 +3932,7 @@
+ 	}
+ 	// Cursor Agent CLI chats (🎯T149.1): store.db tool_result + meta fidelity.
+ 	for _, dir := range s.cursorChatDirs() {
++		dir = canonicalRoot(dir)
+ 		if _, err := os.Stat(dir); err != nil {
+ 			if os.IsNotExist(err) {
+ 				slog.Warn("cursor chats dir unavailable, skipping", "dir", dir)
+@@ -3958,6 +3962,7 @@
+ 	}
+ 	// Oh My Pi session roots: only sessions/<encoded>/<timestamp>_<uuid>.jsonl.
+ 	for _, dir := range s.ompDirs() {
++		dir = canonicalRoot(dir)
+ 		if _, err := os.Stat(dir); err != nil {
+ 			if os.IsNotExist(err) {
+ 				slog.Warn("omp dir unavailable, skipping", "dir", dir)
+@@ -5069,7 +5074,16 @@
+ 			})
+ 			s.noteWatchPoll(candN, poller)
+ 		}
++	}
++}
++
++// canonicalRoot resolves symlinks in a configured root so the walk keys
++// cursors with the same spelling as the watcher (canonPath).
++func canonicalRoot(dir string) string {
++	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
++		return resolved
+ 	}
++	return dir
+ }
+ 
+ // watchPollInterval is the safety-poll period used by Store.Watch (tests may shorten it).

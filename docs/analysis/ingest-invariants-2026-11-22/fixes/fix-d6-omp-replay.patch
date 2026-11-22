@@ -1,0 +1,11 @@
+--- a/internal/store/jsonl_lines.go	2026-11-23 09:25:20
++++ b/internal/store/jsonl_lines.go	2026-11-23 09:25:20
+@@ -609,7 +609,7 @@
+ 	}
+ 	// Grok and Cursor copy model metadata from a sidecar, so a reread
+ 	// of the same transcript can have a different stamped model.
+-	if source == "grok" || source == "cursor" || source == "codex" {
++	if source == "grok" || source == "cursor" || source == "codex" || source == "omp" {
+ 		dropStampedModel(record)
+ 	}
+ 	if source == "codex" {

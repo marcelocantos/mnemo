@@ -1,0 +1,14 @@
+--- a/internal/store/store.go	2026-11-23 09:25:20
++++ b/internal/store/store.go	2026-11-23 09:25:20
+@@ -4602,6 +4602,11 @@
+ 				if err != nil {
+ 					return err
+ 				}
++				// The same record is already stored: consume it.
++				if appendReplay.counts[key] > 0 {
++					appendReplay.counts[key]--
++					continue
++				}
+ 				raw, err = appendReplay.allocate(raw, key, uuid, originalUUID)
+ 				if err != nil {
+ 					return err

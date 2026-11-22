@@ -15,6 +15,8 @@
 //	    -run '^TestIngestAnalysis' docs/analysis/ingest-invariants-2026-11-22/repro/ingest_test.go.txt
 //
 // -pkg internal/store/fswatch overlays into that package instead.
+// -patch fixes/a.patch,fixes/b.patch applies candidate product fixes to
+// copies in the sandbox and overlays the copies; the tree is not touched.
 //
 // The process exits with go test's status. A witness test passes when it
 // reproduces the defect it names; see the report for which is which.
@@ -34,12 +36,13 @@ func main() {
 	pattern := flag.String("run", "^TestIngestAnalysis", "go test -run pattern")
 	timeout := flag.String("timeout", "900s", "go test -timeout")
 	pkg := flag.String("pkg", "internal/store", "package directory the files are overlaid into")
+	patches := flag.String("patch", "", "comma-separated unified diffs (a/ b/ paths) applied to sandbox copies")
 	flag.Parse()
 	if flag.NArg() == 0 {
 		fmt.Fprintln(os.Stderr, "usage: run.go [-run pattern] file.txt...")
 		os.Exit(2)
 	}
-	if err := run(*pkg, *pattern, *timeout, flag.Args()); err != nil {
+	if err := run(*pkg, *pattern, *timeout, *patches, flag.Args()); err != nil {
 		var exit *exec.ExitError
 		if ok := asExit(err, &exit); ok {
 			os.Exit(exit.ExitCode())
@@ -57,7 +60,7 @@ func asExit(err error, target **exec.ExitError) bool {
 	return ok
 }
 
-func run(pkg, pattern, timeout string, files []string) error {
+func run(pkg, pattern, timeout, patches string, files []string) error {
 	repo, err := os.Getwd()
 	if err != nil {
 		return err
@@ -96,6 +99,11 @@ func run(pkg, pattern, timeout string, files []string) error {
 		}
 		replace[dst] = abs
 	}
+	if patches != "" {
+		if err := applyPatches(repo, filepath.Join(tmp, "patched"), strings.Split(patches, ","), replace); err != nil {
+			return err
+		}
+	}
 	data, err := json.Marshal(map[string]any{"Replace": replace})
 	if err != nil {
 		return err
@@ -127,4 +135,46 @@ func run(pkg, pattern, timeout string, files []string) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
+}
+
+// applyPatches copies every file a patch names into dir, applies the
+// patches in order with patch(1), and adds each copy to the overlay.
+func applyPatches(repo, dir string, patches []string, replace map[string]string) error {
+	for _, p := range patches {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return err
+		}
+		body, err := os.ReadFile(abs)
+		if err != nil {
+			return err
+		}
+		for _, line := range strings.Split(string(body), "\n") {
+			if !strings.HasPrefix(line, "+++ b/") {
+				continue
+			}
+			rel := strings.Fields(strings.TrimPrefix(line, "+++ b/"))[0]
+			dst := filepath.Join(dir, filepath.FromSlash(rel))
+			if _, err := os.Stat(dst); err == nil {
+				continue
+			}
+			src, err := os.ReadFile(filepath.Join(repo, filepath.FromSlash(rel)))
+			if err != nil {
+				return err
+			}
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(dst, src, 0o644); err != nil {
+				return err
+			}
+			replace[filepath.Join(repo, filepath.FromSlash(rel))] = dst
+		}
+		cmd := exec.Command("patch", "-p1", "-s", "-d", dir, "-i", abs)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("apply %s: %w", p, err)
+		}
+	}
+	return nil
 }

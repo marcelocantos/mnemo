@@ -1,0 +1,27 @@
+--- a/internal/store/jsonl_lines.go	2026-11-23 09:25:20
++++ b/internal/store/jsonl_lines.go	2026-11-23 09:25:20
+@@ -334,12 +334,21 @@
+ // the open file against the committed generation before treating it as an
+ // append. A legacy cursor may deliberately start before its stored offset.
+ func (s *Store) checkJSONLResume(path string, snapshot *jsonlSnapshot) error {
+-	if snapshot.start == 0 {
+-		return nil
+-	}
+ 	s.mu.Lock()
+ 	off, gen := s.offsets[path], s.gens[path]
+ 	s.mu.Unlock()
++	// Re-validate a decision taken before another writer committed: a
++	// read from byte 0 is a first read only if nothing is published yet,
++	// and a read may not start above the published cursor.
++	if snapshot.start == 0 && off == 0 {
++		return nil
++	}
++	if snapshot.start > off {
++		return errTranscriptReplaced
++	}
++	if snapshot.info.Size() < off {
++		return errTranscriptTruncated
++	}
+ 	id := fileIdentFromInfo(snapshot.info)
+ 	if id.ino != 0 && gen.ino != 0 && (id.dev != gen.dev || id.ino != gen.ino) {
+ 		return errTranscriptReplaced
