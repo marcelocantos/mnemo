@@ -547,6 +547,15 @@ are excluded whenever a filter is on.
   topic from a later message. By reading only.
 - **U7. A producer that dies mid-line and a second writer that appends** produce one invalid line
   that loses both records. Inherent to JSONL; by reading only.
+- **U9. Two daemons can ingest at once.** The background lease (`internal/upgrade/lease.go`)
+  has a 2 s TTL and a 500 ms heartbeat; a holder stalled for more than 2 s while a second backend
+  runs loses it, and nothing stops the loser's `Watch` or `IngestAll` (`startWorkers` checks
+  `Held()` only when starting, `registry.go:557`). Acquisition is read, write, re-read, so two
+  processes that both see an expired lease can each re-read their own write and both start
+  workers before the next heartbeat. Each process keeps its own `Store.offsets`, so I4 fails
+  across processes and every stale-decision race of D1/D2 applies. By reading; the stall needs a
+  second backend (an upgrade handoff) and a 2 s pause, which this machine's load (one-minute load
+  above 190 during this run) makes less unlikely than it sounds.
 - **U8. A stale `store.db` parse can move its fingerprint back** (absolute writes for every
   `store.db`, `store.go:4735`); the next poll re-reads, so it should self-heal. Not tested.
 
@@ -593,4 +602,34 @@ every agent home and `TMPDIR` into the sandbox.
 
 ## 9. Coverage
 
-(pending)
+**Read in full:** `internal/store/jsonl_lines.go`, `debouncer.go`, `dedupe.go`, `sourcerepair.go`,
+`sourcetier.go`, `fileid_unix.go`, `fileid_other.go`, `fswatch/poll.go`, `fswatch/watch.go`,
+`fswatch/watch_darwin.go`, `internal/upgrade/lease.go`; in `store.go`: `openDB`, the cursor load
+and startup phases in `New`, `IngestAll`, `newWriterState`, `insertEntry`, `refreshSidecarEntry`,
+`refreshSidecarMessage`, `insertMessage`, `commitIngest`, `runWriter`, `writeParsedFile`,
+`parseFile`, `Watch`, `queueIngestRetry`, `safetyPoll`, `ingestJSONLPath`, `SearchExcluding`,
+`ingestFile`, `ingestClaudeOnce`, `backfillSessionMeta`; the parse functions of `codex.go`,
+`grok.go`, `cursor.go` (with its timestamp parser), `cursor_store.go` (fingerprint, caught-up,
+adoption, parse head), `omp.go` (uuid); `search_unified.go` (channels, hydration, segments);
+`ftsquery.go`; `stem.go` batch read/write; `schema.sql` (`ingest_state`, FTS tables, all
+`messages`/`tool_outputs` triggers); `registry.go:startWorkers`; the lease wiring in `main.go`;
+`internal/tools/search_unified.go`; `caller_session.go`; `AGENTS.md`/`CLAUDE.md` (the project's
+`CLAUDE.md`), `~/.claude/go.md`, `~/.claude/tlaplus.md`, the mnemo section of
+`defect-hunts-2026-11-20.md`, `docs/audits/mutation-audit-2026-11-20.md` (skimmed for what the
+T209 tests cover), all 16 Codex partial files.
+
+**Skimmed:** `selfnoise.go` (the update and its FTS maintenance), `compactions.go` and
+`segments_compaction.go` (id spaces), `fswatch/filter.go`, `docs/design/grok-ingest.md`,
+`docs/design/cursor-ingest.md`, the existing resume, watch and partial-line tests.
+
+**Not reached:** the packer (`compress.go`, `compress_auto.go`) and its interplay with ingest
+(`raw_z`/`uuid_m`, 🎯T170 is covered by its own tests), `tooloutputs.go` backfill, segmentation
+(`segments*.go`, `streamseg`), images, mirrors, vault, federation, hours, the Windows watcher
+(`fswatch/watch_other.go`), the Cursor blob-refresh path in depth, the compactor, the e2e suite,
+`omp.go` beyond its uuid and timestamp. Windows was not run (only darwin/arm64 here); the inode is
+unknown there, so every inode-based check in section 2 falls back to the prefix hash.
+
+**Runs:** all test runs used `run.go` (private `GOCACHE`, `HOME`, `TMPDIR`, agent homes and
+`MNEMO_HOME` under `scratch-root`; `GOPROXY=off`; `GOMAXPROCS=2`; `-p=1`) through Pueue. No
+installed service, live database, real transcript or MCP tool was touched. No product code or
+existing test was changed.

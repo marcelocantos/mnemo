@@ -491,3 +491,150 @@ func TestIngestAnalysisWorktreeSessionsHiddenByDefault(t *testing.T) {
 			len(def.Hits), len(all.Hits))
 	}
 }
+
+// iaHere reports whether the calling goroutine's stack contains every marker.
+func iaHere(markers ...string) bool {
+	buf := make([]byte, 64<<10)
+	st := string(buf[:runtime.Stack(buf, false)])
+	for _, m := range markers {
+		if !strings.Contains(st, m) {
+			return false
+		}
+	}
+	return true
+}
+
+// D1 form 1 through the real entry points: IngestAll() (walk, worker,
+// runWriter) and the watcher's ingestFile, with the openTranscript seam
+// used only to order them. The watcher's callback decides "offset 0"
+// while IngestAll's worker is parsing, parks on the writer connection
+// runWriter holds, and runs its scan after runWriter's final commit; the
+// file is rewritten in place just before that scan opens it.
+func TestIngestAnalysisZeroOffsetRealIngestAllClaude(t *testing.T) {
+	root := t.TempDir()
+	s := newReaderStore(t, readerClaudeWatch, root)
+	path := readerClaudeWatch.pathFor(t, root)
+	writeLines(t, path, readerClaudeWatch.line("alpha-old")+readerClaudeWatch.line("bravo"))
+
+	orig := openTranscript
+	t.Cleanup(func() { openTranscript = orig })
+	var startW, rewrite sync.Once
+	watchErr := make(chan error, 1)
+	var hookErr error
+	openTranscript = func(p string) (transcriptFile, error) {
+		if p == path && iaHere("IngestAll", "scanJSONL") {
+			startW.Do(func() {
+				// runWriter has begun its transaction and waits for files.
+				iaWaitBlocked(t, "runWriter", "chanrecv")
+				go func() { watchErr <- s.ingestFile(path) }()
+				iaWaitBlocked(t, "ingestClaudeOnce", "newWriterState")
+			})
+		}
+		if p == path && iaHere("ingestClaudeOnce", "scanJSONL") {
+			rewrite.Do(func() { hookErr = iaRewrite(path, "alpha-old", "alpha-new") })
+		}
+		return orig(p)
+	}
+	if err := s.IngestAll(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-watchErr; err != nil {
+		t.Fatalf("watcher ingest: %v", err)
+	}
+	if hookErr != nil {
+		t.Fatal(hookErr)
+	}
+	openTranscript = orig
+	if err := s.ingestFile(path); err != nil {
+		t.Fatal(err)
+	}
+	if n := countText(t, s, "alpha-new"); n != 1 {
+		t.Errorf("rewritten record indexed %d times through IngestAll + watcher, want 1 (drift rewritten=%d)",
+			n, s.SourceDrift().Rewritten)
+	}
+}
+
+// D2 through the real entry points. Two rollouts: P (replaced while the
+// daemon was down) and Q. IngestAll's worker finishes reading P's
+// replacement; at its end-of-scan check the producer appends and the
+// watcher callback (ingestCodexFile, what ingestJSONLPath calls) starts,
+// decides "restarted" and parks on the connection. Q's parse is held back
+// past runWriter's 200 ms commit interval, so runWriter commits after Q,
+// the watcher commits P's whole replacement, and only then does
+// runWriter write IngestAll's older parse of P.
+func TestIngestAnalysisStaleRestartedRealIngestAll(t *testing.T) {
+	root := t.TempDir()
+	s := newReaderStore(t, readerCodex, root)
+	dir := filepath.Join(root, "sessions")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s.SetCodexRoots([]string{dir})
+	p := filepath.Join(dir, "rollout-2026-06-30T10-00-00-019ee2a8-189f-7540-a035-1cc6ee7bd02f.jsonl")
+	q := filepath.Join(dir, "rollout-2026-06-30T09-00-00-019ee2a8-189f-7540-a035-1cc6ee7bd030.jsonl")
+	writeLines(t, p, readerCodex.line("original generation record"))
+	writeLines(t, q, readerCodex.line("other session record"))
+	for _, f := range []string{p, q} {
+		if err := s.ingestCodexFile(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// While the daemon is down: P is replaced, Q grows. P is the newer file,
+	// so IngestAll sorts it first.
+	x, y, z := readerCodex.line("replacement x"), readerCodex.line("replacement y"), readerCodex.line("appended z marker")
+	iaRotate(t, p, x+y)
+	iaAppend(t, q, readerCodex.line("other session growth"))
+	older := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(q, older, older); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := openTranscript
+	t.Cleanup(func() { openTranscript = orig })
+	var once sync.Once
+	watchErr := make(chan error, 1)
+	var hookErr error
+	openTranscript = func(f string) (transcriptFile, error) {
+		if f == q && iaHere("IngestAll", "scanJSONL") && !iaHere("(*jsonlSnapshot).check") {
+			time.Sleep(400 * time.Millisecond) // past runWriter's commit interval
+		}
+		if f == p && iaHere("IngestAll", "(*jsonlSnapshot).check") {
+			once.Do(func() {
+				iaWaitBlocked(t, "runWriter", "chanrecv")
+				if f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0); err == nil {
+					_, hookErr = f.WriteString(z)
+					f.Close()
+				}
+				go func() { watchErr <- s.ingestCodexFile(p) }()
+				select {
+				case err := <-watchErr: // the watcher's whole ingest
+					watchErr <- err
+				case <-time.After(20 * time.Second):
+					hookErr = fmt.Errorf("watcher did not finish while IngestAll held P")
+				}
+			})
+		}
+		return orig(f)
+	}
+	if err := s.IngestAll(); err != nil {
+		t.Fatal(err)
+	}
+	if hookErr != nil {
+		t.Fatal(hookErr)
+	}
+	if err := <-watchErr; err != nil {
+		t.Fatalf("watcher ingest: %v", err)
+	}
+	openTranscript = orig
+	want := int64(len(x + y + z))
+	off, _, _ := iaCursor(t, s, p)
+	if off != want {
+		t.Errorf("after IngestAll the cursor is %d, want %d (the watcher had committed %d)", off, want, want)
+	}
+	if err := s.ingestCodexFile(p); err != nil { // the next event or poll
+		t.Fatal(err)
+	}
+	if n := countText(t, s, "appended z marker"); n != 1 {
+		t.Errorf("appended record stored %d times, want 1", n)
+	}
+}
