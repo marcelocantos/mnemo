@@ -193,7 +193,33 @@ commits are folded into one commit, and one file and one session are modelled.
 
 ### Results
 
-(pending: filled as runs finish)
+TLC stops at the first violation, so each finding was patched out in the model (`Fixes`) to look
+past it. Traces are in `results/tlc-round*/`, printed as per-step changes.
+
+*Round 1* (first model): `Claude` and `Offset` gave D1 forms 1 and 2 (9 and 10 steps); patching
+only the start-0 shortcut (`ClaudeZ`, `OffsetZ`, configurations since superseded) gave D1 form 3
+(15 and 16 steps). Re-reading the model then showed `SnapOK` compared prefixes of different
+lengths when the file had grown, which wrongly failed any stale write after growth and so hid D2.
+The four traces involve no growth between a failing actor's parse and its write, so they are
+traces of the corrected model too; forms 1 and 2 are reproduced in Go.
+
+*Round 2* (corrected `SnapOK`; rotation can also replace the first record; inode stamped only for
+a cursor above 0; `IngestAll` re-parses at once from 0 when the file got shorter, as the worker
+does):
+
+| Config | Result | Distinct states | Depth | Time |
+|---|---|---|---|---|
+| `Claude` | CursorSound violated (D1) | 20,583 | trace 9 | 13 s |
+| `Offset` | CursorSound violated (D1) | 38,906 | trace 10 | 16 s |
+| `ClaudeS` ("stale") | CursorMonotonic violated (D2, `IngestAll` stale) | 236,510 | trace 14 | 1 min 9 s |
+| `OffsetS` ("stale") | CursorMonotonic violated (D2, watcher retry stale) | 172,986 | trace 13 | 40 s |
+
+The first version of the `"regress"` fix (stored prefix compared with the *snapshot*) still failed
+`CursorMonotonic` in every configuration that used it: the condition is false exactly when the
+stale snapshot is the shorter one. That fix was corrected (section 4, D2) and the remaining
+configurations re-run as round 3.
+
+*Round 3*: (pending)
 
 
 ## 4. Confirmed defects
