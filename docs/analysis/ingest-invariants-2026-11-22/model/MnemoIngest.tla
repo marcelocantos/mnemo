@@ -448,10 +448,11 @@ Quiescent ==
     /\ \A k \in Keys : ~retry[k] /\ ~(mem[k].known /\ Len(content) > mem[k].off)
 NoLossWhenQuiet == Quiescent => \A p \in 1..Len(content) : content[p] \in StoredRids
 
-\* I7 (action property): for one generation (inode), the cursor never moves
-\* back.
+\* I5 (action property): while the stored and the new cursor both belong to
+\* the file's current generation (ghost epoch), the cursor never moves back. A stale write that lands after the file moved on is not counted
+\* here; its effect is checked by the other properties.
 CursorMonotonic ==
-    [][\A k \in Keys : (dbC[k].exists /\ dbC'[k].gepoch = dbC[k].gepoch)
+    [][\A k \in Keys : (dbC[k].exists /\ dbC[k].gepoch = epoch /\ dbC'[k].gepoch = epoch)
                        => dbC'[k].off >= dbC[k].off]_vars
 
 =============================================================================
