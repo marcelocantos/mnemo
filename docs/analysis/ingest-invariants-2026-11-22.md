@@ -252,8 +252,8 @@ published cursor: require `snapshot.start <= offsets[path]` and `size >= offsets
 inode and the prefix of `min(offsets[path], 64 KiB)` with no shortcut for start 0, and skip lines
 at or below `offsets[path]` in `writeParsedFile` as `ingestClaudeOnce` already does; compare
 `appendOffsetCollision`'s cursor with the re-anchored start. A failed check is
-`errTranscriptReplaced` (retry from 0 with replay). This is the model's `"stale"` fix; with it
-TLC finds no CursorSound violation in the configurations of section 3.
+`errTranscriptReplaced` (retry from 0 with replay). This is the model's `"stale"` fix; section 3
+gives the TLC results with it applied.
 
 ### D2. A stale restarted batch never moves the cursor back, and a re-read never duplicates a stored record — medium
 
@@ -262,7 +262,7 @@ TLC finds no CursorSound violation in the configurations of section 3.
 Codex, Grok, Cursor and Omp records without a native id. Needs a transcript replaced while the
 daemon was down and appended during the catch-up.
 
-*Mechanism* (TLC, `OffsetS` family of runs; repro below). `IngestAll`'s walk and the watcher both
+*Mechanism* (repro below; section 3 gives the TLC runs). `IngestAll`'s walk and the watcher both
 decide "restarted" for a replaced file. The worker parses the replacement; the producer appends;
 the watcher reads the whole replacement and commits an absolute cursor at the new end. The batch
 writer then writes its older parse, also absolute (`writeParsedFile` passes `pf.restarted`,
