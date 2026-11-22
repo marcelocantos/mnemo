@@ -1,0 +1,9 @@
+=== RUN   TestIngestAnalysisZeroOffsetRealIngestAllClaude
+    zz_analysis_00_ingest_test.go:577: rewritten record indexed 0 times through IngestAll + watcher, want 1 (drift rewritten=0)
+--- FAIL: TestIngestAnalysisZeroOffsetRealIngestAllClaude (60.49s)
+=== RUN   TestIngestAnalysisStaleRestartedRealIngestAll
+    zz_analysis_00_ingest_test.go:650: watcher did not finish while IngestAll held P
+--- FAIL: TestIngestAnalysisStaleRestartedRealIngestAll (81.17s)
+FAIL
+FAIL	github.com/marcelocantos/mnemo/internal/store	142.144s
+FAIL

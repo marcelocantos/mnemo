@@ -621,7 +621,13 @@ func TestIngestAnalysisStaleRestartedRealIngestAll(t *testing.T) {
 	var hookErr error
 	openTranscript = func(f string) (transcriptFile, error) {
 		if f == q && iaHere("IngestAll", "scanJSONL") && !iaHere("(*jsonlSnapshot).check") {
-			time.Sleep(400 * time.Millisecond) // past runWriter's commit interval
+			// Hold Q until the watcher is parked on the connection, then
+			// past runWriter's 200 ms commit interval, so runWriter's
+			// commit after Q hands the connection to the watcher.
+			if !iaWaitFor("ingestParsedOnce", "newWriterState") {
+				hookErr = fmt.Errorf("watcher never parked on the writer connection")
+			}
+			time.Sleep(300 * time.Millisecond)
 		}
 		if f == p && iaHere("IngestAll", "(*jsonlSnapshot).check") {
 			once.Do(func() {
@@ -636,7 +642,7 @@ func TestIngestAnalysisStaleRestartedRealIngestAll(t *testing.T) {
 				select {
 				case err := <-watchErr: // the watcher's whole ingest
 					watchErr <- err
-				case <-time.After(20 * time.Second):
+				case <-time.After(120 * time.Second):
 					hookErr = fmt.Errorf("watcher did not finish while IngestAll held P")
 				}
 			})
