@@ -1,0 +1,55 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build darwin
+
+// Overlay into internal/store/fswatch (run.go -pkg internal/store/fswatch).
+package fswatch
+
+import (
+	"testing"
+	"time"
+
+	"github.com/fsnotify/fsevents"
+)
+
+// FSEvents reports dropped events with MustScanSubDirs on the directory
+// whose contents must be rescanned. loop() turns that flag into OpWrite
+// (watch_darwin.go:78), then filters the DIRECTORY path through Interest,
+// which accepts only transcript file names, so the rescan request never
+// reaches Store.Watch. The desired state is that it does (or that the
+// directory's transcripts are enqueued).
+func TestIngestAnalysisMustScanSubDirsReachesConsumer(t *testing.T) {
+	raw := make(chan []fsevents.Event, 1)
+	w := &darwinWatcher{
+		cfg:    Config{Mode: ModeTranscript},
+		events: make(chan Event, 8),
+		errors: make(chan error, 1),
+		stop:   make(chan struct{}),
+	}
+	go w.loop(raw)
+	defer close(w.stop)
+
+	dir := "/Users/someone/.claude/projects/-Users-someone-work-repo"
+	raw <- []fsevents.Event{{Path: dir, Flags: fsevents.MustScanSubDirs}}
+	raw <- []fsevents.Event{{Path: dir + "/session.jsonl", Flags: fsevents.ItemModified}}
+
+	var got []Event
+	timeout := time.After(2 * time.Second)
+collect:
+	for len(got) < 2 {
+		select {
+		case ev := <-w.events:
+			got = append(got, ev)
+		case <-timeout:
+			break collect
+		}
+	}
+	t.Logf("delivered: %+v", got)
+	for _, ev := range got {
+		if ev.Path == dir {
+			return
+		}
+	}
+	t.Errorf("MustScanSubDirs for %s was not delivered; only %d file event(s) were", dir, len(got))
+}

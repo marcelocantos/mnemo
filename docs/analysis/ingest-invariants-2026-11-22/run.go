@@ -12,7 +12,9 @@
 // Run from the repository root:
 //
 //	GOWORK=off go run docs/analysis/ingest-invariants-2026-11-22/run.go \
-//	    -run '^TestIngestAnalysis' docs/analysis/ingest-invariants-2026-11-22/repro/*.txt
+//	    -run '^TestIngestAnalysis' docs/analysis/ingest-invariants-2026-11-22/repro/ingest_test.go.txt
+//
+// -pkg internal/store/fswatch overlays into that package instead.
 //
 // The process exits with go test's status. A witness test passes when it
 // reproduces the defect it names; see the report for which is which.
@@ -31,12 +33,13 @@ import (
 func main() {
 	pattern := flag.String("run", "^TestIngestAnalysis", "go test -run pattern")
 	timeout := flag.String("timeout", "900s", "go test -timeout")
+	pkg := flag.String("pkg", "internal/store", "package directory the files are overlaid into")
 	flag.Parse()
 	if flag.NArg() == 0 {
 		fmt.Fprintln(os.Stderr, "usage: run.go [-run pattern] file.txt...")
 		os.Exit(2)
 	}
-	if err := run(*pattern, *timeout, flag.Args()); err != nil {
+	if err := run(*pkg, *pattern, *timeout, flag.Args()); err != nil {
 		var exit *exec.ExitError
 		if ok := asExit(err, &exit); ok {
 			os.Exit(exit.ExitCode())
@@ -54,7 +57,7 @@ func asExit(err error, target **exec.ExitError) bool {
 	return ok
 }
 
-func run(pattern, timeout string, files []string) error {
+func run(pkg, pattern, timeout string, files []string) error {
 	repo, err := os.Getwd()
 	if err != nil {
 		return err
@@ -87,7 +90,7 @@ func run(pattern, timeout string, files []string) error {
 		}
 		base := strings.TrimSuffix(filepath.Base(f), ".txt")
 		base = strings.TrimSuffix(base, ".go")
-		dst := filepath.Join(repo, "internal", "store", fmt.Sprintf("zz_analysis_%02d_%s.go", i, base))
+		dst := filepath.Join(repo, filepath.FromSlash(pkg), fmt.Sprintf("zz_analysis_%02d_%s.go", i, base))
 		if !strings.HasSuffix(dst, "_test.go") {
 			dst = strings.TrimSuffix(dst, ".go") + "_test.go"
 		}
@@ -107,7 +110,7 @@ func run(pattern, timeout string, files []string) error {
 		return err
 	}
 	cmd := exec.Command("go", "test", "-p=1", "-count=1", "-tags=sqlite_fts5",
-		"-overlay="+overlay, "-run="+pattern, "-timeout="+timeout, "-v", "./internal/store")
+		"-overlay="+overlay, "-run="+pattern, "-timeout="+timeout, "-v", "./"+filepath.ToSlash(pkg))
 	cmd.Dir = repo
 	cmd.Env = append(os.Environ(),
 		"GOWORK=off", "GOPROXY=off", "GOFLAGS=", "GOMAXPROCS=2",

@@ -457,3 +457,37 @@ func TestIngestAnalysisSymlinkParentDuplicatesCodexAppends(t *testing.T) {
 		t.Errorf("append stored %d times through two spellings of one file, want 1", n)
 	}
 }
+
+// D11 (design). session_summary.session_type is fixed by the first
+// message's project with project LIKE '%worktrees%' -> 'worktree'
+// (schema.sql messages_ai), and every search defaults to
+// session_type = "interactive". A Claude session run from a T3 Code
+// worktree (~/.t3/worktrees/<repo>/<branch>) has a project directory
+// containing "worktrees", so its messages are left out of the default
+// search; the same work done through Codex (project = repo name) is not.
+func TestIngestAnalysisWorktreeSessionsHiddenByDefault(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "-Users-someone--t3-worktrees-mnemo-filler-branch")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "sess-wt.jsonl")
+	writeLines(t, path, readerClaudeWatch.line("worktree session needle"))
+	s := newTestStore(t, root)
+	if err := s.ingestFile(path); err != nil {
+		t.Fatal(err)
+	}
+	def, err := s.UnifiedSearchOpts("needle", UnifiedOpts{Kinds: []string{"message"}, Limit: 10}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	all, err := s.UnifiedSearchOpts("needle", UnifiedOpts{Kinds: []string{"message"}, Limit: 10, SessionType: "all"}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("default hits=%d all hits=%d", len(def.Hits), len(all.Hits))
+	if len(def.Hits) != len(all.Hits) {
+		t.Errorf("a worktree session's message is hidden from the default search (%d vs %d hits)",
+			len(def.Hits), len(all.Hits))
+	}
+}

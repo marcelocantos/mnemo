@@ -1,0 +1,68 @@
+=== RUN   TestAnalysisPollMissesRewritesAndUnknown
+=== RUN   TestAnalysisPollMissesRewritesAndUnknown/false
+    zz_analysis_00_core_test.go:55: CONFIRMED shorter=false: 10 polls nominated 0 paths; direct ingest recovered rewrite
+=== RUN   TestAnalysisPollMissesRewritesAndUnknown/true
+    zz_analysis_00_core_test.go:55: CONFIRMED shorter=true: 10 polls nominated 0 paths; direct ingest recovered rewrite
+--- PASS: TestAnalysisPollMissesRewritesAndUnknown (0.83s)
+=== RUN   TestAnalysisRewritePastPrefix
+    zz_analysis_00_core_test.go:79: CONFIRMED prefix-preserving rewrite: newdeepmarker absent, appendedmarker present, cursor at EOF
+--- PASS: TestAnalysisRewritePastPrefix (0.37s)
+=== RUN   TestAnalysisOverlappingBatchDuplicatesAnonymous
+    zz_analysis_00_core_test.go:109: CONFIRMED one physical anonymous record indexed twice by overlapping startup and watch
+--- PASS: TestAnalysisOverlappingBatchDuplicatesAnonymous (0.38s)
+=== RUN   TestAnalysisReplayChangesOrder
+    zz_analysis_00_core_test.go:143: archive insertion order=[ordera orderc orderb], replacement file order=[ordera orderb orderc]
+--- PASS: TestAnalysisReplayChangesOrder (0.33s)
+=== RUN   TestAnalysisCrashAtomicity
+=== RUN   TestAnalysisCrashAtomicity/before
+    zz_analysis_00_core_test.go:212: PASS crash before SQL commit: recovered rows=0 cursor=0; retry exactly once
+=== RUN   TestAnalysisCrashAtomicity/after
+    zz_analysis_00_core_test.go:212: PASS crash after SQL commit: recovered rows=1 cursor=110; retry exactly once
+--- PASS: TestAnalysisCrashAtomicity (1.51s)
+=== RUN   TestAnalysisQueryStemDeletedCandidateHidesCommittedRow
+    zz_analysis_01_query_test.go:51: committed_matching_rows=1 legacy_hits=1 stem_hits=2 limit_one_search_hits=0
+--- PASS: TestAnalysisQueryStemDeletedCandidateHidesCommittedRow (0.22s)
+=== RUN   TestAnalysisQueryCompactionIdentity
+    zz_analysis_01_query_test.go:74: compaction_id=1 hit={Kind:message ID:1 Title:user Body:unrelated private material Meta:unrelated-session TS:2026-01-01T00:00:00Z Score:0.01639344262295082 Ranking:neutral Evidence:0 SegmentLabel: SegmentSummary: Message:0x5239d3376c60} nested=&{MessageID:1 SessionID:compacted-session Project: Role:compaction Text:uniqueneedle conclusion Timestamp: Rank:-1e-06 UseFairScore:false FairScore:0 Before:[] After:[] Segment:<nil>}
+--- PASS: TestAnalysisQueryCompactionIdentity (0.38s)
+=== RUN   TestAnalysisQuerySourceRemoval
+    zz_analysis_01_query_test.go:102: removed source: hits=1 source_status=deleted_at=2026-11-22T22:01:50Z
+--- PASS: TestAnalysisQuerySourceRemoval (0.48s)
+=== RUN   TestAnalysisQueryStemNoiseRace
+    zz_analysis_01_query_test.go:140: noise=1 legacy_hits=0 stem_hits=1 search_hits=1
+--- PASS: TestAnalysisQueryStemNoiseRace (0.86s)
+=== RUN   TestAnalysisQueryDedupeToolOutput
+    zz_analysis_01_query_test.go:160: dedupe error=<nil>
+    zz_analysis_01_query_test.go:168: tool output after deleting backing message: [{Kind:tool_output ID:1 Title:tool result tool_use_result · msg:1 Body:orphanneedle body Meta:dedupe-session TS: Score:0.01639344262295082 Ranking:neutral Evidence:0 SegmentLabel: SegmentSummary: Message:<nil>}]
+--- PASS: TestAnalysisQueryDedupeToolOutput (0.52s)
+=== RUN   TestAnalysisCursorTimestampIndependentOfBatch
+    zz_analysis_02_providers_test.go:45: full=2026-04-01T10:00:00Z tail=2026-04-01T12:00:00Z
+    zz_analysis_02_providers_test.go:47: same source record changes timestamp with ingest batch boundary
+--- FAIL: TestAnalysisCursorTimestampIndependentOfBatch (0.00s)
+=== RUN   TestAnalysisCursorUTCOffsetPreserved
+    zz_analysis_02_providers_test.go:56: input="Wednesday, Apr 1, 2026, 8:00 PM (UTC+10)" got=2026-04-01T20:00:00Z want=2026-04-01T10:00:00Z
+    zz_analysis_02_providers_test.go:58: explicit UTC offset discarded
+--- FAIL: TestAnalysisCursorUTCOffsetPreserved (0.00s)
+=== RUN   TestAnalysisCodexTailKeepsModel
+    zz_analysis_02_providers_test.go:80: tail stored model="" valid=false full parse model="synthetic-model"
+    zz_analysis_02_providers_test.go:82: tail loses model from preceding turn_context
+--- FAIL: TestAnalysisCodexTailKeepsModel (0.28s)
+=== RUN   TestAnalysisCodexHeaderIDStableOnTail
+    zz_analysis_02_providers_test.go:101: header session=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee filename session=019ee2a8-189f-7540-a035-1cc6ee7bd02f tail stored session=019ee2a8-189f-7540-a035-1cc6ee7bd02f
+    zz_analysis_02_providers_test.go:103: header-authoritative session identity changed at ingest boundary
+--- FAIL: TestAnalysisCodexHeaderIDStableOnTail (0.45s)
+=== RUN   TestAnalysisOmpReplayDoesNotDuplicateAfterModelContext
+    zz_analysis_02_providers_test.go:127: identical native record: before=1 after inode replacement=2
+    zz_analysis_02_providers_test.go:129: same OMP record is duplicated after rotation because parser-stamped model changes replay identity
+--- FAIL: TestAnalysisOmpReplayDoesNotDuplicateAfterModelContext (0.09s)
+=== RUN   TestAnalysisCursorStoreDuplicateJSONLResult
+    zz_analysis_02_providers_test.go:163: same session and tool_call_id projected in JSONL and store.db: messages=2
+    zz_analysis_02_providers_test.go:165: same tool result indexed from both providers of the Cursor projection
+--- FAIL: TestAnalysisCursorStoreDuplicateJSONLResult (0.69s)
+=== RUN   TestAnalysisCodexHeaderOnlyBatchRetainsSubagent
+    zz_analysis_02_providers_test.go:182: header source=subagent; indexed session_type=interactive
+    zz_analysis_02_providers_test.go:184: header-only first batch loses subagent attribution
+--- FAIL: TestAnalysisCodexHeaderOnlyBatchRetainsSubagent (0.38s)
+FAIL
+FAIL	github.com/marcelocantos/mnemo/internal/store	8.219s
+FAIL

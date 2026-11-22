@@ -1,0 +1,29 @@
+=== RUN   TestIngestAnalysisZeroOffsetWatchSkipsRewriteClaude
+    zz_analysis_00_ingest_test.go:195: cursor=204 size=204 recorded_mtime=2026-11-22T22:13:17.918592Z file_mtime=2026-11-22T22:13:17.918592Z drift={Deleted:0 Truncated:0 Rewritten:0 Examples:[]}
+    zz_analysis_00_ingest_test.go:198: rewritten record indexed 0 times, want 1: the watcher skipped it and stamped the rewritten file's fingerprint (recorded_mtime now equals the file's: true), so no later pass or SourceDrift (rewritten=0) can find it
+--- FAIL: TestIngestAnalysisZeroOffsetWatchSkipsRewriteClaude (0.46s)
+=== RUN   TestIngestAnalysisZeroOffsetBatchDropsRewriteCodex
+    zz_analysis_00_ingest_test.go:250: rewritten Codex record indexed 0 times, want 1 (drift rewritten=0)
+--- FAIL: TestIngestAnalysisZeroOffsetBatchDropsRewriteCodex (0.58s)
+=== RUN   TestIngestAnalysisStaleRestartedBatchRegressesCursor
+    zz_analysis_00_ingest_test.go:310: cursor moved back from 496 to 328 for the same generation
+    zz_analysis_00_ingest_test.go:316: appended record stored 2 times, want 1
+--- FAIL: TestIngestAnalysisStaleRestartedBatchRegressesCursor (0.93s)
+=== RUN   TestIngestAnalysisSymlinkRootStartupWalk
+    zz_analysis_00_ingest_test.go:341: startup catch-up under a symlinked root indexed 0 records, want 1
+--- FAIL: TestIngestAnalysisSymlinkRootStartupWalk (0.37s)
+=== RUN   TestIngestAnalysisSymlinkParentTwoCursors
+    zz_analysis_00_ingest_test.go:405: cursors for one file: [TestIngestAnalysisSymlinkParentTwoCursors3964673134/001/dot-claude/projects/proj/sess-b.jsonl@188 TestIngestAnalysisSymlinkParentTwoCursors3964673134/001/real-dot-claude/projects/proj/sess-b.jsonl@316]; summary entries: 2
+    zz_analysis_00_ingest_test.go:407: one transcript has 2 cursors, want 1: [TestIngestAnalysisSymlinkParentTwoCursors3964673134/001/dot-claude/projects/proj/sess-b.jsonl@188 TestIngestAnalysisSymlinkParentTwoCursors3964673134/001/real-dot-claude/projects/proj/sess-b.jsonl@316]
+    zz_analysis_00_ingest_test.go:410: anonymous summary record stored 2 times, want 1
+--- FAIL: TestIngestAnalysisSymlinkParentTwoCursors (3.13s)
+=== RUN   TestIngestAnalysisSymlinkParentDuplicatesCodexAppends
+    zz_analysis_00_ingest_test.go:457: append stored 2 times through two spellings of one file, want 1
+--- FAIL: TestIngestAnalysisSymlinkParentDuplicatesCodexAppends (2.05s)
+=== RUN   TestIngestAnalysisWorktreeSessionsHiddenByDefault
+    zz_analysis_00_ingest_test.go:488: default hits=0 all hits=1
+    zz_analysis_00_ingest_test.go:490: a worktree session's message is hidden from the default search (0 vs 1 hits)
+--- FAIL: TestIngestAnalysisWorktreeSessionsHiddenByDefault (1.56s)
+FAIL
+FAIL	github.com/marcelocantos/mnemo/internal/store	9.446s
+FAIL

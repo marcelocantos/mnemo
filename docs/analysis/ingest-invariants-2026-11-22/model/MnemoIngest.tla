@@ -47,10 +47,16 @@ CONSTANTS
     KeepMtime,     \* TRUE: a rewrite may leave mtime unchanged (known gap)
     Alias,         \* see header
     Fixes          \* candidate fixes applied to the model, to look past a finding:
-                   \*   "zero"    checkJSONLResume also checks a read from byte 0
-                   \*             when a cursor is already published
-                   \*   "skip"    writeParsedFile skips lines at or below the
-                   \*             published cursor, as ingestClaudeOnce does
+                   \*   "stale"   after taking the writer connection, a resume
+                   \*             decision is re-validated against the cursor
+                   \*             published since: it must start at or below it,
+                   \*             the file must not be shorter than it, and inode
+                   \*             and prefix must match, with no shortcut for a
+                   \*             read that started at byte 0. Every writer then
+                   \*             re-anchors at that cursor: lines at or below it
+                   \*             are skipped (as ingestClaudeOnce already does)
+                   \*             and appendOffsetCollision compares the cursor
+                   \*             with the re-anchored start
                    \*   "regress" a restarted write of the generation already
                    \*             stored does not move the cursor back
                    \*   "collide" appendOffsetCollision first consumes a stored
@@ -261,10 +267,16 @@ SnapOK(s) ==
 
 \* checkJSONLResume against the published generation.
 ResumeOK(k, s) ==
-    \/ s.start = 0 /\ ~("zero" \in Fixes /\ mem[k].off > 0)
-    \/ /\ ~(mem[k].ino # 0 /\ s.ino # mem[k].ino)
-       /\ ~(Min(mem[k].off, PW) > 0 /\ Min(mem[k].off, PW) <= Min(Len(s.content), PW)
-            /\ mem[k].sig # Sig(s.content, mem[k].off))
+    IF "stale" \in Fixes
+    THEN /\ s.start <= mem[k].off
+         /\ Len(s.content) >= mem[k].off
+         /\ ~(mem[k].ino # 0 /\ s.ino # mem[k].ino)
+         /\ mem[k].sig = Sig(s.content, mem[k].off)
+    ELSE \* checkJSONLResume as shipped (jsonl_lines.go:336)
+         \/ s.start = 0
+         \/ /\ ~(mem[k].ino # 0 /\ s.ino # mem[k].ino)
+            /\ ~(Min(mem[k].off, PW) > 0 /\ Min(mem[k].off, PW) <= Min(Len(s.content), PW)
+                 /\ mem[k].sig # Sig(s.content, mem[k].off))
 
 KeyFor(p, r) == IF Family = "offset" THEN <<"o", p>>
                 ELSE IF r \in Anon THEN <<"none">> ELSE <<"n", r>>
@@ -308,10 +320,11 @@ Write(a) ==
            s  == IF ClaudeW(a) THEN TakeSnap(dec[a].off, dec[a].restarted) ELSE snap[a]
            \* ingestClaudeOnce: skip lines at or below the published cursor
            \* read after BEGIN (not on a restarted read).
-           from == IF (ClaudeW(a) \/ "skip" \in Fixes) /\ ~s.restarted
+           from == IF (ClaudeW(a) \/ "stale" \in Fixes) /\ ~s.restarted
                    THEN Max(s.start, mem[k].off) ELSE s.start
            collide == /\ Family = "offset" /\ ~s.restarted
-                      /\ dbC[k].exists /\ dbC[k].off = s.start /\ tag
+                      /\ dbC[k].exists /\ tag
+                      /\ dbC[k].off = IF "stale" \in Fixes THEN from ELSE s.start
            acc0 == [rows |-> rows, nk |-> nextKey,
                     cnt  |-> [r \in 1..MaxRids |-> CountRid(rows, r)],
                     skip |-> {}]
