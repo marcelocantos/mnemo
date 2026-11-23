@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -440,16 +441,63 @@ func cursorParseTimestamp(s string) string {
 		"Monday, Jan 2, 2006, 3:04 PM",
 		"Monday, January 2, 2006, 3:04 PM",
 	}
-	// Drop parenthetical zone ("(UTC+10)") — Go won't parse it.
+	// A parenthetical zone ("(UTC+10)") is not a layout Go can parse:
+	// split it off and parse the rest in that zone. Dropping it read the
+	// local wall time as UTC (ingest-invariants-2026-11-22 D8). A zone
+	// that is not a UTC offset is dropped, as before.
+	loc := time.UTC
 	if i := strings.LastIndex(s, " ("); i > 0 && strings.HasSuffix(s, ")") {
+		if z, ok := cursorUTCOffsetZone(s[i+2 : len(s)-1]); ok {
+			loc = z
+		}
 		s = strings.TrimSpace(s[:i])
 	}
 	for _, layout := range layouts {
-		if t, err := time.Parse(layout, s); err == nil {
+		if t, err := time.ParseInLocation(layout, s, loc); err == nil {
 			return t.UTC().Format(time.RFC3339)
 		}
 	}
 	return ""
+}
+
+// cursorMaxUTCOffsetMinutes bounds a parsed zone offset; real zones run
+// from UTC-12 to UTC+14.
+const cursorMaxUTCOffsetMinutes = 14 * 60
+
+// cursorUTCOffsetZone parses "UTC", "UTC+10", "UTC-5" or "UTC+5:30" into
+// a fixed zone.
+func cursorUTCOffsetZone(z string) (*time.Location, bool) {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(z), "UTC")
+	if !ok {
+		return nil, false
+	}
+	if rest == "" {
+		return time.UTC, true
+	}
+	sign := 1
+	switch rest[0] {
+	case '+':
+	case '-':
+		sign = -1
+	default:
+		return nil, false
+	}
+	hh, mm, hasMinutes := strings.Cut(rest[1:], ":")
+	hours, err := strconv.Atoi(hh)
+	if err != nil || hours < 0 {
+		return nil, false
+	}
+	minutes := 0
+	if hasMinutes {
+		if minutes, err = strconv.Atoi(mm); err != nil || minutes < 0 || minutes >= 60 {
+			return nil, false
+		}
+	}
+	total := hours*60 + minutes
+	if total > cursorMaxUTCOffsetMinutes {
+		return nil, false
+	}
+	return time.FixedZone("UTC"+rest, sign*total*60), true
 }
 
 // ingestCursorFile ingests a single Cursor agent-transcript incrementally.
