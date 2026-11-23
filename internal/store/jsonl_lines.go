@@ -405,6 +405,46 @@ func (snapshot *jsonlSnapshot) check(path string) error {
 	return nil
 }
 
+// storedCursorIsCurrentGeneration reports whether the stored cursor for
+// path lies beyond offset and belongs to the generation the file is now:
+// the file is at least as long as the stored offset and its first
+// prefixLen(stored offset) bytes hash to the stored prefix.
+//
+// A restarted read writes its cursor absolutely, to replace one left by
+// the previous generation. When that read is stale — another writer read
+// further into the same replacement and committed first — the absolute
+// write moved the cursor back over records already stored, and the next
+// read stored offset-keyed records again under replay uuids
+// (ingest-invariants-2026-11-22 D2). putIngestCursor keeps MAX for such a
+// write. The comparison covers the prefix window only, the same limit as
+// jsonlResume's prefix check, and the inode is not persisted, so a
+// replacement that keeps the old generation's first 64 KiB and grows past
+// its cursor is taken for the same generation.
+func (ws *writerState) storedCursorIsCurrentGeneration(path string, offset int64) (bool, error) {
+	var storedOff int64
+	var storedPrefix sql.NullString
+	err := ws.tx.QueryRow(`SELECT offset, prefix_sha256 FROM ingest_state WHERE path = ?`, path).
+		Scan(&storedOff, &storedPrefix)
+	if errors.Is(err, sql.ErrNoRows) || (err != nil && strings.Contains(err.Error(), "prefix_sha256")) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if storedOff <= offset || !storedPrefix.Valid || storedPrefix.String == "" {
+		return false, nil
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Size() < storedOff {
+		return false, nil
+	}
+	b, err := prefixSample(path, prefixLen(storedOff))
+	if err != nil {
+		return false, nil
+	}
+	return prefixHash(b) == storedPrefix.String, nil
+}
+
 // putIngestCursor records the resume cursor. absolute replaces the stored
 // offset (a restarted read of a replacement file); otherwise the offset
 // only moves forward, so a stale writer cannot walk it backwards.
@@ -427,6 +467,15 @@ func (ws *writerState) putIngestCursor(path string, offset int64, absolute bool,
 	} else if n := prefixLen(offset); n > 0 {
 		if b, err := prefixSample(path, n); err == nil {
 			sum = prefixHash(b)
+		}
+	}
+	if absolute && snapshot != nil {
+		keep, err := ws.storedCursorIsCurrentGeneration(path, offset)
+		if err != nil {
+			return err
+		}
+		if keep {
+			absolute = false
 		}
 	}
 	abs := 0
