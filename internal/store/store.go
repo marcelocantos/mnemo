@@ -571,6 +571,18 @@ func (s *Store) SetTodoGlobs(globs []string) {
 	s.todoGlobs = append(s.todoGlobs[:0:0], globs...)
 }
 
+// transcriptRoots is every directory whose transcript files are keyed
+// in ingest_state. Cursor spellings are resolved against this list.
+func (s *Store) transcriptRoots() []string {
+	roots := s.projectDirs()
+	roots = append(roots, s.codexDirs()...)
+	roots = append(roots, s.grokDirs()...)
+	roots = append(roots, s.cursorDirs()...)
+	roots = append(roots, s.cursorChatDirs()...)
+	roots = append(roots, s.ompDirs()...)
+	return roots
+}
+
 // projectDirs returns the full list of project directories to scan:
 // the primary projectDir followed by any extras configured via
 // SetExtraProjectDirs. The returned slice is a defensive copy.
@@ -679,6 +691,63 @@ func (s *Store) rescanTranscripts(dir string, transcriptRoots []string, nominate
 		})
 	}
 	return n
+}
+
+// adoptSiblingCursors copies a resolved-spelling cursor onto the
+// configured spelling when the resolved one is further along and its
+// prefix still matches the file, then forgets the resolved key in
+// memory. The row stays in ingest_state: the next start adopts it
+// again. An empty prefix is not adopted, because the bytes it covered
+// cannot be checked. Roots with no symlink spelling return before any
+// path is examined.
+func (s *Store) adoptSiblingCursors(roots []string) {
+	spellings := transcriptRootSpellings(roots)
+	if len(spellings) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var drop []string
+	for path, off := range s.offsets {
+		configured := respellUnderRoot(path, spellings)
+		if configured == path {
+			continue
+		}
+		gen := s.gens[path]
+		if !cursorMatchesFile(configured, off, gen.prefix) {
+			continue
+		}
+		if cur, ok := s.offsets[configured]; !ok || off > cur {
+			s.offsets[configured] = off
+			s.gens[configured] = gen
+		}
+		drop = append(drop, path)
+	}
+	for _, path := range drop {
+		delete(s.offsets, path)
+		delete(s.gens, path)
+	}
+}
+
+// cursorMatchesFile reports whether path is at least off bytes long and
+// the hash of its prefix equals prefix. An empty prefix does not match.
+func cursorMatchesFile(path string, off int64, prefix string) bool {
+	if prefix == "" || off < 0 {
+		return false
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Size() < off {
+		return false
+	}
+	n := prefixLen(off)
+	if n == 0 {
+		return false
+	}
+	b, err := prefixSample(path, n)
+	if err != nil {
+		return false
+	}
+	return prefixHash(b) == prefix
 }
 
 // walkTranscriptRoot walks a configured transcript root and reports every
@@ -3956,6 +4025,11 @@ func (s *Store) IngestAll() error {
 	// the upgrade out. Queries do not: the daemon still serves on the
 	// old schema during the pre-migration backup.
 	s.AwaitSchemaUpgrade()
+	// A database written when the watcher keyed by EvalSymlinks can hold
+	// that spelling ahead of the configured one. Resume from the further
+	// cursor, and drop the resolved key from the poll set, before this
+	// walk reads anything (ingest-invariants-2026-11-22 D3).
+	s.adoptSiblingCursors(s.transcriptRoots())
 
 	// Stage 1: Collector — gather paths, sort newest-first, filter already-done.
 	type fileEntry struct {
@@ -5013,6 +5087,7 @@ func (s *Store) Watch(ctx context.Context) error {
 	roots = append(roots, s.cursorChatDirs()...)
 	roots = append(roots, s.ompDirs()...)
 	transcriptRoots := append([]string(nil), roots...)
+	s.adoptSiblingCursors(transcriptRoots)
 	if sdir, err := skillsDir(); err == nil {
 		roots = append(roots, sdir)
 	}

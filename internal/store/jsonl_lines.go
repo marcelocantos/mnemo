@@ -15,6 +15,7 @@ import (
 	"hash"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"unicode/utf8"
 )
@@ -462,6 +463,34 @@ func (ws *writerState) storedCursorIsCurrentGeneration(path string, offset int64
 	return prefixHash(b) == storedPrefix.String, nil
 }
 
+// siblingCursorAhead reports the ingest_state row stored under path's
+// resolved spelling when that row is further along than offset and its
+// prefix still matches the file. The configured spelling and the
+// resolved one are the historical pair (ingest-invariants-2026-11-22 D3).
+// An empty prefix is not a match: the bytes it covered cannot be checked.
+func siblingCursorAhead(tx *sql.Tx, path string, offset int64) (int64, string, bool) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil || resolved == path {
+		return 0, "", false
+	}
+	var storedOff int64
+	var storedPrefix sql.NullString
+	err = tx.QueryRow(`SELECT offset, prefix_sha256 FROM ingest_state WHERE path = ?`, resolved).
+		Scan(&storedOff, &storedPrefix)
+	if err != nil || storedOff <= offset || !storedPrefix.Valid || storedPrefix.String == "" {
+		return 0, "", false
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Size() < storedOff {
+		return 0, "", false
+	}
+	b, err := prefixSample(path, prefixLen(storedOff))
+	if err != nil || prefixHash(b) != storedPrefix.String {
+		return 0, "", false
+	}
+	return storedOff, storedPrefix.String, true
+}
+
 // putIngestCursor records the resume cursor. absolute replaces the stored
 // offset (a restarted read of a replacement file); otherwise the offset
 // only moves forward, so a stale writer cannot walk it backwards.
@@ -493,6 +522,18 @@ func (ws *writerState) putIngestCursor(path string, offset int64, absolute bool,
 		}
 		if keep {
 			absolute = false
+		}
+	}
+	// The same file can already have a cursor under its resolved spelling.
+	// MAX on this path does not see that row. A stale absolute write must
+	// not move the configured key behind it (D2 against a D3 pair).
+	if sibOff, sibPrefix, ok := siblingCursorAhead(ws.tx, path, offset); ok {
+		offset = sibOff
+		absolute = false
+		sum = sibPrefix
+		if info, err := os.Stat(path); err == nil {
+			recSize = info.Size()
+			recMtime = fingerprintMtime(info)
 		}
 	}
 	abs := 0
