@@ -583,6 +583,74 @@ func (s *Store) projectDirs() []string {
 	return dirs
 }
 
+// rootSpelling pairs a transcript root's configured spelling with the
+// path it resolves to through symlinks.
+type rootSpelling struct{ resolved, configured string }
+
+// transcriptRootSpellings returns, for each root whose configured
+// spelling differs from its resolved one, the pair, longest resolved path
+// first so a nested root wins over its parent.
+func transcriptRootSpellings(roots []string) []rootSpelling {
+	var out []rootSpelling
+	for _, r := range roots {
+		resolved, err := filepath.EvalSymlinks(r)
+		if err != nil || resolved == r {
+			continue
+		}
+		out = append(out, rootSpelling{resolved: resolved, configured: r})
+	}
+	sort.SliceStable(out, func(i, j int) bool { return len(out[i].resolved) > len(out[j].resolved) })
+	return out
+}
+
+// respellUnderRoot rewrites a resolved path under one of the roots in
+// spellings to that root's configured spelling. Other paths are returned
+// unchanged.
+func respellUnderRoot(path string, spellings []rootSpelling) string {
+	for _, sp := range spellings {
+		if path == sp.resolved {
+			return sp.configured
+		}
+		if strings.HasPrefix(path, sp.resolved+string(filepath.Separator)) {
+			return sp.configured + path[len(sp.resolved):]
+		}
+	}
+	return path
+}
+
+// watchPathKey returns the watcher's event-path canonicaliser for the
+// given transcript roots: symlinks resolved, then a resolved root
+// replaced by its configured spelling.
+func watchPathKey(transcriptRoots []string) func(string) string {
+	spellings := transcriptRootSpellings(transcriptRoots)
+	return func(name string) string {
+		if resolved, err := filepath.EvalSymlinks(name); err == nil {
+			name = resolved
+		}
+		return respellUnderRoot(name, spellings)
+	}
+}
+
+// walkTranscriptRoot walks a configured transcript root and reports every
+// path under the root's configured spelling, the key ingest cursors use.
+//
+// filepath.Walk lstats its root and does not descend into a symlink, so a
+// root that is itself a symlink was never walked at startup; it now walks
+// the resolved directory. The configured spelling is kept as the key,
+// rather than the resolved one, so cursors already stored under it stay
+// valid, and the watcher maps its resolved event paths back to it
+// (ingest-invariants-2026-11-22 D3).
+func walkTranscriptRoot(dir string, fn filepath.WalkFunc) error {
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil || resolved == dir {
+		return filepath.Walk(dir, fn)
+	}
+	sp := []rootSpelling{{resolved: resolved, configured: dir}}
+	return filepath.Walk(resolved, func(path string, info os.FileInfo, err error) error {
+		return fn(respellUnderRoot(path, sp), info, err)
+	})
+}
+
 // ContextMessage is a message surrounding a search hit.
 type ContextMessage struct {
 	ID        int    `json:"id"`
@@ -3882,7 +3950,7 @@ func (s *Store) IngestAll() error {
 			}
 			continue
 		}
-		filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		walkTranscriptRoot(dir, func(path string, info os.FileInfo, err error) error {
 			if err != nil || info.IsDir() || !strings.HasSuffix(path, ".jsonl") {
 				return nil
 			}
@@ -3901,7 +3969,7 @@ func (s *Store) IngestAll() error {
 			}
 			continue
 		}
-		filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		walkTranscriptRoot(dir, func(path string, info os.FileInfo, err error) error {
 			if err != nil || info.IsDir() || !isGrokUpdates(path) {
 				return nil
 			}
@@ -3919,7 +3987,7 @@ func (s *Store) IngestAll() error {
 			}
 			continue
 		}
-		filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		walkTranscriptRoot(dir, func(path string, info os.FileInfo, err error) error {
 			if err != nil || info.IsDir() || !isCursorTranscript(path) {
 				return nil
 			}
@@ -3937,7 +4005,7 @@ func (s *Store) IngestAll() error {
 			}
 			continue
 		}
-		filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		walkTranscriptRoot(dir, func(path string, info os.FileInfo, err error) error {
 			if err != nil || info.IsDir() || !isCursorStore(path) {
 				return nil
 			}
@@ -3966,7 +4034,7 @@ func (s *Store) IngestAll() error {
 			}
 			continue
 		}
-		filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		walkTranscriptRoot(dir, func(path string, info os.FileInfo, err error) error {
 			if err != nil || info.IsDir() || !isOmpSession(path) {
 				return nil
 			}
@@ -4894,6 +4962,7 @@ func (s *Store) Watch(ctx context.Context) error {
 	roots = append(roots, s.cursorDirs()...)
 	roots = append(roots, s.cursorChatDirs()...)
 	roots = append(roots, s.ompDirs()...)
+	transcriptRoots := append([]string(nil), roots...)
 	if sdir, err := skillsDir(); err == nil {
 		roots = append(roots, sdir)
 	}
@@ -4949,13 +5018,11 @@ func (s *Store) Watch(ctx context.Context) error {
 	pollTick := time.NewTicker(watchPollInterval)
 	defer pollTick.Stop()
 
-	// canonPath resolves macOS /var vs /private/var so offsets match IngestAll.
-	canonPath := func(name string) string {
-		if resolved, err := filepath.EvalSymlinks(name); err == nil {
-			return resolved
-		}
-		return name
-	}
+	// canonPath gives an event path the spelling IngestAll and the safety
+	// poll key it by: symlinks resolved (FSEvents reports /private/var for
+	// /var), then the resolved transcript root replaced by its configured
+	// spelling (ingest-invariants-2026-11-22 D3).
+	canonPath := watchPathKey(transcriptRoots)
 
 	handlePath := func(name string, writeOrCreate bool, removeOrRename bool) {
 		if store := strings.TrimSuffix(name, "-wal"); store != name && isCursorStore(store) {
