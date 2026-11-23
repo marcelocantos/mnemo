@@ -196,6 +196,7 @@ func (s *Store) UnifiedSearchOpts(query string, opts UnifiedOpts, now time.Time)
 	// decision below.
 	type corpusHits struct {
 		kind     string
+		kinds    []string // per hit; differs from kind only in the message channel
 		ids      []int64
 		msgs     []*SearchResult
 		mags     []float64
@@ -209,6 +210,7 @@ func (s *Store) UnifiedSearchOpts(query string, opts UnifiedOpts, now time.Time)
 		out.Corpora = append(out.Corpora, spec.kind)
 
 		type scored struct {
+			kind   string
 			id     int64
 			mag    float64
 			msg    *SearchResult
@@ -233,7 +235,18 @@ func (s *Store) UnifiedSearchOpts(query string, opts UnifiedOpts, now time.Time)
 			}
 			for i := range msgs {
 				m := msgs[i]
-				sc := scored{id: int64(m.MessageID), mag: -m.Rank / terms, msg: &m}
+				// SearchExcluding mixes three id spaces in one list:
+				// message rowids, compaction ids (Role "compaction") and
+				// negated doc ids (Role "vault"). Each hit names the table
+				// its id belongs to, or hydration would display message N
+				// as compaction N (ingest-invariants-2026-11-22 D4).
+				sc := scored{kind: spec.kind, id: int64(m.MessageID), mag: -m.Rank / terms, msg: &m}
+				switch m.Role {
+				case "compaction":
+					sc.kind = compactionHitKind
+				case "vault":
+					sc.kind, sc.id, sc.msg = "doc", int64(-m.MessageID), nil
+				}
 				if m.UseFairScore {
 					sc.mag = m.FairScore
 					sc.preset = true
@@ -262,7 +275,7 @@ func (s *Store) UnifiedSearchOpts(query string, opts UnifiedOpts, now time.Time)
 				continue
 			}
 			for _, h := range hits {
-				sc := scored{id: h.rowid, mag: -h.rank / terms}
+				sc := scored{kind: spec.kind, id: h.rowid, mag: -h.rank / terms}
 				if h.useFair {
 					sc.mag = h.fair
 					sc.preset = true
@@ -308,6 +321,7 @@ func (s *Store) UnifiedSearchOpts(query string, opts UnifiedOpts, now time.Time)
 		}
 		hasPreset := false
 		for _, r := range raw {
+			ch.kinds = append(ch.kinds, r.kind)
 			ch.ids = append(ch.ids, r.id)
 			ch.msgs = append(ch.msgs, r.msg)
 			ch.mags = append(ch.mags, r.mag)
@@ -384,7 +398,7 @@ func (s *Store) UnifiedSearchOpts(query string, opts UnifiedOpts, now time.Time)
 				score = rrfScore(i)
 			}
 			all = append(all, UnifiedHit{
-				Kind:     ch.kind,
+				Kind:     ch.kinds[i],
 				ID:       ch.ids[i],
 				Message:  ch.msgs[i],
 				Score:    score,
@@ -405,6 +419,23 @@ func (s *Store) UnifiedSearchOpts(query string, opts UnifiedOpts, now time.Time)
 	sort.SliceStable(all, func(i, j int) bool {
 		return all[i].Score > all[j].Score
 	})
+	// A vault annotation is reached by both the message channel and the
+	// doc corpus; one row is one hit, at its better score.
+	type hitKey struct {
+		kind string
+		id   int64
+	}
+	seenHit := map[hitKey]bool{}
+	uniq := all[:0]
+	for _, h := range all {
+		k := hitKey{h.Kind, h.ID}
+		if seenHit[k] {
+			continue
+		}
+		seenHit[k] = true
+		uniq = append(uniq, h)
+	}
+	all = uniq
 	if len(all) > limit {
 		all = all[:limit]
 	}
@@ -447,6 +478,17 @@ func resolveCorpora(kinds []string) ([]corpusSpec, error) {
 	return out, nil
 }
 
+// compactionHitKind is the kind of a compaction summary hit. Compactions
+// are not a corpus of their own: they arrive through the message channel
+// (SearchExcluding), ranked with the message distribution, but their ids
+// are compaction ids and are hydrated from the compactions table.
+const compactionHitKind = "compaction"
+
+// compactionHitSelectSQL resolves compaction ids to the (rowid, title,
+// body, meta, ts) shape of corpusSpec.selectSQL.
+const compactionHitSelectSQL = `SELECT rowid, 'compaction', COALESCE(summary,''),
+	COALESCE(session_id,''), COALESCE(generated_at,'') FROM compactions`
+
 // hydrateHits fills in display fields, one query per corpus rather than
 // one per hit. query is the search text, used to centre the excerpt of a
 // tool_output body on the term that matched.
@@ -459,8 +501,12 @@ func (s *Store) hydrateHits(hits []UnifiedHit, query string) error {
 	resolved := map[string]map[int64]fields{}
 
 	for kind, ids := range byKind {
-		spec, ok := corpusByKind(kind)
-		if !ok {
+		selectSQL := ""
+		if spec, ok := corpusByKind(kind); ok {
+			selectSQL = spec.selectSQL
+		} else if kind == compactionHitKind {
+			selectSQL = compactionHitSelectSQL
+		} else {
 			continue
 		}
 		ph := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
@@ -469,7 +515,7 @@ func (s *Store) hydrateHits(hits []UnifiedHit, query string) error {
 			args[i] = id
 		}
 		//nolint:gosec // SQL comes from the internal registry; ids are bound
-		rows, err := s.readDB.Query(spec.selectSQL+" WHERE rowid IN ("+ph+")", args...)
+		rows, err := s.readDB.Query(selectSQL+" WHERE rowid IN ("+ph+")", args...)
 		if err != nil {
 			continue
 		}

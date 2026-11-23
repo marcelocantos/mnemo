@@ -291,3 +291,50 @@ func TestOneBadCorpusDoesNotFailTheSearch(t *testing.T) {
 		}
 	}
 }
+
+// TestUnifiedMessageChannelKeepsForeignIDSpaces: the message channel of
+// UnifiedSearch also carries compaction summaries (compaction id) and
+// vault annotations (negated doc id). Hydrating those ids as message
+// rowids displayed an unrelated message as the compaction hit, and an
+// empty vault hit (ingest-invariants-2026-11-22 D4).
+func TestUnifiedMessageChannelKeepsForeignIDSpaces(t *testing.T) {
+	t.Setenv("MNEMO_HOME", t.TempDir())
+	s := newTestStore(t, t.TempDir())
+	insertPlain(t, s, "unrelated-session", "project", "unrelated private material")
+	insertPlain(t, s, "unrelated-session", "project", "more unrelated private material")
+	if _, err := s.PutCompaction(Compaction{SessionID: "compacted-session",
+		Summary: "uniqueneedle conclusion", GeneratedAt: time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)}); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, s, `INSERT INTO docs (repo, file_path, kind, title, content, content_hash, size, mtime, indexed_at)
+		VALUES ('', 'vault/note.md', 'vault', 'note', 'uniqueneedle vault annotation', 'h', 10, '2026-01-01', '2026-01-01')`)
+
+	for _, kinds := range [][]string{{"message"}, {"message", "doc"}, nil} {
+		res, err := s.UnifiedSearch("uniqueneedle", kinds, 10, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen := map[string]int{}
+		for _, h := range res.Hits {
+			seen[h.Kind]++
+			if strings.Contains(h.Body, "unrelated") || h.Meta == "unrelated-session" {
+				t.Errorf("kinds=%v: %s hit %d displays an unrelated message: %+v", kinds, h.Kind, h.ID, h)
+			}
+			switch h.Kind {
+			case "compaction":
+				if h.Body != "uniqueneedle conclusion" || h.Meta != "compacted-session" {
+					t.Errorf("kinds=%v: compaction hit not hydrated from its own row: %+v", kinds, h)
+				}
+			case "doc":
+				if h.Body != "uniqueneedle vault annotation" {
+					t.Errorf("kinds=%v: vault hit not hydrated from its doc: %+v", kinds, h)
+				}
+			default:
+				t.Errorf("kinds=%v: unexpected %s hit %+v", kinds, h.Kind, h)
+			}
+		}
+		if seen["compaction"] != 1 || seen["doc"] != 1 {
+			t.Errorf("kinds=%v: hits by kind %v, want one compaction and one doc", kinds, seen)
+		}
+	}
+}
