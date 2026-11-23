@@ -3980,6 +3980,13 @@ type parsedRawEntry struct {
 	timestamp string
 	raw       []byte // full JSONL line
 	refresh   bool   // mutable sidecar projection, without changing its row identity
+	// end is the byte offset just past this line. Zero means the parser
+	// did not record one (every family except Claude). writeParsedFile
+	// skips a non-restarted line whose end is at or below the published
+	// cursor: a uuid-less line would otherwise be stored again when a
+	// batch parsed from byte 0 overlaps a commit of the same generation
+	// (ingest-invariants-2026-11-22 I7).
+	end int64
 }
 
 // parsedFile is the result of parsing a single JSONL file.
@@ -4747,7 +4754,19 @@ func (s *Store) writeParsedFile(ws *writerState, pf parsedFile) error {
 	entryIDs := make(map[int]int64, len(pf.entries))
 	refreshed := make(map[int]bool)
 	var appendReplay *transcriptReplay
+	// Published after this write's transaction began. A restarted read
+	// overlaps the previous generation's offsets on purpose and must not
+	// skip. end == 0 means this parser does not know line offsets.
+	var published int64
+	if !pf.restarted {
+		s.mu.Lock()
+		published = s.offsets[pf.path]
+		s.mu.Unlock()
+	}
 	for i, e := range pf.entries {
+		if !pf.restarted && e.end > 0 && e.end <= published {
+			continue
+		}
 		raw := string(e.raw)
 		if e.refresh {
 			id, err := ws.refreshSidecarEntry(pf.sessionID, raw)
@@ -4955,7 +4974,7 @@ func parseFile(path string, offset int64) (parsedFile, error) {
 	// handleLine extracts one JSONL line into pf. Its guard clauses skip a
 	// line by returning, which — unlike a bare loop `continue` — cannot
 	// bypass the read-error / EOF handling in the read loop below.
-	handleLine := func(line []byte) {
+	handleLine := func(line []byte, end int64) {
 		var entry jsonlEntry
 		if json.Unmarshal(line, &entry) != nil {
 			return
@@ -4981,6 +5000,7 @@ func parseFile(path string, offset int64) (parsedFile, error) {
 			entryType: entry.Type,
 			timestamp: ts,
 			raw:       rawCopy,
+			end:       end,
 		})
 
 		// Only extract content blocks for user/assistant messages.
@@ -5035,8 +5055,8 @@ func parseFile(path string, offset int64) (parsedFile, error) {
 	// scanJSONL counts only complete lines (🎯T104 still holds: ReadBytes
 	// has no per-line size cap). A partial tail is left for the next open,
 	// and a file that changes identity mid-read is returned uncommitted.
-	consumed, snapshot, err := scanJSONL(path, offset, func(line []byte, _, _ int64, _ *jsonlSnapshot) error {
-		handleLine(line)
+	consumed, snapshot, err := scanJSONL(path, offset, func(line []byte, _, end int64, _ *jsonlSnapshot) error {
+		handleLine(line, end)
 		return nil
 	})
 	if err != nil {
