@@ -72,13 +72,22 @@ func (w *darwinWatcher) loop(rawEvents <-chan []fsevents.Event) {
 				if !filepath.IsAbs(path) {
 					path = "/" + strings.TrimPrefix(path, "/")
 				}
+				// FSEvents coalesced or dropped events under this directory
+				// and asks for a rescan. The directory is not a path Interest
+				// accepts, and the request must not be lost to a full channel
+				// as an ordinary event may be: the safety poll knows only paths
+				// that already have a cursor (ingest-invariants-2026-11-22 D12).
+				if raw.Flags&fsevents.MustScanSubDirs != 0 {
+					select {
+					case w.events <- Event{Path: path, Op: OpRescan}:
+					case <-w.stop:
+						return
+					}
+					continue
+				}
 				op := fseventsOp(raw.Flags)
 				if op == 0 {
-					if raw.Flags&fsevents.MustScanSubDirs != 0 {
-						op = OpWrite
-					} else {
-						continue
-					}
+					continue
 				}
 				if !Interest(path, w.cfg.Mode) {
 					continue

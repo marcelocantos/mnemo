@@ -631,6 +631,56 @@ func watchPathKey(transcriptRoots []string) func(string) string {
 	}
 }
 
+// rescanTranscripts walks the part of each transcript root that dir
+// covers — dir itself when it lies inside a root, the whole root when dir
+// is above it — and nominates every transcript the watcher would accept
+// whose size differs from its cursor, or that has none. It returns the
+// number nominated. The watcher calls it when FSEvents reports dropped
+// events under dir (MustScanSubDirs): without it, a transcript created
+// during the overflow waited for the next start, because the safety poll
+// probes only paths that already have a cursor (ingest-invariants-
+// 2026-11-22 D12). Paths are reported in the roots' configured spelling.
+func (s *Store) rescanTranscripts(dir string, transcriptRoots []string, nominate func(path string)) int {
+	under := func(p, root string) bool {
+		return p == root || strings.HasPrefix(p, root+string(filepath.Separator))
+	}
+	n := 0
+	seen := map[string]bool{}
+	for _, root := range transcriptRoots {
+		var walkDir string
+		switch {
+		case under(dir, root):
+			walkDir = dir
+		case under(root, dir):
+			walkDir = root
+		default:
+			continue
+		}
+		if seen[walkDir] {
+			continue
+		}
+		seen[walkDir] = true
+		_ = walkTranscriptRoot(walkDir, func(path string, info os.FileInfo, err error) error {
+			if err != nil || info.IsDir() || !fswatch.Interest(path, fswatch.ModeTranscript) {
+				return nil
+			}
+			if !strings.HasSuffix(path, ".jsonl") && !isCursorStore(path) {
+				return nil
+			}
+			s.mu.Lock()
+			off, known := s.offsets[path]
+			s.mu.Unlock()
+			if known && off == info.Size() && !isCursorStore(path) {
+				return nil
+			}
+			nominate(path)
+			n++
+			return nil
+		})
+	}
+	return n
+}
+
 // walkTranscriptRoot walks a configured transcript root and reports every
 // path under the root's configured spelling, the key ingest cursors use.
 //
@@ -5118,6 +5168,18 @@ func (s *Store) Watch(ctx context.Context) error {
 				return nil
 			}
 			s.noteWatchEvent()
+			if ev.Op.Has(fswatch.OpRescan) {
+				dir := canonPath(ev.Path)
+				db.enqueue("rescan:"+dir, func() {
+					n := s.rescanTranscripts(dir, transcriptRoots, func(path string) {
+						db.enqueue(path, func() {
+							s.ingestJSONLPath(path)
+						})
+					})
+					slog.Info("fswatch: rescanned after dropped events", "dir", dir, "nominated", n)
+				})
+				continue
+			}
 			writeOrCreate := ev.Op.Has(fswatch.OpWrite) || ev.Op.Has(fswatch.OpCreate)
 			removeOrRename := ev.Op.Has(fswatch.OpRemove) || ev.Op.Has(fswatch.OpRename)
 			handlePath(ev.Path, writeOrCreate, removeOrRename)
