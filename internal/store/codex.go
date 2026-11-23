@@ -614,18 +614,11 @@ func (s *Store) ingestCodexFile(path string) error {
 // tens of KiB; a longer first line is not a header worth recovering.
 const codexHeaderMaxLine = 4 << 20
 
-// codexTurnContextLookback bounds how far before a tail read's offset
-// codexHeaderContext looks for the latest turn_context. Codex writes one
-// at the start of every turn, so it is normally a few KiB back; a turn
-// longer than this keeps its tail unattributed rather than costing a scan
-// of the whole file on every watcher event.
-const codexTurnContextLookback = 8 << 20
-
 // codexHeaderContext returns the header lines that precede offset and
 // that a tail parse needs: the first line when it is session_meta, and
 // the latest complete turn_context line below offset. It reads at most
-// codexHeaderMaxLine + codexTurnContextLookback bytes and returns nothing
-// on any read error — the tail is then parsed as before.
+// codexHeaderMaxLine + tailContextLookback bytes and returns nothing on
+// any read error — the tail is then parsed as before.
 func codexHeaderContext(path string, offset int64) [][]byte {
 	f, err := os.Open(path)
 	if err != nil {
@@ -641,35 +634,15 @@ func codexHeaderContext(path string, offset int64) [][]byte {
 		out = append(out, head[:i])
 	}
 
-	// Lines below offset are complete (offset is a line boundary), so the
-	// window [from, offset) holds whole lines after its first newline.
-	from := max(offset-codexTurnContextLookback, 0)
-	window := make([]byte, offset-from)
-	n, _ = f.ReadAt(window, from)
-	window = window[:n]
-	if from > 0 {
-		i := bytes.IndexByte(window, '\n')
-		if i < 0 {
-			return out
-		}
-		window = window[i+1:]
-	}
-	for len(window) > 0 {
-		end := len(window)
-		if window[end-1] == '\n' {
-			end--
-		}
-		start := bytes.LastIndexByte(window[:end], '\n') + 1
-		line := window[start:end]
-		window = window[:start]
+	turnContext := lastLineBefore(path, offset, tailContextLookback, func(line []byte) bool {
 		if !bytes.Contains(line, []byte(`"turn_context"`)) {
-			continue
+			return false
 		}
 		var cl codexLine
-		if json.Unmarshal(line, &cl) == nil && cl.Type == "turn_context" {
-			out = append(out, line)
-			break
-		}
+		return json.Unmarshal(line, &cl) == nil && cl.Type == "turn_context"
+	})
+	if turnContext != nil {
+		out = append(out, turnContext)
 	}
 	return out
 }

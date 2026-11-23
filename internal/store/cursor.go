@@ -171,6 +171,23 @@ func parseCursorFile(path string, offset int64) (parsedFile, error) {
 	}
 
 	lastTS := fallbackTS
+	// An untimed line takes the last timestamp before it. A tail read
+	// starts past that line, and seeding from the file's mtime stamped
+	// the same record differently than a read from byte 0
+	// (ingest-invariants-2026-11-22 D7).
+	if offset > 0 {
+		var prev string
+		lastLineBefore(path, offset, tailContextLookback, func(line []byte) bool {
+			if _, _, ts, ok := cursorRecord(line); ok && ts != "" {
+				prev = ts
+				return true
+			}
+			return false
+		})
+		if prev != "" {
+			lastTS = prev
+		}
+	}
 
 	handleLine := func(line []byte, thisStart int64) {
 		entryType, msgs, ts, ok := cursorRecord(line)

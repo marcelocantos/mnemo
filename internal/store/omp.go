@@ -157,6 +157,23 @@ func parseOmpFile(path string, offset int64) (parsedFile, error) {
 	}
 
 	lastTS := fallbackTS
+	// As in parseCursorFile: a tail read seeds the last timestamp from the
+	// lines before it, not from the file's mtime (ingest-invariants-
+	// 2026-11-22 D7).
+	if offset > 0 {
+		var prev string
+		lastLineBefore(path, offset, tailContextLookback, func(line []byte) bool {
+			var ol ompLine
+			prev = ""
+			if json.Unmarshal(line, &ol) == nil && ol.Type != "" {
+				prev = strings.TrimSpace(ol.Timestamp)
+			}
+			return prev != ""
+		})
+		if prev != "" {
+			lastTS = prev
+		}
+	}
 	userTopic := false
 
 	handleLine := func(line []byte, thisStart int64) {
