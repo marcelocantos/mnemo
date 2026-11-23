@@ -564,23 +564,27 @@ func (s *Store) writeStemBatch(ctx context.Context, job stemJob, recs []stemRec)
 		}
 	}()
 	minID = recs[0].id
-	// External-content FTS answers a bare rowid lookup from the content
-	// table, which still holds the row. Membership lives in the docsize
-	// shadow table: one row per indexed document.
-	existSQL := `SELECT id FROM ` + job.stem + `_docsize WHERE id = ?`
+	// The batch was read on the read pool, before this transaction. A row
+	// deleted, flipped to noise or already stemmed since then must not be
+	// written as it was read: its postings would count towards LIMIT for
+	// a row that no longer exists, or make noise searchable
+	// (ingest-invariants-2026-11-22 D9). So each row is read again here,
+	// through the job's own select (its filters and the docsize membership
+	// test), and the values inserted are the ones current in this
+	// transaction.
 	for _, rec := range recs {
 		if rec.id < minID {
 			minID = rec.id
 		}
-		var found int64
-		qerr := tx.QueryRowContext(ctx, existSQL, rec.id).Scan(&found)
-		if qerr == nil {
-			continue
-		}
-		if qerr != sql.ErrNoRows {
+		cur, live, qerr := readStemRowTx(ctx, tx, job, rec.id)
+		if qerr != nil {
 			err = qerr
 			return 0, 0, 0, err
 		}
+		if !live {
+			continue
+		}
+		rec = cur
 		args := make([]any, 1+len(rec.cols))
 		args[0] = rec.id
 		for i, c := range rec.cols {
@@ -602,6 +606,26 @@ func (s *Store) writeStemBatch(ctx context.Context, job stemJob, recs []stemRec)
 		return 0, 0, 0, err
 	}
 	return minID, inserted, nbytes, nil
+}
+
+// readStemRowTx re-reads one row through job.selectSQL inside tx: the
+// select returns the highest qualifying rowid below its marker, so with
+// marker id+1 and limit 1 it returns the row exactly when the row still
+// qualifies (exists, passes the job's filters, has no stem row yet).
+func readStemRowTx(ctx context.Context, tx *sql.Tx, job stemJob, id int64) (stemRec, bool, error) {
+	rows, err := tx.QueryContext(ctx, job.selectSQL, id+1, 1)
+	if err != nil {
+		return stemRec{}, false, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return stemRec{}, false, rows.Err()
+	}
+	rec, err := scanStemRec(rows, job.ncols)
+	if err != nil {
+		return stemRec{}, false, err
+	}
+	return rec, rec.id == id, rows.Err()
 }
 
 func (s *Store) markStemComplete(ctx context.Context, corpus string) error {

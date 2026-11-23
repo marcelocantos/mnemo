@@ -571,6 +571,18 @@ func (s *Store) SetTodoGlobs(globs []string) {
 	s.todoGlobs = append(s.todoGlobs[:0:0], globs...)
 }
 
+// transcriptRoots is every directory whose transcript files are keyed
+// in ingest_state. Cursor spellings are resolved against this list.
+func (s *Store) transcriptRoots() []string {
+	roots := s.projectDirs()
+	roots = append(roots, s.codexDirs()...)
+	roots = append(roots, s.grokDirs()...)
+	roots = append(roots, s.cursorDirs()...)
+	roots = append(roots, s.cursorChatDirs()...)
+	roots = append(roots, s.ompDirs()...)
+	return roots
+}
+
 // projectDirs returns the full list of project directories to scan:
 // the primary projectDir followed by any extras configured via
 // SetExtraProjectDirs. The returned slice is a defensive copy.
@@ -581,6 +593,181 @@ func (s *Store) projectDirs() []string {
 	dirs = append(dirs, s.projectDir)
 	dirs = append(dirs, s.extraProjectDirs...)
 	return dirs
+}
+
+// rootSpelling pairs a transcript root's configured spelling with the
+// path it resolves to through symlinks.
+type rootSpelling struct{ resolved, configured string }
+
+// transcriptRootSpellings returns, for each root whose configured
+// spelling differs from its resolved one, the pair, longest resolved path
+// first so a nested root wins over its parent.
+func transcriptRootSpellings(roots []string) []rootSpelling {
+	var out []rootSpelling
+	for _, r := range roots {
+		resolved, err := filepath.EvalSymlinks(r)
+		if err != nil || resolved == r {
+			continue
+		}
+		out = append(out, rootSpelling{resolved: resolved, configured: r})
+	}
+	sort.SliceStable(out, func(i, j int) bool { return len(out[i].resolved) > len(out[j].resolved) })
+	return out
+}
+
+// respellUnderRoot rewrites a resolved path under one of the roots in
+// spellings to that root's configured spelling. Other paths are returned
+// unchanged.
+func respellUnderRoot(path string, spellings []rootSpelling) string {
+	for _, sp := range spellings {
+		if path == sp.resolved {
+			return sp.configured
+		}
+		if strings.HasPrefix(path, sp.resolved+string(filepath.Separator)) {
+			return sp.configured + path[len(sp.resolved):]
+		}
+	}
+	return path
+}
+
+// watchPathKey returns the watcher's event-path canonicaliser for the
+// given transcript roots: symlinks resolved, then a resolved root
+// replaced by its configured spelling.
+func watchPathKey(transcriptRoots []string) func(string) string {
+	spellings := transcriptRootSpellings(transcriptRoots)
+	return func(name string) string {
+		if resolved, err := filepath.EvalSymlinks(name); err == nil {
+			name = resolved
+		}
+		return respellUnderRoot(name, spellings)
+	}
+}
+
+// rescanTranscripts walks the part of each transcript root that dir
+// covers — dir itself when it lies inside a root, the whole root when dir
+// is above it — and nominates every transcript the watcher would accept
+// whose size differs from its cursor, or that has none. It returns the
+// number nominated. The watcher calls it when FSEvents reports dropped
+// events under dir (MustScanSubDirs): without it, a transcript created
+// during the overflow waited for the next start, because the safety poll
+// probes only paths that already have a cursor (ingest-invariants-
+// 2026-11-22 D12). Paths are reported in the roots' configured spelling.
+func (s *Store) rescanTranscripts(dir string, transcriptRoots []string, nominate func(path string)) int {
+	under := func(p, root string) bool {
+		return p == root || strings.HasPrefix(p, root+string(filepath.Separator))
+	}
+	n := 0
+	seen := map[string]bool{}
+	for _, root := range transcriptRoots {
+		var walkDir string
+		switch {
+		case under(dir, root):
+			walkDir = dir
+		case under(root, dir):
+			walkDir = root
+		default:
+			continue
+		}
+		if seen[walkDir] {
+			continue
+		}
+		seen[walkDir] = true
+		_ = walkTranscriptRoot(walkDir, func(path string, info os.FileInfo, err error) error {
+			if err != nil || info.IsDir() || !fswatch.Interest(path, fswatch.ModeTranscript) {
+				return nil
+			}
+			if !strings.HasSuffix(path, ".jsonl") && !isCursorStore(path) {
+				return nil
+			}
+			s.mu.Lock()
+			off, known := s.offsets[path]
+			s.mu.Unlock()
+			if known && off == info.Size() && !isCursorStore(path) {
+				return nil
+			}
+			nominate(path)
+			n++
+			return nil
+		})
+	}
+	return n
+}
+
+// adoptSiblingCursors copies a resolved-spelling cursor onto the
+// configured spelling when the resolved one is further along and its
+// prefix still matches the file, then forgets the resolved key in
+// memory. The row stays in ingest_state: the next start adopts it
+// again. An empty prefix is not adopted, because the bytes it covered
+// cannot be checked. Roots with no symlink spelling return before any
+// path is examined.
+func (s *Store) adoptSiblingCursors(roots []string) {
+	spellings := transcriptRootSpellings(roots)
+	if len(spellings) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var drop []string
+	for path, off := range s.offsets {
+		configured := respellUnderRoot(path, spellings)
+		if configured == path {
+			continue
+		}
+		gen := s.gens[path]
+		if !cursorMatchesFile(configured, off, gen.prefix) {
+			continue
+		}
+		if cur, ok := s.offsets[configured]; !ok || off > cur {
+			s.offsets[configured] = off
+			s.gens[configured] = gen
+		}
+		drop = append(drop, path)
+	}
+	for _, path := range drop {
+		delete(s.offsets, path)
+		delete(s.gens, path)
+	}
+}
+
+// cursorMatchesFile reports whether path is at least off bytes long and
+// the hash of its prefix equals prefix. An empty prefix does not match.
+func cursorMatchesFile(path string, off int64, prefix string) bool {
+	if prefix == "" || off < 0 {
+		return false
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Size() < off {
+		return false
+	}
+	n := prefixLen(off)
+	if n == 0 {
+		return false
+	}
+	b, err := prefixSample(path, n)
+	if err != nil {
+		return false
+	}
+	return prefixHash(b) == prefix
+}
+
+// walkTranscriptRoot walks a configured transcript root and reports every
+// path under the root's configured spelling, the key ingest cursors use.
+//
+// filepath.Walk lstats its root and does not descend into a symlink, so a
+// root that is itself a symlink was never walked at startup; it now walks
+// the resolved directory. The configured spelling is kept as the key,
+// rather than the resolved one, so cursors already stored under it stay
+// valid, and the watcher maps its resolved event paths back to it
+// (ingest-invariants-2026-11-22 D3).
+func walkTranscriptRoot(dir string, fn filepath.WalkFunc) error {
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil || resolved == dir {
+		return filepath.Walk(dir, fn)
+	}
+	sp := []rootSpelling{{resolved: resolved, configured: dir}}
+	return filepath.Walk(resolved, func(path string, info os.FileInfo, err error) error {
+		return fn(respellUnderRoot(path, sp), info, err)
+	})
 }
 
 // ContextMessage is a message surrounding a search hit.
@@ -3793,6 +3980,13 @@ type parsedRawEntry struct {
 	timestamp string
 	raw       []byte // full JSONL line
 	refresh   bool   // mutable sidecar projection, without changing its row identity
+	// end is the byte offset just past this line. Zero means the parser
+	// did not record one (every family except Claude). writeParsedFile
+	// skips a non-restarted line whose end is at or below the published
+	// cursor: a uuid-less line would otherwise be stored again when a
+	// batch parsed from byte 0 overlaps a commit of the same generation
+	// (ingest-invariants-2026-11-22 I7).
+	end int64
 }
 
 // parsedFile is the result of parsing a single JSONL file.
@@ -3838,6 +4032,11 @@ func (s *Store) IngestAll() error {
 	// the upgrade out. Queries do not: the daemon still serves on the
 	// old schema during the pre-migration backup.
 	s.AwaitSchemaUpgrade()
+	// A database written when the watcher keyed by EvalSymlinks can hold
+	// that spelling ahead of the configured one. Resume from the further
+	// cursor, and drop the resolved key from the poll set, before this
+	// walk reads anything (ingest-invariants-2026-11-22 D3).
+	s.adoptSiblingCursors(s.transcriptRoots())
 
 	// Stage 1: Collector — gather paths, sort newest-first, filter already-done.
 	type fileEntry struct {
@@ -3882,7 +4081,7 @@ func (s *Store) IngestAll() error {
 			}
 			continue
 		}
-		filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		walkTranscriptRoot(dir, func(path string, info os.FileInfo, err error) error {
 			if err != nil || info.IsDir() || !strings.HasSuffix(path, ".jsonl") {
 				return nil
 			}
@@ -3901,7 +4100,7 @@ func (s *Store) IngestAll() error {
 			}
 			continue
 		}
-		filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		walkTranscriptRoot(dir, func(path string, info os.FileInfo, err error) error {
 			if err != nil || info.IsDir() || !isGrokUpdates(path) {
 				return nil
 			}
@@ -3919,7 +4118,7 @@ func (s *Store) IngestAll() error {
 			}
 			continue
 		}
-		filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		walkTranscriptRoot(dir, func(path string, info os.FileInfo, err error) error {
 			if err != nil || info.IsDir() || !isCursorTranscript(path) {
 				return nil
 			}
@@ -3937,7 +4136,7 @@ func (s *Store) IngestAll() error {
 			}
 			continue
 		}
-		filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		walkTranscriptRoot(dir, func(path string, info os.FileInfo, err error) error {
 			if err != nil || info.IsDir() || !isCursorStore(path) {
 				return nil
 			}
@@ -3966,7 +4165,7 @@ func (s *Store) IngestAll() error {
 			}
 			continue
 		}
-		filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		walkTranscriptRoot(dir, func(path string, info os.FileInfo, err error) error {
 			if err != nil || info.IsDir() || !isOmpSession(path) {
 				return nil
 			}
@@ -4555,7 +4754,19 @@ func (s *Store) writeParsedFile(ws *writerState, pf parsedFile) error {
 	entryIDs := make(map[int]int64, len(pf.entries))
 	refreshed := make(map[int]bool)
 	var appendReplay *transcriptReplay
+	// Published after this write's transaction began. A restarted read
+	// overlaps the previous generation's offsets on purpose and must not
+	// skip. end == 0 means this parser does not know line offsets.
+	var published int64
+	if !pf.restarted {
+		s.mu.Lock()
+		published = s.offsets[pf.path]
+		s.mu.Unlock()
+	}
 	for i, e := range pf.entries {
+		if !pf.restarted && e.end > 0 && e.end <= published {
+			continue
+		}
 		raw := string(e.raw)
 		if e.refresh {
 			id, err := ws.refreshSidecarEntry(pf.sessionID, raw)
@@ -4763,7 +4974,7 @@ func parseFile(path string, offset int64) (parsedFile, error) {
 	// handleLine extracts one JSONL line into pf. Its guard clauses skip a
 	// line by returning, which — unlike a bare loop `continue` — cannot
 	// bypass the read-error / EOF handling in the read loop below.
-	handleLine := func(line []byte) {
+	handleLine := func(line []byte, end int64) {
 		var entry jsonlEntry
 		if json.Unmarshal(line, &entry) != nil {
 			return
@@ -4789,6 +5000,7 @@ func parseFile(path string, offset int64) (parsedFile, error) {
 			entryType: entry.Type,
 			timestamp: ts,
 			raw:       rawCopy,
+			end:       end,
 		})
 
 		// Only extract content blocks for user/assistant messages.
@@ -4843,8 +5055,8 @@ func parseFile(path string, offset int64) (parsedFile, error) {
 	// scanJSONL counts only complete lines (🎯T104 still holds: ReadBytes
 	// has no per-line size cap). A partial tail is left for the next open,
 	// and a file that changes identity mid-read is returned uncommitted.
-	consumed, snapshot, err := scanJSONL(path, offset, func(line []byte, _, _ int64, _ *jsonlSnapshot) error {
-		handleLine(line)
+	consumed, snapshot, err := scanJSONL(path, offset, func(line []byte, _, end int64, _ *jsonlSnapshot) error {
+		handleLine(line, end)
 		return nil
 	})
 	if err != nil {
@@ -4894,6 +5106,8 @@ func (s *Store) Watch(ctx context.Context) error {
 	roots = append(roots, s.cursorDirs()...)
 	roots = append(roots, s.cursorChatDirs()...)
 	roots = append(roots, s.ompDirs()...)
+	transcriptRoots := append([]string(nil), roots...)
+	s.adoptSiblingCursors(transcriptRoots)
 	if sdir, err := skillsDir(); err == nil {
 		roots = append(roots, sdir)
 	}
@@ -4949,13 +5163,11 @@ func (s *Store) Watch(ctx context.Context) error {
 	pollTick := time.NewTicker(watchPollInterval)
 	defer pollTick.Stop()
 
-	// canonPath resolves macOS /var vs /private/var so offsets match IngestAll.
-	canonPath := func(name string) string {
-		if resolved, err := filepath.EvalSymlinks(name); err == nil {
-			return resolved
-		}
-		return name
-	}
+	// canonPath gives an event path the spelling IngestAll and the safety
+	// poll key it by: symlinks resolved (FSEvents reports /private/var for
+	// /var), then the resolved transcript root replaced by its configured
+	// spelling (ingest-invariants-2026-11-22 D3).
+	canonPath := watchPathKey(transcriptRoots)
 
 	handlePath := func(name string, writeOrCreate bool, removeOrRename bool) {
 		if store := strings.TrimSuffix(name, "-wal"); store != name && isCursorStore(store) {
@@ -5051,6 +5263,18 @@ func (s *Store) Watch(ctx context.Context) error {
 				return nil
 			}
 			s.noteWatchEvent()
+			if ev.Op.Has(fswatch.OpRescan) {
+				dir := canonPath(ev.Path)
+				db.enqueue("rescan:"+dir, func() {
+					n := s.rescanTranscripts(dir, transcriptRoots, func(path string) {
+						db.enqueue(path, func() {
+							s.ingestJSONLPath(path)
+						})
+					})
+					slog.Info("fswatch: rescanned after dropped events", "dir", dir, "nominated", n)
+				})
+				continue
+			}
 			writeOrCreate := ev.Op.Has(fswatch.OpWrite) || ev.Op.Has(fswatch.OpCreate)
 			removeOrRename := ev.Op.Has(fswatch.OpRemove) || ev.Op.Has(fswatch.OpRename)
 			handlePath(ev.Path, writeOrCreate, removeOrRename)

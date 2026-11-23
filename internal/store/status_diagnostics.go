@@ -163,7 +163,7 @@ func (s *Store) transcriptSources() []TranscriptSource {
 		ts.Exists = true
 
 		var newestMtime time.Time
-		walkErr := filepath.Walk(dir, func(path string, fi os.FileInfo, werr error) error {
+		walkErr := walkTranscriptRoot(dir, func(path string, fi os.FileInfo, werr error) error {
 			if werr != nil || fi.IsDir() || !strings.HasSuffix(path, ".jsonl") {
 				return nil
 			}

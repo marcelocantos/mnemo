@@ -140,6 +140,31 @@ type ompBlock struct {
 	Input     json.RawMessage `json:"input"`
 }
 
+// ompHeaderBefore copies the latest session cwd and model_change below
+// offset onto pf. Each search stops at tailContextLookback, the same
+// bound as the timestamp seed.
+func ompHeaderBefore(path string, offset int64, pf *parsedFile) {
+	if line := lastLineBefore(path, offset, tailContextLookback, func(line []byte) bool {
+		var ol ompLine
+		return json.Unmarshal(line, &ol) == nil && ol.Type == "session" && ol.Cwd != ""
+	}); line != nil {
+		var ol ompLine
+		if json.Unmarshal(line, &ol) == nil && ol.Cwd != "" {
+			pf.cwd = ol.Cwd
+			pf.project = ompProject(ol.Cwd)
+		}
+	}
+	if line := lastLineBefore(path, offset, tailContextLookback, func(line []byte) bool {
+		var ol ompLine
+		return json.Unmarshal(line, &ol) == nil && ol.Type == "model_change" && ol.Model != ""
+	}); line != nil {
+		var ol ompLine
+		if json.Unmarshal(line, &ol) == nil && ol.Model != "" {
+			pf.model = ol.Model
+		}
+	}
+}
+
 // parseOmpFile reads an Oh My Pi session JSONL from the given byte offset
 // and transforms it into a parsedFile. Pure computation — no DB access.
 func parseOmpFile(path string, offset int64) (parsedFile, error) {
@@ -157,6 +182,28 @@ func parseOmpFile(path string, offset int64) (parsedFile, error) {
 	}
 
 	lastTS := fallbackTS
+	// As in parseCursorFile: a tail read seeds the last timestamp from the
+	// lines before it, not from the file's mtime (ingest-invariants-
+	// 2026-11-22 D7).
+	if offset > 0 {
+		var prev string
+		lastLineBefore(path, offset, tailContextLookback, func(line []byte) bool {
+			var ol ompLine
+			prev = ""
+			if json.Unmarshal(line, &ol) == nil && ol.Type != "" {
+				prev = strings.TrimSpace(ol.Timestamp)
+			}
+			return prev != ""
+		})
+		if prev != "" {
+			lastTS = prev
+		}
+		// The session cwd and the latest model_change are not in this
+		// batch. Without them the tail is stored as project "omp" and
+		// with no model (ingest-invariants-2026-11-22 D5; 🎯T211 covered
+		// Codex only). Header lines are not appended again.
+		ompHeaderBefore(path, offset, &pf)
+	}
 	userTopic := false
 
 	handleLine := func(line []byte, thisStart int64) {

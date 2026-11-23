@@ -17,6 +17,11 @@ const (
 	OpRemove
 	// OpRename is rename/move.
 	OpRename
+	// OpRescan says events under the directory Path may have been
+	// dropped (FSEvents MustScanSubDirs): the consumer must rescan it.
+	// It is delivered for the directory itself, which Interest would
+	// otherwise filter out.
+	OpRescan
 )
 
 // Has reports whether o includes bit.

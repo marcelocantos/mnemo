@@ -15,6 +15,7 @@ import (
 	"hash"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"unicode/utf8"
 )
@@ -333,13 +334,30 @@ type jsonlSnapshot struct {
 // A path can be replaced between choosing an offset and opening it. Check
 // the open file against the committed generation before treating it as an
 // append. A legacy cursor may deliberately start before its stored offset.
+//
+// The check reads what is published now, not what the read's decision
+// saw: another writer may have committed in between. A read from byte 0
+// is a first read only while nothing is published; once something is, it
+// is compared like any other, or a rewrite after the other writer's
+// commit is never compared with anything and the cursor adopts the
+// rewritten file's fingerprint over records it never stored. A read may
+// not start above the published cursor, and the file it read may not be
+// shorter than it: both mean the decision predates a restarted generation
+// (ingest-invariants-2026-11-22 D1). Callers treat the errors as a
+// replaced file and decide again.
 func (s *Store) checkJSONLResume(path string, snapshot *jsonlSnapshot) error {
-	if snapshot.start == 0 {
-		return nil
-	}
 	s.mu.Lock()
 	off, gen := s.offsets[path], s.gens[path]
 	s.mu.Unlock()
+	if snapshot.start == 0 && off == 0 {
+		return nil
+	}
+	if snapshot.start > off {
+		return errTranscriptReplaced
+	}
+	if snapshot.info.Size() < off {
+		return errTranscriptTruncated
+	}
 	id := fileIdentFromInfo(snapshot.info)
 	if id.ino != 0 && gen.ino != 0 && (id.dev != gen.dev || id.ino != gen.ino) {
 		return errTranscriptReplaced
@@ -405,6 +423,74 @@ func (snapshot *jsonlSnapshot) check(path string) error {
 	return nil
 }
 
+// storedCursorIsCurrentGeneration reports whether the stored cursor for
+// path lies beyond offset and belongs to the generation the file is now:
+// the file is at least as long as the stored offset and its first
+// prefixLen(stored offset) bytes hash to the stored prefix.
+//
+// A restarted read writes its cursor absolutely, to replace one left by
+// the previous generation. When that read is stale — another writer read
+// further into the same replacement and committed first — the absolute
+// write moved the cursor back over records already stored, and the next
+// read stored offset-keyed records again under replay uuids
+// (ingest-invariants-2026-11-22 D2). putIngestCursor keeps MAX for such a
+// write. The comparison covers the prefix window only, the same limit as
+// jsonlResume's prefix check, and the inode is not persisted, so a
+// replacement that keeps the old generation's first 64 KiB and grows past
+// its cursor is taken for the same generation.
+func (ws *writerState) storedCursorIsCurrentGeneration(path string, offset int64) (bool, error) {
+	var storedOff int64
+	var storedPrefix sql.NullString
+	err := ws.tx.QueryRow(`SELECT offset, prefix_sha256 FROM ingest_state WHERE path = ?`, path).
+		Scan(&storedOff, &storedPrefix)
+	if errors.Is(err, sql.ErrNoRows) || (err != nil && strings.Contains(err.Error(), "prefix_sha256")) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if storedOff <= offset || !storedPrefix.Valid || storedPrefix.String == "" {
+		return false, nil
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Size() < storedOff {
+		return false, nil
+	}
+	b, err := prefixSample(path, prefixLen(storedOff))
+	if err != nil {
+		return false, nil
+	}
+	return prefixHash(b) == storedPrefix.String, nil
+}
+
+// siblingCursorAhead reports the ingest_state row stored under path's
+// resolved spelling when that row is further along than offset and its
+// prefix still matches the file. The configured spelling and the
+// resolved one are the historical pair (ingest-invariants-2026-11-22 D3).
+// An empty prefix is not a match: the bytes it covered cannot be checked.
+func siblingCursorAhead(tx *sql.Tx, path string, offset int64) (int64, string, bool) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil || resolved == path {
+		return 0, "", false
+	}
+	var storedOff int64
+	var storedPrefix sql.NullString
+	err = tx.QueryRow(`SELECT offset, prefix_sha256 FROM ingest_state WHERE path = ?`, resolved).
+		Scan(&storedOff, &storedPrefix)
+	if err != nil || storedOff <= offset || !storedPrefix.Valid || storedPrefix.String == "" {
+		return 0, "", false
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Size() < storedOff {
+		return 0, "", false
+	}
+	b, err := prefixSample(path, prefixLen(storedOff))
+	if err != nil || prefixHash(b) != storedPrefix.String {
+		return 0, "", false
+	}
+	return storedOff, storedPrefix.String, true
+}
+
 // putIngestCursor records the resume cursor. absolute replaces the stored
 // offset (a restarted read of a replacement file); otherwise the offset
 // only moves forward, so a stale writer cannot walk it backwards.
@@ -427,6 +513,27 @@ func (ws *writerState) putIngestCursor(path string, offset int64, absolute bool,
 	} else if n := prefixLen(offset); n > 0 {
 		if b, err := prefixSample(path, n); err == nil {
 			sum = prefixHash(b)
+		}
+	}
+	if absolute && snapshot != nil {
+		keep, err := ws.storedCursorIsCurrentGeneration(path, offset)
+		if err != nil {
+			return err
+		}
+		if keep {
+			absolute = false
+		}
+	}
+	// The same file can already have a cursor under its resolved spelling.
+	// MAX on this path does not see that row. A stale absolute write must
+	// not move the configured key behind it (D2 against a D3 pair).
+	if sibOff, sibPrefix, ok := siblingCursorAhead(ws.tx, path, offset); ok {
+		offset = sibOff
+		absolute = false
+		sum = sibPrefix
+		if info, err := os.Stat(path); err == nil {
+			recSize = info.Size()
+			recMtime = fingerprintMtime(info)
 		}
 	}
 	abs := 0
@@ -607,9 +714,11 @@ func replayRecord(raw, source string) (key [32]byte, uuid, originalUUID string, 
 			}
 		}
 	}
-	// Grok and Cursor copy model metadata from a sidecar, so a reread
-	// of the same transcript can have a different stamped model.
-	if source == "grok" || source == "cursor" || source == "codex" {
+	// Grok and Cursor copy model metadata from a sidecar, and Codex and
+	// Omp stamp the model of the batch's latest model line, so a reread
+	// of the same transcript can have a different stamped model
+	// (ingest-invariants-2026-11-22 D6 for Omp).
+	if source == "grok" || source == "cursor" || source == "codex" || source == "omp" {
 		dropStampedModel(record)
 	}
 	if source == "codex" {
