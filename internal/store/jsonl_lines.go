@@ -333,13 +333,30 @@ type jsonlSnapshot struct {
 // A path can be replaced between choosing an offset and opening it. Check
 // the open file against the committed generation before treating it as an
 // append. A legacy cursor may deliberately start before its stored offset.
+//
+// The check reads what is published now, not what the read's decision
+// saw: another writer may have committed in between. A read from byte 0
+// is a first read only while nothing is published; once something is, it
+// is compared like any other, or a rewrite after the other writer's
+// commit is never compared with anything and the cursor adopts the
+// rewritten file's fingerprint over records it never stored. A read may
+// not start above the published cursor, and the file it read may not be
+// shorter than it: both mean the decision predates a restarted generation
+// (ingest-invariants-2026-11-22 D1). Callers treat the errors as a
+// replaced file and decide again.
 func (s *Store) checkJSONLResume(path string, snapshot *jsonlSnapshot) error {
-	if snapshot.start == 0 {
-		return nil
-	}
 	s.mu.Lock()
 	off, gen := s.offsets[path], s.gens[path]
 	s.mu.Unlock()
+	if snapshot.start == 0 && off == 0 {
+		return nil
+	}
+	if snapshot.start > off {
+		return errTranscriptReplaced
+	}
+	if snapshot.info.Size() < off {
+		return errTranscriptTruncated
+	}
 	id := fileIdentFromInfo(snapshot.info)
 	if id.ino != 0 && gen.ino != 0 && (id.dev != gen.dev || id.ino != gen.ino) {
 		return errTranscriptReplaced
