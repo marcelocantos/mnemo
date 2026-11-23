@@ -4849,6 +4849,18 @@ targets:
     - defect-hunt
     origin: manual
     discovered: 2026-11-23
+  T213:
+    name: A rotated Omp transcript does not duplicate records first read without model context
+    status: identified
+    value: 0.0
+    cost: 0.0
+    acceptance:
+    - '`TestOmpReplayIgnoresStampedModel` passes: after an inode replacement with identical content, a record first ingested in a batch without its `model_change` line is stored once.'
+    context: Ingest-invariants hunt 2026-11-22, finding D6 (low). `enrichOmpRaw` stamps the batch's model into `raw`; `replayRecord` dropped stamped models from the replay key for Grok, Cursor and Codex but not Omp, so the replay key of such a record differed from the stored one and it was stored again under a `mnemo-replay:` uuid.
+    tags:
+    - defect-hunt
+    origin: manual
+    discovered: 2026-11-23
   T22:
     name: mnemo daemon runs natively on Windows
     status: achieved

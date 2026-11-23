@@ -607,9 +607,11 @@ func replayRecord(raw, source string) (key [32]byte, uuid, originalUUID string, 
 			}
 		}
 	}
-	// Grok and Cursor copy model metadata from a sidecar, so a reread
-	// of the same transcript can have a different stamped model.
-	if source == "grok" || source == "cursor" || source == "codex" {
+	// Grok and Cursor copy model metadata from a sidecar, and Codex and
+	// Omp stamp the model of the batch's latest model line, so a reread
+	// of the same transcript can have a different stamped model
+	// (ingest-invariants-2026-11-22 D6 for Omp).
+	if source == "grok" || source == "cursor" || source == "codex" || source == "omp" {
 		dropStampedModel(record)
 	}
 	if source == "codex" {
