@@ -10,6 +10,7 @@
 package store
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -318,6 +319,18 @@ func parseCodexFile(path string, offset int64) (parsedFile, error) {
 		}
 	}
 
+	// A tail read starts past the header lines, and the attributes they
+	// give the session live only in this call's locals. Re-read them
+	// first, or the batch stores its entries with no model and, when the
+	// header was its own batch, classifies a subagent session as
+	// interactive (ingest-invariants-2026-11-22 D5). Header lines emit no
+	// entries, so handling them again is idempotent.
+	if offset > 0 {
+		for _, line := range codexHeaderContext(path, offset) {
+			handleLine(line, 0)
+		}
+	}
+
 	consumed, snapshot, err := scanJSONL(path, offset, func(line []byte, start, _ int64, _ *jsonlSnapshot) error {
 		handleLine(line, start)
 		return nil
@@ -594,4 +607,69 @@ func injectCodexUUID(line []byte, uuid string) []byte {
 // ingestFile for the Codex source.
 func (s *Store) ingestCodexFile(path string) error {
 	return s.ingestParsed(path, parseCodexFile)
+}
+
+// codexHeaderMaxLine bounds the session_meta line read by
+// codexHeaderContext. Real headers carry the base instructions and run to
+// tens of KiB; a longer first line is not a header worth recovering.
+const codexHeaderMaxLine = 4 << 20
+
+// codexTurnContextLookback bounds how far before a tail read's offset
+// codexHeaderContext looks for the latest turn_context. Codex writes one
+// at the start of every turn, so it is normally a few KiB back; a turn
+// longer than this keeps its tail unattributed rather than costing a scan
+// of the whole file on every watcher event.
+const codexTurnContextLookback = 8 << 20
+
+// codexHeaderContext returns the header lines that precede offset and
+// that a tail parse needs: the first line when it is session_meta, and
+// the latest complete turn_context line below offset. It reads at most
+// codexHeaderMaxLine + codexTurnContextLookback bytes and returns nothing
+// on any read error — the tail is then parsed as before.
+func codexHeaderContext(path string, offset int64) [][]byte {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	var out [][]byte
+
+	head := make([]byte, min(offset, int64(codexHeaderMaxLine)))
+	n, _ := f.ReadAt(head, 0)
+	head = head[:n]
+	if i := bytes.IndexByte(head, '\n'); i > 0 && bytes.Contains(head[:i], []byte(`"session_meta"`)) {
+		out = append(out, head[:i])
+	}
+
+	// Lines below offset are complete (offset is a line boundary), so the
+	// window [from, offset) holds whole lines after its first newline.
+	from := max(offset-codexTurnContextLookback, 0)
+	window := make([]byte, offset-from)
+	n, _ = f.ReadAt(window, from)
+	window = window[:n]
+	if from > 0 {
+		i := bytes.IndexByte(window, '\n')
+		if i < 0 {
+			return out
+		}
+		window = window[i+1:]
+	}
+	for len(window) > 0 {
+		end := len(window)
+		if window[end-1] == '\n' {
+			end--
+		}
+		start := bytes.LastIndexByte(window[:end], '\n') + 1
+		line := window[start:end]
+		window = window[:start]
+		if !bytes.Contains(line, []byte(`"turn_context"`)) {
+			continue
+		}
+		var cl codexLine
+		if json.Unmarshal(line, &cl) == nil && cl.Type == "turn_context" {
+			out = append(out, line)
+			break
+		}
+	}
+	return out
 }
