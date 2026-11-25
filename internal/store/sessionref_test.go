@@ -327,3 +327,13 @@ func TestCodexResumeUsesVerifiedCLI(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionReferencePrefixIsLiteral(t *testing.T) {
+	s := newTestStore(t, t.TempDir())
+	seedSession(t, s, "abcdef01-real", "o/r", "project", "/w/r", "claude", "2026-07-01T00:00:00Z", 2)
+	for _, ref := range []string{"abcdef%", "abcdef_", "%"} {
+		if hit, err := s.ResolveSessionRef(ref); err == nil {
+			t.Errorf("literal prefix %q resolved unrelated id %q", ref, hit.SessionID)
+		}
+	}
+}

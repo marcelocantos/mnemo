@@ -187,10 +187,10 @@ func (s *Store) sessionByIDPrefix(ref string) (SessionRef, error) {
 		SELECT `+sessionRefCols+`
 		FROM session_meta sm
 		LEFT JOIN session_summary ss ON ss.session_id = sm.session_id
-		WHERE sm.session_id LIKE ? || '%'
+		WHERE sm.session_id LIKE ? ESCAPE '\'
 		ORDER BY ss.last_msg DESC
 		LIMIT 6
-	`, ref)
+	`, escapeLike(ref)+"%")
 	if err != nil {
 		return SessionRef{}, err
 	}
@@ -222,17 +222,11 @@ func (s *Store) sessionByIDPrefix(ref string) (SessionRef, error) {
 // likeContains is a literal substring pattern. "%" and "_" in the
 // reference stay characters; they are not wildcards.
 func likeContains(s string) string {
-	var b strings.Builder
-	b.Grow(len(s) + 2)
-	b.WriteByte('%')
-	for _, r := range s {
-		if r == '\\' || r == '%' || r == '_' {
-			b.WriteByte('\\')
-		}
-		b.WriteRune(r)
-	}
-	b.WriteByte('%')
-	return b.String()
+	return "%" + escapeLike(s) + "%"
+}
+
+func escapeLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }
 
 // newestSession returns the most recently active interactive session,

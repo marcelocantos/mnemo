@@ -672,6 +672,32 @@ func TestAdHocQueryUnderCapIsNotTruncated(t *testing.T) {
 	}
 }
 
+func TestMetadataBackfillReadsPastScannerCap(t *testing.T) {
+	s := newTestStore(t, t.TempDir())
+	s.AwaitStartup()
+	projects := t.TempDir()
+	project := filepath.Join(projects, "fixture")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	line := `{"type":"user","cwd":"/work/github.com/acme/widget","gitBranch":"feature","padding":"` + strings.Repeat("x", 1<<20) + `","message":{"content":"backfilled metadata topic"}}`
+	if err := os.WriteFile(filepath.Join(project, "large-meta.jsonl"), []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.writeDB.Exec(`INSERT INTO messages (session_id, project, role, text, timestamp, type)
+		VALUES ('large-meta', 'fixture', 'user', 'backfilled metadata topic', '2026-01-01T00:00:00Z', 'text')`); err != nil {
+		t.Fatal(err)
+	}
+	backfillSessionMeta(s.writeDB, projects)
+	var cwd, repo, topic string
+	if err := s.readDB.QueryRow(`SELECT cwd, repo, topic FROM session_meta WHERE session_id = 'large-meta'`).Scan(&cwd, &repo, &topic); err != nil {
+		t.Fatal(err)
+	}
+	if cwd != "/work/github.com/acme/widget" || repo != "acme/widget" || topic != "backfilled metadata topic" {
+		t.Fatalf("metadata backfill lost the oversized record: cwd=%q repo=%q topic=%q", cwd, repo, topic)
+	}
+}
+
 func TestAdHocQueryPassesBoundParameters(t *testing.T) {
 	s := newTestStore(t, t.TempDir())
 	const value = "bound fixture value"
