@@ -203,3 +203,32 @@ func TestSessionSchemaAcceptsEitherName(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacySessionReadWithoutMetadata(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "db.sqlite")
+	s, err := store.New(path, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	s.AwaitStartup()
+	db, err := sql.Open(store.SQLiteDriverName, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO messages (session_id, project, role, type, text, timestamp)
+		VALUES ('legacy-no-metadata', 'fixture', 'user', 'text', 'tinybody', '2026-11-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandler(func(string) (store.Backend, error) { return s, nil })
+	for _, tool := range []string{"mnemo_read_session", "mnemo_compacted_session"} {
+		for _, ref := range []string{"legacy-no-metadata", "legacy-no-meta"} {
+			out, bad, err := h.Call(context.Background(), CallContext{}, tool, map[string]any{"session_id": ref})
+			if err != nil || bad || !strings.Contains(out, "tinybody") {
+				t.Fatalf("legacy %s read without optional metadata: %q, bad=%v err=%v", tool, out, bad, err)
+			}
+		}
+	}
+}

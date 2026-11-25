@@ -337,3 +337,29 @@ func TestSessionReferencePrefixIsLiteral(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionReferencePreservesDatabaseErrors(t *testing.T) {
+	s := newTestStore(t, t.TempDir())
+	s.AwaitStartup()
+	if err := s.readDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range []string{"latest", "missing-prefix"} {
+		if _, err := s.ResolveSessionRef(ref); err == nil || !strings.Contains(err.Error(), "database is closed") {
+			t.Errorf("database failure became a missing session for %q: %v", ref, err)
+		}
+	}
+}
+
+func TestSessionProjectReferenceWithoutMetadata(t *testing.T) {
+	s := newTestStore(t, t.TempDir())
+	s.AwaitStartup()
+	for range 2 {
+		mustExec(t, s, `INSERT INTO messages (session_id, project, role, type, text, timestamp)
+			VALUES ('summary-only', 'legacy-project', 'user', 'text', 'substantive legacy body', '2026-11-01T00:00:00Z')`)
+	}
+	hit, err := s.ResolveSessionRef("latest legacy-project")
+	if err != nil || hit.SessionID != "summary-only" {
+		t.Fatalf("project lookup requires optional metadata: %+v, err %v", hit, err)
+	}
+}
