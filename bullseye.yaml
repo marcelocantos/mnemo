@@ -6355,12 +6355,21 @@ targets:
       Canonical design lives in docs/design/vault-library-wing.md; clustering engine is the subordinate design in docs/design/vault-clustering.md. Both docs went through one review pass before merge — concerns are recorded in the PR's resolution table.
 
       Decomposes into nine independently reviewable slices. The first four constitute the MVP v2 release boundary; the consent fix (T64.1) is the only piece that closes a real shipped bug.
+
+      Independent review 2026-11-25: restore umbrella dependencies required by ledger validation. Lessons and cross-repo semantics remain open; no achievement claimed.
     depends_on:
-    - T49
-    - T53
-    - T61
-    - T62
-    - T63
+    - T64.1
+    - T64.2
+    - T64.3
+    - T64.4
+    - T64.5
+    - T64.6
+    - T64.7
+    - T64.8
+    - T64.9
+    - T64.10
+    - T64.11
+    - T64.12
     origin: PR
     discovered: 2026-05-22
   T64.1:
