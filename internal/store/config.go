@@ -98,12 +98,6 @@ type Config struct {
 	// Model, when empty, inherits Summariser.Model / provider defaults.
 	StreamingSegmentation StreamingSegmentationConfig `json:"streaming_segmentation,omitempty"`
 
-	// TodoGlobs are extra repo-relative globs (filepath.Match semantics)
-	// that the TODO indexer matches when discovering TODO files (🎯T78),
-	// beyond the default TODO.md / todos.md names found at any depth.
-	// E.g. ["TASKS.md", "docs/roadmap.md"]. Empty → defaults only.
-	TodoGlobs []string `json:"todo_globs,omitempty"`
-
 	// DisableHealthNotifications turns off self-diagnostics notifications
 	// (🎯T83). They are opt-out — enabled by default, fail-severity only,
 	// delivered through the multi-purpose native shim. Set true to silence

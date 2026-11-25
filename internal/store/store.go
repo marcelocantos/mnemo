@@ -217,12 +217,6 @@ type Store struct {
 	// existence is checked lazily in ompDirs.
 	ompRoots []string
 
-	// todoGlobs are extra repo-relative globs that IngestTodos matches
-	// when discovering TODO files, beyond the default TODO.md / todos.md
-	// names (🎯T78). Mutated only via SetTodoGlobs, read under
-	// rootsMu.RLock.
-	todoGlobs []string
-
 	// liveness cache
 	liveMu        sync.Mutex
 	liveCache     map[string]int // sessionID → PID
@@ -557,19 +551,6 @@ func (s *Store) SetSynthesisRoots(roots []string) {
 		return
 	}
 	s.synthesisRoots = append(s.synthesisRoots[:0:0], roots...)
-}
-
-// SetTodoGlobs configures extra repo-relative globs that IngestTodos
-// matches when discovering TODO files, beyond the default TODO.md /
-// todos.md names (🎯T78). Call once after Store.New.
-func (s *Store) SetTodoGlobs(globs []string) {
-	s.rootsMu.Lock()
-	defer s.rootsMu.Unlock()
-	if len(globs) == 0 {
-		s.todoGlobs = nil
-		return
-	}
-	s.todoGlobs = append(s.todoGlobs[:0:0], globs...)
 }
 
 // transcriptRoots is every directory whose transcript files are keyed
