@@ -245,7 +245,7 @@ COST. One FTS query per corpus in scope: 9 by default. Narrow kinds when you kno
 An exact id wins over a repo of the same name. A prefix that matches several sessions is an error listing them. A repo that matches several is the newest interactive session, not an error; subagent, worktree, and ephemeral sessions are skipped. Nothing matching is an error.
 
 An id or prefix returns the raw transcript (role, offset, and limit apply). A repo or latest returns the compacted view unless view=raw. view=compacted forces that view for an id. Raw messages stay available through view=raw.`),
-			mcp.WithString("session_id", mcp.Required(), mcp.Description("Id, prefix, repo, or latest/recent. Examples: aaaaaaaa, marcelocantos/mnemo, latest mnemo. session is an alias.")),
+			mcp.WithString("session_id", mcp.Description("Id, prefix, repo, or latest/recent. Examples: aaaaaaaa, marcelocantos/mnemo, latest mnemo. Required unless session is supplied.")),
 			mcp.WithString("session", mcp.Description("Alias of session_id.")),
 			mcp.WithString("view", mcp.Description(`raw (default for an id or prefix) or compacted (default for a repo or latest). view=raw forces the transcript.`)),
 			mcp.WithString("role", mcp.Description(`Filter by role: "user" or "assistant". Omit for all roles. Applies to the raw transcript.`)),
@@ -364,7 +364,7 @@ Costing needs {"pricing": {"enabled": true}} in ~/.mnemo/config.json; with it of
 This is the token-volume retrieval form (🎯T72): a converged session is mostly summary plus a bounded tail; a session below the size floor has no summary and the addenda ARE the whole session (its raw entries are its retrieval form). Use this instead of mnemo_read_session when you want the distilled view rather than the raw transcript.
 
 session_id accepts the same forms as mnemo_read_session, including a repo (marcelocantos/mnemo) and latest mnemo. The body here is always the compacted view; raw messages are mnemo_read_session with view=raw.`),
-			mcp.WithString("session_id", mcp.Required(), mcp.Description("Same forms as mnemo_read_session: an id or prefix, marcelocantos/mnemo, or latest mnemo. session is an alias.")),
+			mcp.WithString("session_id", mcp.Description("Same forms as mnemo_read_session: an id or prefix, marcelocantos/mnemo, or latest mnemo. Required unless session is supplied.")),
 			mcp.WithString("session", mcp.Description("Alias of session_id.")),
 			mcp.WithNumber("addenda_limit", mcp.Description("Max addenda messages past the cursor to include (default 200).")),
 		),

@@ -475,6 +475,10 @@ clients (Claude/Grok/Codex MCP, browser, Mnemo.app)
 
 ### ENT-009: `extractMetaFromFile` still uses the 1 MiB `bufio.Scanner` that T104 removed from ingest
 
+- **Closed 2026-11-25:** `TestExtractMetaFromFileReadsPastScannerCap`
+  and `TestMetadataBackfillReadsPastScannerCap` pass with an oversized
+  JSONL record; undoing the reader change makes both fail with empty
+  metadata. The latter checks the stored cwd, repo and topic after backfill.
 - **Priority:** P3
 - **Dimensions:** Local code quality; Correctness / verification
 - **Status:** observed fact

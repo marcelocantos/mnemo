@@ -184,3 +184,22 @@ func TestSessionParameterIsDocumented(t *testing.T) {
 		t.Error("mnemo_compacted_session description lacks the latest-mnemo example")
 	}
 }
+
+func TestSessionSchemaAcceptsEitherName(t *testing.T) {
+	for _, tool := range Definitions() {
+		if tool.Name != "mnemo_read_session" && tool.Name != "mnemo_compacted_session" {
+			continue
+		}
+		for _, required := range tool.InputSchema.Required {
+			if required == "session_id" || required == "session" {
+				t.Errorf("%s requires %s, rejecting calls using only its alias", tool.Name, required)
+			}
+		}
+		for _, name := range []string{"session_id", "session"} {
+			property, ok := tool.InputSchema.Properties[name].(map[string]any)
+			if !ok || property["type"] != "string" {
+				t.Errorf("%s: %s must remain a string property", tool.Name, name)
+			}
+		}
+	}
+}

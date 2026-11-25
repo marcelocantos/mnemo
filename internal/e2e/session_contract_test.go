@@ -1,0 +1,95 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+package e2e
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mark3labs/mcp-go/mcp"
+)
+
+// The daemon's real MCP surface accepts both session spellings, retains
+// legacy pagination, and discloses capped SQL results.
+func TestSessionAndQueryContracts(t *testing.T) {
+	home := t.TempDir()
+	project := filepath.Join(home, ".claude", "projects", "contract")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const id = "abcdef01-1234-5678-9012-123456789012"
+	var transcript strings.Builder
+	for i, role := range []string{"user", "assistant", "user"} {
+		fmt.Fprintf(&transcript, `{"type":%q,"uuid":"record-%d","cwd":"/work/session-contract","timestamp":"2026-11-01T10:00:0%dZ","message":{"role":%q,"content":"contract body %d"}}`+"\n", role, i, i, role, i)
+	}
+	if err := os.WriteFile(filepath.Join(project, id+".jsonl"), []byte(transcript.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := Start(t, Options{Home: home, Env: []string{"HOME=" + home}})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	listed, err := d.client.ListTools(ctx, mcp.ListToolsRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range listed.Tools {
+		if tool.Name == "mnemo_read_session" || tool.Name == "mnemo_compacted_session" {
+			for _, name := range tool.InputSchema.Required {
+				if name == "session_id" || name == "session" {
+					t.Fatalf("wire schema requires %s, so its alias is unusable", name)
+				}
+			}
+		}
+	}
+	for _, args := range []map[string]any{
+		{"session_id": id, "role": "user", "offset": 1, "limit": 1},
+		{"session": id, "role": "user", "offset": 1, "limit": 1},
+	} {
+		out, err := d.Call(ctx, "mnemo_read_session", args)
+		if err != nil || !strings.Contains(out, "contract body 2") || strings.Contains(out, "contract body 0") {
+			t.Fatalf("legacy pagination or alias: %q, err %v", out, err)
+		}
+	}
+	for _, tool := range []string{"mnemo_read_session", "mnemo_compacted_session"} {
+		out, err := d.Call(ctx, tool, map[string]any{"session": "latest session-contract"})
+		if err != nil || !strings.Contains(out, "Compacted view") || !strings.Contains(out, "contract body 2") {
+			t.Fatalf("%s: %q, err %v", tool, out, err)
+		}
+	}
+	for _, n := range []int{100, 101} {
+		out, err := d.Call(ctx, "mnemo_query", map[string]any{"query": fmt.Sprintf(`WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<%d) SELECT x FROM n`, n)})
+		if err != nil || strings.Contains(out, "[truncated]") != (n > 100) || strings.Count(out, "x:") != 100 {
+			t.Fatalf("n=%d: %q, err %v", n, out, err)
+		}
+	}
+}
+
+func TestDaemonBindFailureNamesHolder(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	bin, err := ensureBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "--addr", ln.Addr().String())
+	home := t.TempDir()
+	cmd.Env = append(os.Environ(), "MNEMO_HOME="+home, "HOME="+home)
+	out, err := cmd.CombinedOutput()
+	if err == nil || ctx.Err() != nil || !strings.Contains(string(out), "held by pid "+strconv.Itoa(os.Getpid())) {
+		t.Fatalf("bind failure must name this listener: %s, err %v", out, err)
+	}
+}
