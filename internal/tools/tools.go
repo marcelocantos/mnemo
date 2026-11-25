@@ -543,79 +543,9 @@ func (h *callHandler) searchWith(args map[string]any, exclude, caller string, in
 	// one corpus was protecting against an expense that does not exist,
 	// at the price of the feature not being on.
 	//
-	// `expand` still selects the legacy single-corpus renderer, since
-	// segment expansion has its own output shape.
-	if expand == store.SegmentExpandNone || expand == "" {
-		kinds, _ := args["kinds"].(string)
-		return h.unifiedSearch(query, kinds, limit, sessionType, repoFilter,
-			contextBefore, contextAfter, substantiveOnly, exclude, caller, include)
-	}
-
-	var (
-		results []store.SearchResult
-		err     error
-	)
-	if ex, ok := h.mem.(interface {
-		SearchExcluding(query string, limit int, sessionType, repoFilter string, contextBefore, contextAfter int, substantiveOnly bool, excludeSession string) ([]store.SearchResult, error)
-	}); ok {
-		results, err = ex.SearchExcluding(query, limit, sessionType, repoFilter, contextBefore, contextAfter, substantiveOnly, exclude)
-	} else {
-		results, err = h.mem.Search(query, limit, sessionType, repoFilter, contextBefore, contextAfter, substantiveOnly)
-	}
-	if err != nil {
-		return fmt.Sprintf("search failed: %v", err), true, nil
-	}
-	if expand != store.SegmentExpandNone && expand != "" {
-		results, err = h.mem.AttachSegmentExpand(results, expand)
-		if err != nil {
-			return fmt.Sprintf("segment expand failed: %v", err), true, nil
-		}
-	}
-	if len(results) == 0 {
-		return "No results found. Try different terms — the content may use different vocabulary than expected.", false, nil
-	}
-
-	var b strings.Builder
-	for _, r := range results {
-		// Vault annotation hits use SessionID to carry the file path; render
-		// them as a single "[vault] <path>" header rather than the message
-		// format with empty Project/Timestamp/sessionID fields.
-		if r.Role == "vault" {
-			fmt.Fprintf(&b, ">> [vault] %s\n>> %s\n\n", r.SessionID, r.Text)
-			continue
-		}
-		// Compaction summaries (🎯T72) are the dense layer: render as a
-		// "[compaction] <session>" header carrying the summary prose.
-		if r.Role == "compaction" {
-			sid := r.SessionID
-			if len(sid) > 8 {
-				sid = sid[:8]
-			}
-			fmt.Fprintf(&b, ">> [compaction] %s\n>> %s\n\n", sid, r.Text)
-			continue
-		}
-		sid := r.SessionID
-		if len(sid) > 8 {
-			sid = sid[:8]
-		}
-		for _, cm := range r.Before {
-			fmt.Fprintf(&b, "  [%s] %s\n", cm.Role, cm.Text)
-		}
-		if r.Segment != nil {
-			fmt.Fprintf(&b, "  [segment %s L%d] msgs %d–%d · %s\n",
-				r.Segment.ID, r.Segment.Level, r.Segment.FromMsgID, r.Segment.ToMsgID, r.Segment.Label)
-			if r.Segment.Summary != "" {
-				fmt.Fprintf(&b, "  [segment summary] %s\n", r.Segment.Summary)
-			}
-		}
-		fmt.Fprintf(&b, ">> [%s] %s | %s | %s | msg:%d\n>> %s\n",
-			r.Role, r.Project, sid, r.Timestamp, r.MessageID, r.Text)
-		for _, cm := range r.After {
-			fmt.Fprintf(&b, "  [%s] %s\n", cm.Role, cm.Text)
-		}
-		b.WriteByte('\n')
-	}
-	return b.String(), false, nil
+	kinds, _ := args["kinds"].(string)
+	return h.unifiedSearch(query, kinds, limit, sessionType, repoFilter,
+		contextBefore, contextAfter, substantiveOnly, exclude, caller, include, expand)
 }
 
 func (h *callHandler) sessions(args map[string]any) (string, bool, error) {

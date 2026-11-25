@@ -71,6 +71,10 @@ func TestSessionAndQueryContracts(t *testing.T) {
 			t.Fatalf("n=%d: %q, err %v", n, out, err)
 		}
 	}
+	out, err := d.Call(ctx, "mnemo_search", map[string]any{"query": "contract", "kinds": "message,doc", "expand": "segment"})
+	if err != nil || !strings.Contains(out, "hits across message, doc") || !strings.Contains(out, "[message]") {
+		t.Fatalf("expanded search left the unified surface: %q, err %v", out, err)
+	}
 }
 
 func TestDaemonBindFailureNamesHolder(t *testing.T) {
