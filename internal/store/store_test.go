@@ -632,13 +632,27 @@ func TestReadSessionRejectsAmbiguousIDPrefix(t *testing.T) {
 func TestAdHocQueryCapsResultsAtOneHundred(t *testing.T) {
 	s := newTestStore(t, t.TempDir())
 	rows, err := s.Query(`WITH RECURSIVE numbers(n) AS (
-		VALUES (1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 101
+		VALUES (1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 150
 	) SELECT n FROM numbers ORDER BY n`)
-	if err != nil {
-		t.Fatal(err)
+	// 150 source rows must not look like a complete result (🎯T157).
+	if err == nil || !strings.Contains(err.Error(), "truncated") {
+		t.Fatalf("query error = %v, want a truncation marker; got %d rows", err, len(rows))
 	}
 	if len(rows) != 100 || rows[99]["n"] != int64(100) {
 		t.Fatalf("query returned %d rows, want the first 100", len(rows))
+	}
+}
+
+func TestAdHocQueryUnderCapIsNotTruncated(t *testing.T) {
+	s := newTestStore(t, t.TempDir())
+	for _, n := range []int{3, 100} {
+		q := fmt.Sprintf(`WITH RECURSIVE numbers(n) AS (
+			VALUES (1) UNION ALL SELECT n + 1 FROM numbers WHERE n < %d
+		) SELECT n FROM numbers ORDER BY n`, n)
+		rows, err := s.Query(q)
+		if err != nil || len(rows) != n {
+			t.Fatalf("n=%d: %d rows, err %v; a result at or under the cap must be unmarked", n, len(rows), err)
+		}
 	}
 }
 
