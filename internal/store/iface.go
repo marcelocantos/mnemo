@@ -67,7 +67,9 @@ type Backend interface {
 	CompactedView(sessionID string, addendaLimit int) (*SessionCompactedView, error)
 
 	// ResolveSessionRef turns a loose reference — an id or prefix, a repo
-	// fragment, "latest", "latest:<scope>" — into one session (🎯T115).
+	// or path fragment, "latest", "latest <scope>" — into one interactive
+	// session (🎯T115). An exact id wins over the shorthand and over a
+	// repo of the same name.
 	ResolveSessionRef(ref string) (SessionRef, error)
 	SessionTokens(sessionID string) (int64, int64, error)
 	CompactionTokens(sessionID string) (int64, int64, error)
