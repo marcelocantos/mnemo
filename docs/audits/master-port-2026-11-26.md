@@ -73,6 +73,33 @@ truncation mutation fails at the intended 101-row assertion, then both
 `TestSessionAndQueryContracts` and `TestDaemonBindFailureNamesHolder` pass
 fresh on restored source. This is the only source change beyond the picks.
 
+## Full gate and final disposition
+
+The full gate ran exactly once, plainly in this worktree at checkpoint
+`97f30480407a9b582005a58aa1ddb7c78d236f5f`, with no isolation wrapper,
+resource overrides or Pueue setting changes:
+
+```sh
+pueue add --group default --label 'mnemo reviewed branch port make bullseye on master' -- make bullseye
+pueue wait 1739
+```
+
+Pueue 1739 exited **0** on 2026-11-26 (03:30:32–03:41:17 AEDT):
+formatting, vet, build, tests and clean-tree checks all passed. The store
+package passed in 286.334 s. The linker reported its existing duplicate
+`-lc++` warning. `TestRunTakesOwedSnapshotWhenDestinationReturns` did not
+fail; the conditional master reproduction was therefore not triggered.
+The standard gate excludes the opt-in daemon suite; fresh daemon evidence
+is the separate passing run 1738 above.
+
+Only this audit result is committed after the measured checkpoint; no code
+or target state changes follow the passing gate. 🎯T128 remains open. Local
+master and the reviewed branch retain their original tips. No installed
+mnemo binary, database or LaunchAgent was accessed or changed, and no
+request was sent to its port. No subagents, push, PR, release or Pueue
+configuration change were used. Temporary mutation files and the run's
+finished Pueue entries were removed after recording their results here.
+
 ## Commit correspondence
 
 Every row with a ledger change used the checksum-only resolution described
