@@ -26,44 +26,61 @@ type SessionRef struct {
 	Source  string `json:"source,omitempty"`
 	LastMsg string `json:"last_msg,omitempty"`
 	Topic   string `json:"topic,omitempty"`
+	// Match is how the reference resolved: id, prefix, latest, or repo.
+	// Callers use it to choose a body. An id or prefix is one transcript;
+	// latest and repo are "the newest interactive session", whose default
+	// body is the compacted view (🎯T115).
+	Match string `json:"match,omitempty"`
 }
+
+const (
+	sessionMatchID     = "id"
+	sessionMatchPrefix = "prefix"
+	sessionMatchLatest = "latest"
+	sessionMatchRepo   = "repo"
+)
 
 // ResolveSessionRef turns a loose reference into exactly one session.
 //
 // Accepted forms, in the order they are tried:
 //
-//	""                    newest session overall
+//	"<exact id>"          that session, even when the id is "latest" or a repo name
+//	""                    newest interactive session overall
 //	"latest" / "recent"   same
-//	"latest:<scope>"      newest session in a repo/project matching <scope>
+//	"latest:<scope>"      newest interactive session in a repo, project, or path
 //	"latest <scope>"      same, as people actually speak it
-//	"<id or prefix>"      that session; an exact id always wins
-//	"<repo fragment>"     newest session whose repo/project matches
+//	"<id prefix>"         that session, when the prefix matches one id
+//	"<repo or path>"      newest interactive session whose repo, project, or cwd matches
 //
 // An id prefix matching several sessions is an error listing the
 // candidates rather than an arbitrary pick — the one case where guessing
 // would silently open the wrong conversation. A repo fragment matching
-// several is not ambiguous: newest wins, which is what "resume that
-// project" means.
+// several is not ambiguous: newest interactive wins, which is what
+// "resume that project" means. Subagent, worktree, and ephemeral
+// sessions are not candidates for that reading.
 func (s *Store) ResolveSessionRef(ref string) (SessionRef, error) {
 	ref = strings.TrimSpace(ref)
 
-	// "latest", "recent", "latest:foo", "latest foo".
-	if scope, ok := parseLatest(ref); ok {
-		return s.newestSession(scope)
-	}
-	if ref == "" {
-		return s.newestSession("")
-	}
-
-	// An exact id always wins, whatever it looks like. Do NOT gate this on
-	// a shape heuristic: mnemo's ids are not all UUIDs — Codex rollouts are
+	// An exact id always wins, whatever it looks like — including the
+	// reserved words and a repo of the same name. Do NOT gate this on a
+	// shape heuristic: mnemo's ids are not all UUIDs — Codex rollouts are
 	// `rollout-2026-06-20T20-10-47-<uuid>` — so any hex-shaped test
 	// rejects real ids and sends them down the repo path, where they match
-	// nothing. This is the flow that matters most (discover an id by
-	// talking to mnemo, then ask to open it), and the lookup is one cheap
-	// indexed equality, so just try it for every reference.
-	if hit, err := s.sessionByExactID(ref); err == nil {
-		return hit, nil
+	// nothing. The lookup is one cheap indexed equality, so try it for
+	// every non-empty reference before the shorthand.
+	if ref != "" {
+		if hit, err := s.sessionByExactID(ref); err == nil {
+			hit.Match = sessionMatchID
+			return hit, nil
+		}
+	}
+
+	// "latest", "recent", "latest:foo", "latest foo".
+	if scope, ok := parseLatest(ref); ok {
+		return s.taggedNewest(scope, sessionMatchLatest)
+	}
+	if ref == "" {
+		return s.taggedNewest("", sessionMatchLatest)
 	}
 
 	// A prefix of an id, when the reference is long enough to plausibly be
@@ -72,6 +89,7 @@ func (s *Store) ResolveSessionRef(ref string) (SessionRef, error) {
 	if len(ref) >= 6 && !strings.ContainsAny(ref, " \t") {
 		hit, err := s.sessionByIDPrefix(ref)
 		if err == nil {
+			hit.Match = sessionMatchPrefix
 			return hit, nil
 		}
 		if !isNoSessionMatch(err) {
@@ -80,11 +98,38 @@ func (s *Store) ResolveSessionRef(ref string) (SessionRef, error) {
 	}
 
 	hit, err := s.newestSession(ref)
-	if err != nil && isNoSessionMatch(err) {
-		return SessionRef{}, fmt.Errorf(
-			"no session matches %q — try a repo name, a session id, or \"latest\"", ref)
+	if err == nil {
+		hit.Match = sessionMatchRepo
+		return hit, nil
 	}
-	return hit, err
+	if !isNoSessionMatch(err) {
+		return SessionRef{}, err
+	}
+
+	// A shorter unique prefix that did not name a repo. session reads
+	// already accepted these; the six-character floor is only there so a
+	// word like "mnemo" stays a repo when both readings exist.
+	if !strings.ContainsAny(ref, " \t") {
+		hit, err = s.sessionByIDPrefix(ref)
+		if err == nil {
+			hit.Match = sessionMatchPrefix
+			return hit, nil
+		}
+		if !isNoSessionMatch(err) {
+			return SessionRef{}, err
+		}
+	}
+	return SessionRef{}, fmt.Errorf(
+		"no session matches %q — try a repo name, a session id, or \"latest\"", ref)
+}
+
+func (s *Store) taggedNewest(scope, match string) (SessionRef, error) {
+	hit, err := s.newestSession(scope)
+	if err != nil {
+		return SessionRef{}, err
+	}
+	hit.Match = match
+	return hit, nil
 }
 
 // parseLatest recognises the recency shorthands and any scope attached to
@@ -169,20 +214,40 @@ func (s *Store) sessionByIDPrefix(ref string) (SessionRef, error) {
 	}
 }
 
-// newestSession returns the most recently active session, optionally
-// restricted to a repo/project matching scope. Substantive sessions only —
-// resuming an empty one-message session is never what was meant.
+// likeContains is a literal substring pattern. "%" and "_" in the
+// reference stay characters; they are not wildcards.
+func likeContains(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('%')
+	for _, r := range s {
+		if r == '\\' || r == '%' || r == '_' {
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	b.WriteByte('%')
+	return b.String()
+}
+
+// newestSession returns the most recently active interactive session,
+// optionally restricted to a repo, project, or working-directory fragment.
+// Substantive sessions only — resuming an empty one-message session is
+// never what was meant — and subagent, worktree, and ephemeral sessions
+// are someone else's conversation.
 func (s *Store) newestSession(scope string) (SessionRef, error) {
+	pattern := likeContains(scope)
 	q := `
 		SELECT ` + sessionRefCols + `
 		FROM session_meta sm
 		JOIN session_summary ss ON ss.session_id = sm.session_id
 		WHERE ss.substantive_msgs >= 2
-		  AND (? = '' OR sm.repo LIKE '%' || ? || '%' OR ss.project LIKE '%' || ? || '%')
+		  AND ss.session_type = 'interactive'
+		  AND (? = '' OR sm.repo LIKE ? ESCAPE '\' OR ss.project LIKE ? ESCAPE '\' OR sm.cwd LIKE ? ESCAPE '\')
 		ORDER BY ss.last_msg DESC
 		LIMIT 1`
 	var out SessionRef
-	err := s.readDB.QueryRow(q, scope, scope, scope).Scan(
+	err := s.readDB.QueryRow(q, scope, pattern, pattern, pattern).Scan(
 		&out.SessionID, &out.Repo, &out.CWD, &out.Source, &out.LastMsg, &out.Topic)
 	if err != nil {
 		if scope == "" {

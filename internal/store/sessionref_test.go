@@ -141,6 +141,90 @@ func TestResolveSessionRefNoMatch(t *testing.T) {
 	}
 }
 
+// TestResolveSessionRefExactIDBeatsLatestToken: a session whose id is the
+// reserved word is that session. The shorthand must not swallow it.
+func TestResolveSessionRefExactIDBeatsLatestToken(t *testing.T) {
+	s := newTestStore(t, t.TempDir())
+	seedSession(t, s, "latest", "o/literal", "-p", "/w/literal", "claude", "2026-01-01T00:00:00Z", 4)
+	seedSession(t, s, "ffffffff-0000-0000-0000-0000000000aa",
+		"o/newer", "-p", "/w/newer", "claude", "2026-08-01T00:00:00Z", 4)
+
+	got, err := s.ResolveSessionRef("latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SessionID != "latest" {
+		t.Fatalf("ResolveSessionRef(\"latest\") = %s, want the session whose id is that word", got.SessionID)
+	}
+}
+
+// TestResolveSessionRefSkipsNonInteractive: a repo's newest worktree or
+// subagent is not "the mnemo session".
+func TestResolveSessionRefSkipsNonInteractive(t *testing.T) {
+	s := newTestStore(t, t.TempDir())
+	seedSession(t, s, "11111111-0000-0000-0000-0000000000a1",
+		"marcelocantos/mnemo", "workbench", "/w/mnemo", "claude", "2026-06-01T00:00:00Z", 4)
+	seedSession(t, s, "22222222-0000-0000-0000-0000000000a2",
+		"marcelocantos/mnemo", "subagents", "/w/mnemo-sub", "claude", "2026-08-01T00:00:00Z", 4)
+	seedSession(t, s, "33333333-0000-0000-0000-0000000000a3",
+		"marcelocantos/mnemo", "x-worktrees-y", "/w/mnemo-wt", "claude", "2026-09-01T00:00:00Z", 4)
+
+	got, err := s.ResolveSessionRef("latest mnemo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SessionID != "11111111-0000-0000-0000-0000000000a1" {
+		t.Fatalf("latest mnemo = %s, want the interactive session", got.SessionID)
+	}
+}
+
+// TestResolveSessionRefMatchesCWD: a checkout path is a reference even
+// when the repo name does not contain it.
+func TestResolveSessionRefMatchesCWD(t *testing.T) {
+	s := newTestStore(t, t.TempDir())
+	const id = "44444444-0000-0000-0000-0000000000a4"
+	seedSession(t, s, id, "unrelated/x", "workbench",
+		"/work/github.com/acme/widget", "claude", "2026-04-01T00:00:00Z", 4)
+
+	got, err := s.ResolveSessionRef("acme/widget")
+	if err != nil {
+		t.Fatalf("path fragment: %v", err)
+	}
+	if got.SessionID != id {
+		t.Fatalf("path fragment resolved to %s, want %s", got.SessionID, id)
+	}
+}
+
+// TestResolveSessionRefShortPrefixWhenNotARepo keeps the id-prefix
+// behaviour session_id already had for a stem shorter than six
+// characters, when that stem is not a repo.
+func TestResolveSessionRefShortPrefixWhenNotARepo(t *testing.T) {
+	s := newTestStore(t, t.TempDir())
+	const id = "abc12345-0000-0000-0000-000000000099"
+	seedSession(t, s, id, "o/short", "workbench", "/w/short", "claude", "2026-05-01T00:00:00Z", 4)
+
+	got, err := s.ResolveSessionRef("abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SessionID != id {
+		t.Fatalf("short prefix = %s, want %s", got.SessionID, id)
+	}
+}
+
+// TestResolveSessionRefPercentIsLiteral: a reference is a literal
+// substring. "%" must not become a LIKE wildcard and match every repo.
+func TestResolveSessionRefPercentIsLiteral(t *testing.T) {
+	s := newTestStore(t, t.TempDir())
+	seedSession(t, s, "55555555-0000-0000-0000-0000000000a5",
+		"ab", "workbench", "/w/ab", "claude", "2026-05-01T00:00:00Z", 4)
+
+	ref := "a" + "%" + "b"
+	if _, err := s.ResolveSessionRef(ref); err == nil {
+		t.Fatal("percent sign in the reference was used as a wildcard and matched a repo")
+	}
+}
+
 // TestResolveSessionRefSkipsTrivialSessions: resuming a one-message
 // session is never what "latest" meant.
 func TestResolveSessionRefSkipsTrivialSessions(t *testing.T) {
