@@ -181,6 +181,15 @@ GOWORK=off go test -tags "sqlite_fts5" ./...
 
 ## Text compression (🎯T151)
 
+`internal/store/deprecated_columns.go` is the read and GC registry.
+It names each unsafe legacy column and its replacement; compression
+roots determine both the supported GC families and the read ratchet.
+Generated entries fields determine the packer's materialisation list.
+The ratchet is limited to SQL literals and its documented SQL-shape
+heuristics; it cannot check dynamically assembled or user-supplied SQL.
+Persisted tool output is also a GC family (`tool_outputs.text`), including
+index-only status accounting and lossless `mnemo_text(text, text_z)` reads.
+
 `messages.text` and `docs.content` are stored per-row zstd-compressed in
 `text_z` / `content_z`, with the legacy column holding `''` for those
 rows. Read them through `mnemo_text(col, col_z)` or the `messages_v` /

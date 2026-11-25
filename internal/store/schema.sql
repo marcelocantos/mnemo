@@ -1088,6 +1088,7 @@ CREATE INDEX idx_entries_top_tool_use_id_m ON entries(top_tool_use_id_m) WHERE t
 CREATE INDEX idx_messages_text_z_null ON messages(id) WHERE text_z IS NULL;
 CREATE INDEX idx_docs_content_z_null ON docs(id) WHERE content_z IS NULL;
 CREATE INDEX idx_entries_raw_z_null ON entries(id) WHERE raw_z IS NULL;
+CREATE INDEX idx_tool_outputs_text_z_null ON tool_outputs(id) WHERE text_z IS NULL;
 
 -- Packed-side aggregates (🎯T181). compress_status reports, per family,
 -- how many rows are packed and how many bytes they occupy. Both figures
@@ -1110,6 +1111,7 @@ CREATE INDEX idx_entries_raw_z_null ON entries(id) WHERE raw_z IS NULL;
 CREATE INDEX idx_messages_text_z_len ON messages(z_len) WHERE text_z IS NOT NULL;
 CREATE INDEX idx_docs_content_z_len ON docs(z_len) WHERE content_z IS NOT NULL;
 CREATE INDEX idx_entries_raw_z_len ON entries(z_len) WHERE raw_z IS NOT NULL;
+CREATE INDEX idx_tool_outputs_text_z_len ON tool_outputs(z_len) WHERE text_z IS NOT NULL;
 
 -- Unpacked-side bytes. The z_null indexes above carry only id, so
 -- SUM(plain_len) over them still had to visit each row to read the
@@ -1117,6 +1119,7 @@ CREATE INDEX idx_entries_raw_z_len ON entries(z_len) WHERE raw_z IS NOT NULL;
 CREATE INDEX idx_messages_text_plain_len ON messages(plain_len) WHERE text_z IS NULL;
 CREATE INDEX idx_docs_content_plain_len ON docs(plain_len) WHERE content_z IS NULL;
 CREATE INDEX idx_entries_raw_plain_len ON entries(plain_len) WHERE raw_z IS NULL;
+CREATE INDEX idx_tool_outputs_text_plain_len ON tool_outputs(plain_len) WHERE text_z IS NULL;
 
 CREATE INDEX idx_git_commits_date ON git_commits(commit_date);
 

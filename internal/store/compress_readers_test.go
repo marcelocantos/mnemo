@@ -69,7 +69,7 @@ func TestCompressedColumnsAreReadThroughMnemoText(t *testing.T) {
 			for _, col := range bareColumnReads(s) {
 				rel, _ := filepath.Rel(root, path)
 				offenders = append(offenders, fmt.Sprintf("%s: bare %s in %s near %q",
-					fset.Position(lit.Pos()), col, rel, bareSnippet(s, col)))
+					fset.Position(lit.Pos()), col, rel, bareSnippet(s, col))+"; use "+deprecatedReplacement(col))
 			}
 			return true
 		})
@@ -86,16 +86,20 @@ func TestCompressedColumnsAreReadThroughMnemoText(t *testing.T) {
 	}
 }
 
+func TestToolOutputBareReadIsRejected(t *testing.T) {
+	if got := bareColumnReads(`SELECT text FROM tool_outputs`); len(got) == 0 {
+		t.Fatal("tool_outputs.text bypasses the deprecated-column ratchet")
+	}
+}
+
 var (
 	// Reads only: writers go through textCodec.pack, and the compressing
 	// GC's own UPDATE is exactly the statement that sets the sentinel.
-	messagesTableRe = regexp.MustCompile(`(?i)\b(FROM|JOIN)\s+messages\b`)
-	docsTableRe     = regexp.MustCompile(`(?i)\b(FROM|JOIN)\s+docs\b`)
 	// 🎯T152: entries readers must use entries_v — the base table's
 	// generated columns and raw are NULL once a row is compressed.
 	entriesReadRe    = regexp.MustCompile(`(?i)\b(FROM|JOIN)\s+entries\b`)
 	entriesDeleteRe  = regexp.MustCompile(`(?i)\bDELETE\s+FROM\s+entries\b`)
-	entriesHotColsRe = regexp.MustCompile(`(?i)\b(raw|uuid|model|stop_reason|input_tokens|output_tokens|cache_read_tokens|cache_creation_tokens|agent_id|version|slug|is_sidechain|data_type|data_command|data_hook_event|top_tool_use_id|parent_tool_use_id)\b`)
+	entriesHotColsRe = regexp.MustCompile(`(?i)\b(` + strings.Join(deprecatedEntryColumns(), "|") + `)\b`)
 	bareTextRe       = regexp.MustCompile(`(?i)(^|[^\w.'])(\w+\.)?text\b`)
 	bareContentRe    = regexp.MustCompile(`(?i)(^|[^\w.'])(\w+\.)?content\b`)
 )
@@ -105,34 +109,54 @@ var (
 // base tables (not the _v views or _fts shadows) are considered.
 func bareColumnReads(s string) []string {
 	var out []string
-	if messagesTableRe.MatchString(s) && !strings.Contains(s, "messages_v") {
-		if bareTextRe.MatchString(stripSafeText(s)) {
-			out = append(out, "messages.text")
+	for _, column := range deprecatedColumns {
+		if column.table == "entries" {
+			continue
+		}
+		table := regexp.MustCompile(`(?i)\b(FROM|JOIN)\s+` + regexp.QuoteMeta(column.table) + `\b`)
+		if !table.MatchString(s) || strings.Contains(s, column.table+"_v") {
+			continue
+		}
+		safe := s
+		switch column.column {
+		case "text":
+			safe = stripSafeText(s)
+		case "content":
+			safe = stripSafeContent(s)
+		default:
+			safe = regexp.MustCompile(`'[^']*'`).ReplaceAllString(safe, " ")
+			if column.compression != nil {
+				fs := column.compression
+				decoder := regexp.MustCompile(`(?i)` + regexp.QuoteMeta(fs.decodeFn) + `\(\s*(\w+\.)?` + regexp.QuoteMeta(column.column) + `\s*,\s*(\w+\.)?` + regexp.QuoteMeta(fs.zCol) + `\s*\)`)
+				safe = decoder.ReplaceAllString(safe, " ")
+			}
+		}
+		bare := regexp.MustCompile(`(?i)(^|[^\w.'])(\w+\.)?` + regexp.QuoteMeta(column.column) + `\b`)
+		if bare.MatchString(safe) {
+			out = append(out, column.table+"."+column.column)
 		}
 	}
-	if docsTableRe.MatchString(s) && !strings.Contains(s, "docs_v") {
-		if bareContentRe.MatchString(stripSafeContent(s)) {
-			out = append(out, "docs.content")
+	// Preserve the existing explicit materialised-column and storage-shape
+	// exemptions; column membership itself comes only from the registry.
+	safe := stripSafeEntries(s)
+	if entriesReadRe.MatchString(s) && entriesHotColsRe.MatchString(safe) && !entriesDeleteRe.MatchString(s) &&
+		!strings.Contains(s, "INDEXED BY idx_entries_") && !(materialisedColRe.MatchString(s) && !entriesReadsRaw(s)) {
+		for _, column := range deprecatedColumns {
+			if column.table == "entries" && regexp.MustCompile(`(?i)\b`+regexp.QuoteMeta(column.column)+`\b`).MatchString(safe) {
+				out = append(out, column.table+"."+column.column)
+			}
 		}
-	}
-	// A read of entries that touches raw or a generated column must go
-	// through the view; id/session_id/type/timestamp-only reads (the GC
-	// cursor, existence checks) are fine on the base table.
-	// Token aggregates must read the base table's *_m columns so
-	// idx_entries_*_m is usable — entries_v's COALESCE/mnemo_raw hides them.
-	// A literal pinning an idx_entries_*_m index is a deliberate base-table
-	// read of the materialised columns (a view cannot take INDEXED BY).
-	//
-	// The materialised-column test must be a WORD match. strings.Contains
-	// on "_m" also matches the literal "session_meta", which most entries
-	// queries join — that exempted nearly every query from this ratchet
-	// and reopened the 🎯T152 hole it exists to hold shut (🎯T176).
-	if entriesReadRe.MatchString(s) && entriesHotColsRe.MatchString(stripSafeEntries(s)) && !entriesDeleteRe.MatchString(s) &&
-		!strings.Contains(s, "INDEXED BY idx_entries_") &&
-		!(materialisedColRe.MatchString(s) && !entriesReadsRaw(s)) {
-		out = append(out, "entries (use entries_v)")
 	}
 	return out
+}
+
+func deprecatedReplacement(name string) string {
+	for _, column := range deprecatedColumns {
+		if column.table+"."+column.column == name {
+			return column.replacement
+		}
+	}
+	return "the documented decoded view"
 }
 
 var safeTextRe = regexp.MustCompile(`(?i)mnemo_text\(\s*(\w+\.)?text\s*,\s*(\w+\.)?text_z\s*\)|\btext_z\b|\btext_\w+|\w+_text\b|'[^']*'|content_type\s*=\s*'text'|messages_fts\b|\btext\s*:|\bAS\s+text\b`)
@@ -165,7 +189,7 @@ var materialisedColRe = regexp.MustCompile(`\b\w+_m\b`)
 
 var safeEntriesRe = regexp.MustCompile(`(?i)mnemo_raw\(\s*(\w+\.)?raw\s*,\s*(\w+\.)?raw_z\s*\)|\braw_z\b|\b\w+_m\b`)
 
-var entriesAliasRe = regexp.MustCompile(`(?i)\bAS\s+(raw|uuid|model|stop_reason|input_tokens|output_tokens|cache_read_tokens|cache_creation_tokens|agent_id|version|slug|is_sidechain|data_type|data_command|data_hook_event|top_tool_use_id|parent_tool_use_id)\b`)
+var entriesAliasRe = regexp.MustCompile(`(?i)\bAS\s+(` + strings.Join(deprecatedEntryColumns(), "|") + `)\b`)
 
 // entriesReadsRaw reports a raw-column read that is not mnemo_raw/raw_z.
 func entriesReadsRaw(s string) bool {
@@ -196,7 +220,7 @@ func stripSafeEntries(s string) string {
 // failure message.
 func bareSnippet(s, col string) string {
 	var loc []int
-	if col == "messages.text" {
+	if strings.HasSuffix(col, ".text") {
 		loc = bareTextRe.FindStringIndex(stripSafeText(s))
 	} else if strings.HasPrefix(col, "entries") {
 		loc = entriesReadRe.FindStringIndex(s)
