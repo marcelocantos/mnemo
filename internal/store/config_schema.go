@@ -123,6 +123,11 @@ var configDocs = map[string]configFieldDoc{
 			"Python dependencies from PyPI and download ~340 MB of model weights " +
 			"from HuggingFace on first use.",
 	},
+	"image_description": {
+		summary: "Claude image description control.",
+		detail: "disabled: true stops new backfill and per-image calls without a restart. " +
+			"An already running call may finish. The default preserves automatic description when Claude is available.",
+	},
 	"budget": {
 		summary: "Monthly spend cap and warning threshold.",
 		detail:  "monthly_cap_usd, timezone, warn_at_pct. Throttling only governs agents mnemo invokes itself.",

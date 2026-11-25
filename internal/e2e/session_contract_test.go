@@ -112,3 +112,29 @@ func TestDaemonBindFailureNamesHolder(t *testing.T) {
 		t.Fatalf("bind failure must name this listener: %s, err %v", out, err)
 	}
 }
+
+func TestImageDescriptionDisabledIsDeliberate(t *testing.T) {
+	home := t.TempDir()
+	configDir := filepath.Join(home, ".mnemo")
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	configure := func(disabled bool) {
+		t.Helper()
+		body := fmt.Sprintf(`{"summariser":{"disabled":true},"image_description":{"disabled":%t}}`, disabled)
+		if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	configure(true)
+	d := Start(t, Options{Home: home, Env: []string{"HOME=" + home}})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, disabled := range []bool{true, false, true} {
+		configure(disabled)
+		out, err := d.Call(ctx, "mnemo_ops", map[string]any{"op": "doctor"})
+		if err != nil || strings.Contains(out, "image description disabled by config") != disabled {
+			t.Fatalf("disabled=%v: %s, err %v", disabled, out, err)
+		}
+	}
+}
