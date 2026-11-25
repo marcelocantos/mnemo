@@ -1,7 +1,7 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
-// Package api exposes a thin JSON REST layer over the store.Backend so
+// Package api exposes a thin JSON REST layer over the transcript store so
 // the web dashboard can pull data without going through MCP.
 package api
 
@@ -35,12 +35,28 @@ type HealthSource interface {
 	Latest() (diag.Report, bool)
 }
 
+// Backend is the read surface consumed by HTTP handlers. Keep this
+// separate from the MCP/vault control surface in store.Backend.
+type Backend interface {
+	Stats() (*store.StatsResult, error)
+	Usage(store.UsageParams) (*store.UsageResult, error)
+	ListSessions(string, int, int, string, string, string) ([]store.SessionInfo, error)
+	ReadSession(string, string, int, int) ([]store.SessionMessage, error)
+	Query(string, ...any) ([]map[string]any, error)
+	RecentActivity(int, string) ([]store.RecentActivityInfo, error)
+	Whatsup(bool) (*store.WhatsupResult, error)
+	AgentTrees(store.AgentTreeParams) ([]store.AgentTree, error)
+	ResolveSessionRef(string) (store.SessionRef, error)
+}
+
+var _ Backend = (*store.Store)(nil)
+
 // Handler wraps a store resolver and serves JSON REST endpoints.
 // resolve("") returns the default user's backend, matching the behaviour
 // of a local single-user deployment; multi-user deployments can pass a
 // username explicitly if needed in future.
 type Handler struct {
-	resolve        func(string) (store.Backend, error)
+	resolve        func(string) (Backend, error)
 	diags          DiagRunner     // optional; nil until wired by SetDiagRunner
 	analytics      *respCache     // 🎯T92: TTL cache for heavy read-only endpoints
 	events         *EventHub      // optional; nil until wired by SetEventHub (🎯T86)
@@ -63,7 +79,7 @@ const analyticsCacheTTL = 15 * time.Second
 // New creates a Handler backed by resolve. Pass the same resolver used
 // by the MCP layer so the dashboard always reflects the default user's
 // store.
-func New(resolve func(string) (store.Backend, error)) *Handler {
+func New(resolve func(string) (Backend, error)) *Handler {
 	return &Handler{resolve: resolve, analytics: newRespCache(analyticsCacheTTL)}
 }
 
@@ -71,8 +87,8 @@ func New(resolve func(string) (store.Backend, error)) *Handler {
 // startup wiring, before serving requests.
 func (h *Handler) SetDiagRunner(r DiagRunner) { h.diags = r }
 
-// backend returns the default user's store.Backend.
-func (h *Handler) backend() (store.Backend, error) {
+// backend returns the default user's HTTP backend.
+func (h *Handler) backend() (Backend, error) {
 	return h.resolve("")
 }
 
