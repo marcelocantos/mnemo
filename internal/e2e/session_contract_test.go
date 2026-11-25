@@ -65,6 +65,21 @@ func TestSessionAndQueryContracts(t *testing.T) {
 			t.Fatalf("%s: %q, err %v", tool, out, err)
 		}
 	}
+	bin, err := ensureBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"read-session", id, "--limit", "1"},
+		{"read-session", "--session", id, "--limit", "1"},
+	} {
+		cmd := exec.CommandContext(ctx, bin, args...)
+		cmd.Env = append(os.Environ(), "MNEMO_HOME="+home, "HOME="+home, "MNEMO_ADDR="+strings.TrimSuffix(d.URL, "/mcp"))
+		out, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "contract body 0") || strings.Contains(string(out), "contract body 2") {
+			t.Fatalf("CLI %v: %s, err %v", args, out, err)
+		}
+	}
 	for _, n := range []int{100, 101} {
 		out, err := d.Call(ctx, "mnemo_query", map[string]any{"query": fmt.Sprintf(`WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<%d) SELECT x FROM n`, n)})
 		if err != nil || strings.Contains(out, "[truncated]") != (n > 100) || strings.Count(out, "x:") != 100 {
