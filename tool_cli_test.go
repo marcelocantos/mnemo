@@ -89,6 +89,16 @@ func TestPositionalArgumentIsTheRequiredOne(t *testing.T) {
 	}
 }
 
+func TestSessionCLIKeepsPositionalReference(t *testing.T) {
+	for _, def := range tools.Definitions() {
+		if def.Name == "mnemo_read_session" || def.Name == "mnemo_compacted_session" {
+			if got := toolPositional(def); got != "session_id" {
+				t.Errorf("%s positional is %q, want legacy session_id despite the optional alias", def.Name, got)
+			}
+		}
+	}
+}
+
 // TestEveryPropertyBecomesAFlag guards against a schema type the
 // derivation does not handle. An unhandled type produces no flag at all,
 // so the argument becomes unreachable from the CLI while looking fine on

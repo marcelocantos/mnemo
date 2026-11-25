@@ -73,13 +73,16 @@ var reservedToolCommands = map[string]bool{"thread": true}
 // "". Every tool's schema has at most one required property and all of
 // them are strings, so the rule is simply "the required one" — `mnemo
 // search <query>`, `mnemo ops <op>`, `mnemo locate-uuid <uuid>`. An
-// optional property is never positional: order would then be the only
-// thing distinguishing two of them.
+// A session/session_id alias pair retains its historical positional
+// reference even though neither spelling is individually required.
 func toolPositional(t mcp.Tool) string {
 	if len(t.InputSchema.Required) == 1 {
 		if propType(t, t.InputSchema.Required[0]) == "string" {
 			return t.InputSchema.Required[0]
 		}
+	}
+	if propType(t, "session_id") == "string" && propType(t, "session") == "string" {
+		return "session_id"
 	}
 	return ""
 }
@@ -149,7 +152,7 @@ func cmdTool(name string, t mcp.Tool, argv []string) {
 
 	args := map[string]any{}
 	if positional != "" {
-		if len(words) == 0 {
+		if len(words) == 0 && len(t.InputSchema.Required) > 0 {
 			fmt.Fprintf(os.Stderr, "mnemo %s: <%s> is required\n", name, positional)
 			fs.Usage()
 			os.Exit(2)
@@ -157,7 +160,9 @@ func cmdTool(name string, t mcp.Tool, argv []string) {
 		// Join the words so `mnemo search QR code pairing` works without
 		// quoting — a search query is the common case and a shell user
 		// should not have to think about it.
-		args[positional] = strings.Join(words, " ")
+		if len(words) > 0 {
+			args[positional] = strings.Join(words, " ")
+		}
 	} else if len(words) > 0 {
 		fmt.Fprintf(os.Stderr, "mnemo %s: unexpected argument %q (this command takes flags only)\n",
 			name, words[0])
