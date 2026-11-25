@@ -19,11 +19,13 @@ type transcriptExclusionRule struct {
 type transcriptExclusionMatcher struct{ rules []transcriptExclusionRule }
 
 func loadTranscriptExclusions() (*transcriptExclusionMatcher, error) {
-	cfg, err := LoadConfig()
+	home, err := EffectiveHome()
 	if err != nil {
 		return nil, err
 	}
-	home, err := EffectiveHome()
+	// No peer/plugin validation is needed to read globs. Ingest calls
+	// this for every file, so avoid unrelated certificate and path probes.
+	cfg, err := loadConfigFrom(filepath.Join(home, ".mnemo", "config.json"))
 	if err != nil {
 		return nil, err
 	}
@@ -69,4 +71,16 @@ func (m *transcriptExclusionMatcher) Match(path, cwd string) bool {
 		}
 	}
 	return excluded
+}
+
+func (s *Store) noteTranscriptCWD(path, cwd string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cwd != "" {
+		if s.transcriptCwds == nil {
+			s.transcriptCwds = map[string]string{}
+		}
+		s.transcriptCwds[path] = cwd
+	}
+	return s.transcriptCwds[path]
 }
