@@ -347,6 +347,10 @@ clients (Claude/Grok/Codex MCP, browser, Mnemo.app)
 
 ### ENT-005: `mnemo_search` still has two backends
 
+- **Closed 2026-11-25:** Expansion enriches message hits after unified
+  ranking. It preserves corpus scope, ranking and non-message hits;
+  `TestExpandedSearchKeepsUnifiedRankingAndCorpora` rejects a legacy
+  backend call. The isolated daemon contract test drives the MCP path.
 - **Priority:** P2
 - **Dimensions:** Redundancy / sources of truth; Change amplification
 - **Status:** observed fact
