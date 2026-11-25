@@ -461,8 +461,9 @@ in four months; the indexes behind them stayed.
 | Tool | Description |
 |---|---|
 | `mnemo_usage` | Token usage analytics with costs, grouped by day/model/repo/session/block. Reports what it excludes: unpriced models and undeduplicable sources |
+| `mnemo_hours` | Attended hours, agent hours, and unattended agent hours per project and day; reports provenance and degraded inputs |
 
-### Database and templates
+### Database
 
 | Tool | Description |
 |---|---|
