@@ -43,6 +43,25 @@ func TestSessionAndQueryContracts(t *testing.T) {
 	d := Start(t, Options{Home: home, Env: []string{"HOME=" + home}})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	// Start waits for the listener, not the asynchronous cold ingest. Wait
+	// for both fixtures and the cwd used by latest/path resolution before
+	// testing reads, so a startup race cannot mask a contract failure.
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		out, err := d.Call(ctx, "mnemo_query", map[string]any{"query": `SELECT COUNT(*) AS ready
+			FROM session_summary AS ss
+			LEFT JOIN session_meta AS sm ON sm.session_id = ss.session_id
+			WHERE ss.session_id = 'orphan' OR sm.cwd = '/work/session-contract'`})
+		if err == nil && strings.TrimSpace(out) == "ready: 2" {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("contract fixtures did not finish ingesting: %q, err %v\n%s", out, err, d.Log())
+		case <-tick.C:
+		}
+	}
 	listed, err := d.client.ListTools(ctx, mcp.ListToolsRequest{})
 	if err != nil {
 		t.Fatal(err)
