@@ -90,6 +90,10 @@ func TestSessionAndQueryContracts(t *testing.T) {
 	if err != nil || !strings.Contains(out, "hits across message, doc") || !strings.Contains(out, "[message]") {
 		t.Fatalf("expanded search left the unified surface: %q, err %v", out, err)
 	}
+	out, err = d.Call(ctx, "mnemo_ops", map[string]any{"op": "compress_gc", "family": "tool_outputs.text", "wait": true})
+	if err != nil || !strings.Contains(out, "tool_outputs.text") {
+		t.Fatalf("registry GC root is unreachable from MCP: %q, err %v", out, err)
+	}
 }
 
 func TestDaemonBindFailureNamesHolder(t *testing.T) {

@@ -135,7 +135,7 @@ Ops:`+opsOps.describe()),
 		mcp.WithNumber("days", mcp.Description("op=agent_trees: lookback days (default 7)")),
 		mcp.WithNumber("limit", mcp.Description("op=agent_trees: max trees (default 20)")),
 		mcp.WithString("repo", mcp.Description("op=agent_trees: repo filter")),
-		mcp.WithString("family", mcp.Description("op=compress_train / compress_gc: messages (default), docs, or entries")),
+		mcp.WithString("family", mcp.Description("op=compress_train / compress_gc: "+strings.Join(store.CompressionFamilies(), ", ")+". Table-name aliases are accepted; messages is the default.")),
 		mcp.WithBoolean("wait", mcp.Description("op=compress_gc: run to completion in this call instead of in the background")),
 		mcp.WithBoolean("apply", mcp.Description("op=dedupe_entries: actually delete the surplus rows. Omitted or false reports what would go and changes nothing")),
 	)
@@ -329,17 +329,16 @@ func (h *callHandler) compressStatus() (string, bool, error) {
 
 func compressFamily(args map[string]any) (string, error) {
 	family, _ := args["family"].(string)
-	switch family {
-	case "", "messages":
+	if family == "" {
 		return store.FamilyMessagesText, nil
-	case "docs":
-		return store.FamilyDocsContent, nil
-	case "entries":
-		return store.FamilyEntriesRaw, nil
-	case store.FamilyMessagesText, store.FamilyDocsContent, store.FamilyEntriesRaw:
-		return family, nil
 	}
-	return "", fmt.Errorf("unknown family %q (want messages, docs or entries)", family)
+	for _, registered := range store.CompressionFamilies() {
+		table, _, _ := strings.Cut(registered, ".")
+		if family == registered || family == table {
+			return registered, nil
+		}
+	}
+	return "", fmt.Errorf("unknown family %q (want %s)", family, strings.Join(store.CompressionFamilies(), ", "))
 }
 
 func (h *callHandler) compressTrain(args map[string]any) (string, bool, error) {

@@ -48,7 +48,18 @@ const (
 )
 
 // allFamilies is the display/backfill order.
-var allFamilies = []string{FamilyMessagesText, FamilyDocsContent, FamilyEntriesRaw}
+var allFamilies = func() []string {
+	var families []string
+	for _, column := range deprecatedColumns {
+		if column.compression != nil {
+			families = append(families, column.table+"."+column.column)
+		}
+	}
+	return families
+}()
+
+// CompressionFamilies returns the registry's supported GC/train roots.
+func CompressionFamilies() []string { return append([]string(nil), allFamilies...) }
 
 // textSQLFunc is the SQL function text readers go through; rawSQLFunc is
 // its entries.raw twin, which passes a JSONB blob through untouched.
@@ -481,23 +492,14 @@ type familySpec struct {
 // materialised twin. RHS values are the pre-update row, so it composes
 // with raw = NULL in the same UPDATE. COALESCE keeps a value already
 // written at ingest.
-const entriesMaterialiseSet = `uuid_m = COALESCE(uuid_m, uuid),
-	model_m = COALESCE(model_m, model),
-	stop_reason_m = COALESCE(stop_reason_m, stop_reason),
-	input_tokens_m = COALESCE(input_tokens_m, input_tokens),
-	output_tokens_m = COALESCE(output_tokens_m, output_tokens),
-	cache_read_tokens_m = COALESCE(cache_read_tokens_m, cache_read_tokens),
-	cache_creation_tokens_m = COALESCE(cache_creation_tokens_m, cache_creation_tokens),
-	agent_id_m = COALESCE(agent_id_m, agent_id),
-	version_m = COALESCE(version_m, version),
-	slug_m = COALESCE(slug_m, slug),
-	is_sidechain_m = COALESCE(is_sidechain_m, is_sidechain),
-	data_type_m = COALESCE(data_type_m, data_type),
-	data_command_m = COALESCE(data_command_m, data_command),
-	data_hook_event_m = COALESCE(data_hook_event_m, data_hook_event),
-	top_tool_use_id_m = COALESCE(top_tool_use_id_m, top_tool_use_id),
-	parent_tool_use_id_m = COALESCE(parent_tool_use_id_m, parent_tool_use_id),
-	message_id_m = COALESCE(message_id_m, json_extract(raw, '$.message.id')),
+var entriesMaterialiseSet = func() string {
+	var assignments []string
+	for _, column := range deprecatedColumns {
+		if column.table == "entries" && column.compression == nil {
+			assignments = append(assignments, column.column+"_m = COALESCE("+column.column+"_m, "+column.column+")")
+		}
+	}
+	assignments = append(assignments, `message_id_m = COALESCE(message_id_m, json_extract(raw, '$.message.id')),
 	request_id_m = COALESCE(request_id_m, raw->>'$.requestId'),
 	cache_write_5m_m = COALESCE(cache_write_5m_m, json_extract(raw, '$.message.usage.cache_creation.ephemeral_5m_input_tokens')),
 	cache_write_1h_m = COALESCE(cache_write_1h_m, json_extract(raw, '$.message.usage.cache_creation.ephemeral_1h_input_tokens')),
@@ -505,25 +507,29 @@ const entriesMaterialiseSet = `uuid_m = COALESCE(uuid_m, uuid),
 	attribution_skill_m = COALESCE(attribution_skill_m, raw->>'$.attributionSkill'),
 	attribution_agent_m = COALESCE(attribution_agent_m, raw->>'$.attributionAgent'),
 	spawn_agent_id_m = COALESCE(spawn_agent_id_m, raw->>'$.toolUseResult.agentId'),
-	spawn_tool_use_id_m = COALESCE(spawn_tool_use_id_m, raw->>'$.message.content[0].tool_use_id')`
+	spawn_tool_use_id_m = COALESCE(spawn_tool_use_id_m, raw->>'$.message.content[0].tool_use_id')`)
+	return strings.Join(assignments, ",\n")
+}()
 
-var familySpecs = map[string]familySpec{
-	FamilyMessagesText: {table: "messages", plainCol: "text", zCol: "text_z",
-		readExpr: "text", sentinel: "''", decodeFn: textSQLFunc,
-		zLenIdx: "idx_messages_text_z_len", plainLenIdx: "idx_messages_text_plain_len"},
-	FamilyDocsContent: {table: "docs", plainCol: "content", zCol: "content_z",
-		readExpr: "content", sentinel: "''", decodeFn: textSQLFunc,
-		zLenIdx: "idx_docs_content_z_len", plainLenIdx: "idx_docs_content_plain_len"},
-	FamilyEntriesRaw: {table: "entries", plainCol: "raw", zCol: "raw_z",
-		readExpr: "json(raw)", sentinel: "NULL", decodeFn: rawSQLFunc, extraSet: entriesMaterialiseSet,
-		zLenIdx: "idx_entries_raw_z_len", plainLenIdx: "idx_entries_raw_plain_len"},
-}
+var familySpecs = func() map[string]familySpec {
+	specs := map[string]familySpec{}
+	for _, column := range deprecatedColumns {
+		if column.compression == nil {
+			continue
+		}
+		fs := *column.compression
+		if column.table == "entries" {
+			fs.extraSet = entriesMaterialiseSet
+		}
+		specs[column.table+"."+column.column] = fs
+	}
+	return specs
+}()
 
 func familyOf(name string) (familySpec, error) {
 	fs, ok := familySpecs[name]
 	if !ok {
-		return familySpec{}, fmt.Errorf("unknown compression family %q (want %s, %s or %s)",
-			name, FamilyMessagesText, FamilyDocsContent, FamilyEntriesRaw)
+		return familySpec{}, fmt.Errorf("unknown compression family %q (want %s)", name, strings.Join(allFamilies, ", "))
 	}
 	return fs, nil
 }
