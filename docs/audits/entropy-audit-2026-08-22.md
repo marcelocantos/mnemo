@@ -304,6 +304,9 @@ clients (Claude/Grok/Codex MCP, browser, Mnemo.app)
 
 ### ENT-004: Todo indexer was removed at the tool and ingest layers but not at config, watch, or schema
 
+- **Closed 2026-11-25:** The inert config field, setter and reload
+  wiring are removed; transcript watches no longer nominate TODO files.
+  Historical tables remain under the append-only schema policy.
 - **Priority:** P2
 - **Dimensions:** Redundancy / sources of truth; Change amplification
 - **Status:** observed fact

@@ -24,7 +24,7 @@ func TestInterestTranscriptAllowDeny(t *testing.T) {
 		{"/repo/CLAUDE.md", true},
 		{"/repo/docs/audit-log.md", true},
 		{"/repo/docs/targets.md", true},
-		{"/repo/TODO.md", true},
+		{"/repo/TODO.md", false},
 		{"/repo/.planning/phase-1.md", true},
 		{"/repo/README.md", false},
 		{"/repo/main.go", false},

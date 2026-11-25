@@ -425,7 +425,6 @@ func (r *Registry) openUserStore(username string, cfg store.Config) (*userEntry,
 	s.SetCursorRoots(store.CursorRootsFor(home))         // 🎯T149: index ~/.cursor agent-transcripts
 	s.SetCursorChatRoots(store.CursorChatRootsFor(home)) // 🎯T149.1: store.db tool_result fidelity
 	s.SetOmpRoots(store.OmpRootsFor(home))               // 🎯T198: index ~/.omp Oh My Pi sessions
-	s.SetTodoGlobs(cfg.TodoGlobs)
 	// 🎯T199: one resolved backup directory for the worker, backup_now,
 	// backup_status and /health.
 	s.SetBackupDir(cfg.Backup.EffectiveDir(home))
@@ -1411,13 +1410,6 @@ func (r *Registry) Reload(newCfg store.Config) ReloadReport {
 			e.store.SetSynthesisRoots(newCfg.ResolvedSynthesisRoots())
 		}
 		report.Adopted = append(report.Adopted, "synthesis_roots")
-	}
-	if !stringSlicesEqual(old.TodoGlobs, newCfg.TodoGlobs) {
-		report.Changed = append(report.Changed, "todo_globs")
-		for _, e := range entries {
-			e.store.SetTodoGlobs(newCfg.TodoGlobs)
-		}
-		report.Adopted = append(report.Adopted, "todo_globs")
 	}
 	if old.VaultPath != newCfg.VaultPath {
 		report.Changed = append(report.Changed, "vault_path")

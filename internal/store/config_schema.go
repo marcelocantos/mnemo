@@ -199,13 +199,6 @@ var configDocs = map[string]configFieldDoc{
 		summary: "Name of the ignore file consulted at the vault root.",
 		detail:  "Empty defaults to \".mnemoignore\". Only this single file is consulted; nested ones are not.",
 	},
-	"todo_globs": {
-		summary: "DEPRECATED — accepted but inert.",
-		detail: "Extra globs for the TODO indexer (🎯T78), which was removed with " +
-			"its tools in 🎯T143.1. The key is still parsed so an existing " +
-			"config.json does not fail to load; it has no effect. 🎯T148.4 " +
-			"tracks removing the remaining config, watch and schema residue.",
-	},
 	"summariser": {
 		summary: "Compaction summaries: on/off, provider and model.",
 		detail: "disabled: true turns off every summariser-backed worker — the " +
