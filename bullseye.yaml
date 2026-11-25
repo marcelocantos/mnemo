@@ -2430,20 +2430,25 @@ targets:
     discovered: 2026-08-22
   T148.9:
     name: '`extractMetaFromFile` still uses the 1 MiB `bufio.Scanner` that T104 removed from ingest'
-    status: identified
+    status: achieved
     value: 0.0
     cost: 0.0
+    attestation: 'TestExtractMetaFromFileReadsPastScannerCap passes. extractMetaFromFile reads with bufio.Reader.ReadBytes, the same way ingest does after T104, so a JSONL line over 1 MiB still yields cwd, branch, and topic. The backfill calls that function. Undo check: the test fails with empty cwd, branch, and topic while the scanner cap is in place.'
     acceptance:
     - extend T104-style fixture through
     - '`extractMetaFromFile` / backfill.'
     - 'ENT-009 in docs/audits/entropy-audit-2026-08-22.md is closed: the evidence cited there no longer reproduces on the shipped path'
-    context: 'Entropy-audit ENT-009 (P3). Status: observed fact. a session whose first meta-bearing line is >1 MiB (inline image in the first user message) yields empty cwd/repo for that session. Offset of ingest is not affected; this is classification, not data loss. Same class of bug T104 closed on the write path. Remediation: reuse the `ReadBytes` helper already used by `parseFile`. Blast: `session_meta.repo` / topic used by filters, vault paths, and `mnemo_recent_activity`. Report: docs/audits/entropy-audit-2026-08-22.md.'
+    context: |-
+      Entropy-audit ENT-009 (P3). Status: observed fact. a session whose first meta-bearing line is >1 MiB (inline image in the first user message) yields empty cwd/repo for that session. Offset of ingest is not affected; this is classification, not data loss. Same class of bug T104 closed on the write path. Remediation: reuse the `ReadBytes` helper already used by `parseFile`. Blast: `session_meta.repo` / topic used by filters, vault paths, and `mnemo_recent_activity`. Report: docs/audits/entropy-audit-2026-08-22.md.
+
+      Achieved 2026-11-25: TestExtractMetaFromFileReadsPastScannerCap passes. extractMetaFromFile reads with bufio.Reader.ReadBytes, the same way ingest does after T104, so a JSONL line over 1 MiB still yields cwd, branch, and topic. The backfill calls that function. Undo check: the test fails with empty cwd, branch, and topic while the scanner cap is in place.
     tags:
     - entropy-audit
     - ent-009
     - p3
     origin: entropy-audit 2026-08-22
     discovered: 2026-08-22
+    achieved: 2026-11-25
   T149:
     name: Cursor Agent sessions are indexed and resumable the same way Claude and Grok ones are
     status: achieved

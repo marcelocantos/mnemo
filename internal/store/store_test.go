@@ -643,6 +643,22 @@ func TestAdHocQueryCapsResultsAtOneHundred(t *testing.T) {
 	}
 }
 
+func TestExtractMetaFromFileReadsPastScannerCap(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session.jsonl")
+	// Bigger than bufio.Scanner's 1 MiB token cap, which T104 removed
+	// from ingest and extractMetaFromFile still had (🎯T148.9).
+	pad := strings.Repeat("y", 1<<20)
+	line := `{"type":"user","cwd":"/work/github.com/acme/widget","gitBranch":"feature","message":{"content":"please remember ` + pad + ` the topic"}}` + "\n"
+	if err := os.WriteFile(path, []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cwd, branch, topic := extractMetaFromFile(path)
+	if cwd != "/work/github.com/acme/widget" || branch != "feature" || !strings.Contains(topic, "please remember") {
+		t.Fatalf("oversized line was dropped: cwd=%q branch=%q topic=%q", cwd, branch, topic)
+	}
+}
+
 func TestAdHocQueryUnderCapIsNotTruncated(t *testing.T) {
 	s := newTestStore(t, t.TempDir())
 	for _, n := range []int{3, 100} {

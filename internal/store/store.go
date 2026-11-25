@@ -8,6 +8,7 @@ package store
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"database/sql"
 	_ "embed"
@@ -7495,39 +7496,43 @@ func extractMetaFromFile(path string) (cwd, branch, topic string) {
 	}
 	defer f.Close()
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 1<<20), 1<<20)
-
-	for scanner.Scan() {
-		var entry jsonlEntry
-		if json.Unmarshal(scanner.Bytes(), &entry) != nil {
-			continue
-		}
-		if entry.Cwd != "" && cwd == "" {
-			cwd = entry.Cwd
-		}
-		if entry.GitBranch != "" && branch == "" {
-			branch = entry.GitBranch
-		}
-
-		// Extract topic from first substantive user text message.
-		if topic == "" && entry.Type == "user" {
-			for _, b := range extractBlocks(entry.Message) {
-				if b.ContentType == "text" && len(b.Text) >= 10 && !isNoise(b.Text) && !isBoilerplate(b.Text) {
-					topic = b.Text
-					if len(topic) > 200 {
-						topic = topic[:197] + "..."
+	// ReadBytes, not bufio.Scanner. Scanner's 1 MiB token cap drops the
+	// line, so a session whose opening record is a large payload loses
+	// cwd, branch, and topic. Ingest already reads this way (🎯T104,
+	// 🎯T148.9).
+	reader := bufio.NewReader(f)
+	for {
+		raw, readErr := reader.ReadBytes('\n')
+		if len(raw) > 0 {
+			raw = bytes.TrimRight(raw, "\r\n")
+			var entry jsonlEntry
+			if json.Unmarshal(raw, &entry) == nil {
+				if entry.Cwd != "" && cwd == "" {
+					cwd = entry.Cwd
+				}
+				if entry.GitBranch != "" && branch == "" {
+					branch = entry.GitBranch
+				}
+				if topic == "" && entry.Type == "user" {
+					for _, b := range extractBlocks(entry.Message) {
+						if b.ContentType == "text" && len(b.Text) >= 10 && !isNoise(b.Text) && !isBoilerplate(b.Text) {
+							topic = b.Text
+							if len(topic) > 200 {
+								topic = topic[:197] + "..."
+							}
+							break
+						}
 					}
-					break
 				}
 			}
 		}
-
 		if cwd != "" && branch != "" && topic != "" {
 			return
 		}
+		if readErr != nil {
+			return
+		}
 	}
-	return
 }
 
 // repoPattern extracts org/repo from paths like /Users/.../github.com/org/repo/...
