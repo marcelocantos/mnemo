@@ -150,6 +150,16 @@ fails on any drift in either direction.
 
 ## Code Structure
 
+Transcript exclusions are separate from vault ignores. Configure ordered
+gitignore-style patterns in `transcript_exclusions`, for example
+`["~/think/knowledge/youtube/*", "!~/think/knowledge/youtube/keep"]`.
+Patterns match a transcript path or session cwd; `*` stays within a path
+component, `**` crosses components, and a trailing slash means the whole
+tree. The last matching rule wins. Cwd rules also match Claude's encoded
+project-directory spelling; that encoding is lossy, so prefer a raw-cwd
+re-inclusion when a hyphenated name collides. The matcher reads current
+config for each new ingest attempt. It does not exclude synopsis Markdown.
+
 ```
 mnemo/
 ├── main.go                 # Entry point: HTTP MCP daemon

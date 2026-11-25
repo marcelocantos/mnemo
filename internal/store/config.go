@@ -36,6 +36,10 @@ type Config struct {
 	// skipped at ingest/watch time rather than failing.
 	ExtraProjectDirs []string `json:"extra_project_dirs,omitempty"`
 
+	// TranscriptExclusions are ordered gitignore-style globs matched against
+	// transcript paths or session cwds. They do not exclude document artifacts.
+	TranscriptExclusions []string `json:"transcript_exclusions,omitempty"`
+
 	// SynthesisRoots are filesystem roots walked by the synthesis-doc
 	// indexer (🎯T34) to index analysis/research/design/planning docs
 	// under docs/{papers,design,analysis,plans}/ plus docs/audit-log.md

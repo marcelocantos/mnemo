@@ -123,6 +123,12 @@ var configDocs = map[string]configFieldDoc{
 			"Python dependencies from PyPI and download ~340 MB of model weights " +
 			"from HuggingFace on first use.",
 	},
+	"transcript_exclusions": {
+		summary: "Ordered gitignore-style transcript-path or cwd exclusion globs.",
+		detail: "Supports *, **, ?, character classes, # comments and ! re-inclusion; last matching rule wins. " +
+			"Use absolute paths or ~/...; a trailing slash excludes a directory tree. Claude's encoded project directories also match cwd rules. " +
+			"Read on each ingest attempt, without restart. Document artifacts are unaffected.",
+	},
 	"image_description": {
 		summary: "Claude image description control.",
 		detail: "disabled: true stops new backfill and per-image calls without a restart. " +

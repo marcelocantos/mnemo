@@ -22,6 +22,15 @@ func TestTodoIndexRetired(t *testing.T) {
 	}
 }
 
+func TestTranscriptExclusionsHaveAConfigKey(t *testing.T) {
+	for _, key := range ConfigKeys() {
+		if key == "transcript_exclusions" {
+			return
+		}
+	}
+	t.Fatal("transcript_exclusions is not accepted by the configuration schema")
+}
+
 // TestConfigDocsCoverEveryKey is the anti-drift ratchet for 🎯T156.
 //
 // Configuration is file-only, so `mnemo --help-config` is the whole
