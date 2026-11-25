@@ -2707,7 +2707,16 @@ targets:
       Quarantine is load-bearing — default output must be a disposable directory (e.g. under /tmp or ~/.mnemo/replay/<run-id>), never the session cwd.
 
       Parent acceptance is the product contract; children own design, engine, adapters, selectors, surface, and oracles.
+
+      Independent review 2026-11-25: restore umbrella dependencies required by ledger validation. Replay policy and implementation remain open; no achievement claimed.
     depends_on:
+    - T150.1
+    - T150.2
+    - T150.3
+    - T150.4
+    - T150.5
+    - T150.6
+    - T150.7
     - T150.8
     - T150.9
     - T150.10
