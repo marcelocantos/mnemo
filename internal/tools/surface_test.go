@@ -5,10 +5,33 @@ package tools
 
 import (
 	"encoding/json"
+	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
 )
+
+func TestReadmeToolLedger(t *testing.T) {
+	body, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := map[string]bool{}
+	for _, match := range regexp.MustCompile("(?m)^\\| `(mnemo_[a-z_]+)`").FindAllSubmatch(body, -1) {
+		listed[string(match[1])] = true
+	}
+	for name := range toolConsumers {
+		if !listed[name] {
+			t.Errorf("README tool table omits %s", name)
+		}
+	}
+	for name := range listed {
+		if _, ok := toolConsumers[name]; !ok {
+			t.Errorf("README advertises removed tool %s", name)
+		}
+	}
+}
 
 // registeredToolNames returns what Tools() actually registers.
 func registeredToolNames(t *testing.T) map[string]bool {

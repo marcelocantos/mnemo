@@ -268,6 +268,9 @@ clients (Claude/Grok/Codex MCP, browser, Mnemo.app)
 
 ### ENT-003: Published tool-count and tool lists disagree with the ledger
 
+- **Closed 2026-11-25:** README tool tables match `toolConsumers` in
+  both directions, enforced by `TestReadmeToolLedger`; the missing hours
+  row and agent-guide session browsing bullets have been added.
 - **Priority:** P2
 - **Dimensions:** Documentation / governance; Redundancy / sources of truth
 - **Status:** observed fact
