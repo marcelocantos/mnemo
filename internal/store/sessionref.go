@@ -5,6 +5,7 @@ package store
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -157,6 +158,10 @@ func isNoSessionMatch(err error) bool {
 	return err != nil && strings.Contains(err.Error(), errNoSessionMatch.Error())
 }
 
+// codexResumeID is the whole-string form of the UUID `codex resume`
+// accepts. codexSessionID stores that UUID, not the rollout filename.
+var codexResumeID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
 const sessionRefCols = `sm.session_id, COALESCE(sm.repo,''), COALESCE(sm.cwd,''),
 	COALESCE(sm.source,'claude'), COALESCE(ss.last_msg,''), COALESCE(sm.topic,'')`
 
@@ -295,6 +300,22 @@ func (r SessionRef) ResumeCommand() (string, error) {
 		// --restore is deliberately not used: it continues unfinished
 		// work instead of reopening the conversation.
 		return "omp --resume " + r.SessionID, nil
+	case "codex", "chatgpt":
+		// `codex resume [SESSION_ID]` from `codex resume --help` on
+		// codex-cli 0.167.1 (2026-11-25): "Session id (UUID) or session
+		// name. UUIDs take precedence if it parses." The shipping binary
+		// is still `codex`; `chatgpt` is not installed. Both the
+		// historical source tag and a chatgpt tag use that command.
+		// mnemo stores the UUID extracted from the rollout filename
+		// (codexSessionID), which is the id the CLI accepts. A non-UUID
+		// would be taken as a session name and could open a different
+		// conversation, so it is refused.
+		if !codexResumeID.MatchString(r.SessionID) {
+			return "", fmt.Errorf(
+				"codex resume (codex-cli 0.167.1) takes a session UUID, and %q is not one",
+				r.SessionID)
+		}
+		return "codex resume " + r.SessionID, nil
 	default:
 		return "", fmt.Errorf(
 			"no known resume command for %s sessions — mnemo can reopen Claude Code sessions today; "+

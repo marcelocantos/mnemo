@@ -86,3 +86,26 @@ func TestOpenRefusesSourceWithNoResumeCommand(t *testing.T) {
 		t.Errorf("error should name the source it cannot resume: %v", err)
 	}
 }
+
+// A UUID Codex session whose resume binary is not installed must say so
+// and must not open a terminal. commandLookPath is stubbed so this does
+// not depend on the machine and does not spawn codex.
+func TestOpenNamesMissingResumeBinary(t *testing.T) {
+	orig := commandLookPath
+	commandLookPath = func(string) (string, error) { return "", errors.New("not found") }
+	t.Cleanup(func() { commandLookPath = orig })
+
+	_, err := Open(context.Background(),
+		fakeBackend{hit: store.SessionRef{
+			SessionID: "019ee369-54e2-7203-afce-ddde7bfe1723",
+			CWD:       t.TempDir(),
+			Source:    "codex",
+		}}, "019ee369")
+	var ue *UserError
+	if !errors.As(err, &ue) {
+		t.Fatalf("want UserError, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "not on PATH") || !strings.Contains(err.Error(), "codex") {
+		t.Fatalf("error should name the missing binary, got: %v", err)
+	}
+}

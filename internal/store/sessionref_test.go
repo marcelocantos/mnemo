@@ -301,12 +301,29 @@ func TestResumeCommandIsSourceAware(t *testing.T) {
 		t.Errorf("resume must reopen the session, not continue unfinished work: %q", ompCmd)
 	}
 
-	// Codex/ChatGPT has no verified terminal resume (🎯T128) — the indexed
-	// sessions look like Desktop/IDE conversations, not CLI ones. Refusing
-	// by name beats inventing a command that runs and does something else.
+	// A non-UUID is not passed through. `codex resume` (codex-cli 0.167.1)
+	// treats a non-UUID as a session name, which would open a different
+	// conversation. 🎯T128.
 	if _, err := (SessionRef{SessionID: "abc", Source: "codex"}).ResumeCommand(); err == nil {
-		t.Error("codex has no verified resume command; it must refuse rather than guess")
+		t.Error("a non-UUID codex id must be refused rather than resumed as a name")
 	} else if !strings.Contains(err.Error(), "codex") {
 		t.Errorf("refusal should name the source, got: %v", err)
+	}
+}
+
+// TestCodexResumeUsesVerifiedCLI: `codex resume --help` on codex-cli
+// 0.167.1 says `codex resume [SESSION_ID]` and "UUIDs take precedence if
+// it parses". The binary is still named codex; a chatgpt source tag uses
+// the same command.
+func TestCodexResumeUsesVerifiedCLI(t *testing.T) {
+	const id = "019ee369-54e2-7203-afce-ddde7bfe1723"
+	for _, source := range []string{"codex", "chatgpt"} {
+		cmd, err := (SessionRef{SessionID: id, Source: source}).ResumeCommand()
+		if err != nil {
+			t.Fatalf("source %s: %v", source, err)
+		}
+		if cmd != "codex resume "+id {
+			t.Errorf("source %s resume = %q, want `codex resume %s`", source, cmd, id)
+		}
 	}
 }
