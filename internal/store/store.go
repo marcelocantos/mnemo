@@ -221,6 +221,9 @@ type Store struct {
 	liveMu        sync.Mutex
 	liveCache     map[string]int // sessionID → PID
 	liveCacheTime time.Time
+	// Transcript cwd facts retained even when a file is intentionally not
+	// indexed, so diagnostics do not count that file as owed. Guarded by mu.
+	transcriptCwds map[string]string
 
 	// notCheckout memoises repo roots the commits stream has established
 	// are not git checkouts, so it stops re-shelling `git` at them every
@@ -4654,6 +4657,22 @@ func (s *Store) runWriter(parsedCh <-chan parsedFile, totalFiles int) error {
 // an offset past that line. A failed cursor write is returned for the
 // same reason.
 func (s *Store) writeParsedFile(ws *writerState, pf parsedFile) error {
+	matcher, err := loadTranscriptExclusions()
+	if err != nil {
+		return fmt.Errorf("read transcript exclusions: %w", err)
+	}
+	if len(matcher.rules) > 0 {
+		cwd := pf.cwd
+		if cwd == "" {
+			if err := ws.tx.QueryRow(`SELECT COALESCE(cwd, '') FROM session_meta WHERE session_id = ?`, pf.sessionID).Scan(&cwd); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("read transcript cwd: %w", err)
+			}
+		}
+		cwd = s.noteTranscriptCWD(pf.path, cwd)
+		if matcher.Match(pf.path, cwd) {
+			return nil
+		}
+	}
 	if pf.snapshot != nil && !pf.restarted {
 		if err := s.checkJSONLResume(pf.path, pf.snapshot); err != nil {
 			return err
@@ -7720,6 +7739,17 @@ func (s *Store) ingestFile(path string) error {
 // ingestClaudeOnce reads one Claude transcript. A retry passes its known
 // source status to restart from zero, retaining already indexed records.
 func (s *Store) ingestClaudeOnce(path, statusClass string) error {
+	matcher, matchErr := loadTranscriptExclusions()
+	if matchErr != nil {
+		return fmt.Errorf("read transcript exclusions: %w", matchErr)
+	}
+	if len(matcher.rules) > 0 {
+		cwd, _, _ := extractMetaFromFile(path)
+		cwd = s.noteTranscriptCWD(path, cwd)
+		if matcher.Match(path, cwd) {
+			return nil
+		}
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

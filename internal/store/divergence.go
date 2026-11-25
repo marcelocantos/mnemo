@@ -114,6 +114,10 @@ func (s *Store) compactionDivergence() StreamDivergence {
 // The offsets map is guarded by s.mu; we snapshot it under
 // that lock and then walk the filesystem lock-free.
 func (s *Store) transcriptIndexDivergence() StreamDivergence {
+	matcher, err := loadTranscriptExclusions()
+	if err != nil {
+		return StreamDivergence{Stream: "transcript_index", Known: false, Note: "read transcript exclusions: " + err.Error()}
+	}
 	s.mu.Lock()
 	offsets := make(map[string]int64, len(s.offsets))
 	for k, v := range s.offsets {
@@ -130,6 +134,9 @@ func (s *Store) transcriptIndexDivergence() StreamDivergence {
 		}
 		_ = walkTranscriptRoot(dir, func(path string, info os.FileInfo, err error) error {
 			if err != nil || info.IsDir() || !strings.HasSuffix(path, ".jsonl") {
+				return nil
+			}
+			if matcher.Match(path, s.noteTranscriptCWD(path, "")) {
 				return nil
 			}
 			if behind := info.Size() - offsets[path]; behind > 0 {

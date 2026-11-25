@@ -138,3 +138,55 @@ func TestImageDescriptionDisabledIsDeliberate(t *testing.T) {
 		}
 	}
 }
+
+func TestTranscriptExclusionsApplyToLiveIngest(t *testing.T) {
+	home := t.TempDir()
+	project := filepath.Join(home, ".claude", "projects", "fixture")
+	configDir := filepath.Join(home, ".mnemo")
+	for _, dir := range []string{project, configDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(id, cwd string) {
+		t.Helper()
+		line := fmt.Sprintf(`{"type":"user","uuid":%q,"cwd":%q,"gitBranch":"master","timestamp":"2026-11-01T10:00:00Z","message":{"content":"transcript exclusion contract"}}`+"\n", id, cwd)
+		if err := os.WriteFile(filepath.Join(project, id+".jsonl"), []byte(line), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte(`{"summariser":{"disabled":true},"image_description":{"disabled":true}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	write("included", "/work/ordinary")
+	d := Start(t, Options{Home: home, Env: []string{"HOME=" + home}})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	// Wait for the actual watch backend before creating a new transcript.
+	awaitStatus := func(ready func(string) bool) {
+		t.Helper()
+		tick := time.NewTicker(100 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			out, err := d.Call(ctx, "mnemo_status", map[string]any{"max_sessions": float64(1)})
+			if err == nil && ready(out) {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("status did not converge: %s, err %v", out, err)
+			case <-tick.C:
+			}
+		}
+	}
+	awaitStatus(func(s string) bool { return strings.Contains(s, `"running": true`) })
+	if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte(`{"summariser":{"disabled":true},"image_description":{"disabled":true},"transcript_exclusions":["/work/excluded"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	write("excluded", "/work/excluded")
+	awaitStatus(func(s string) bool { return strings.Contains(s, `"excluded_files": 1`) })
+	out, err := d.Call(ctx, "mnemo_query", map[string]any{"query": `SELECT COUNT(*) AS n FROM session_meta WHERE session_id = 'excluded'`})
+	if err != nil || strings.TrimSpace(out) != "n: 0" {
+		t.Fatalf("excluded session entered the index: %s, err %v", out, err)
+	}
+}
