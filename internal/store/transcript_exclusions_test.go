@@ -49,4 +49,13 @@ func TestTranscriptExclusionMatcherReloads(t *testing.T) {
 	if configure(nil).Match(path, cwd) {
 		t.Fatal("removing the rule did not take effect without a restart")
 	}
+	if !configure([]string{"~/think/knowledge/youtube/"}).Match("", cwd) {
+		t.Fatal("directory-tree exclusion did not include a descendant")
+	}
+	if err := os.WriteFile(filepath.Join(home, ".mnemo", "config.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadTranscriptExclusions(); err == nil {
+		t.Fatal("an unreadable exclusion config was silently treated as an empty list")
+	}
 }

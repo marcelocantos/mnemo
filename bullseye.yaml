@@ -4003,18 +4003,21 @@ targets:
     discovered: 2026-09-13
   T182.1:
     name: Transcript exclusion config and matcher exist
-    status: identified
+    status: achieved
     value: 0.0
     cost: 0.0
+    attestation: TestTranscriptExclusionsHaveAConfigKey failed first because the key was absent. Config accepts an ordered list of gitignore-style path/cwd globs. TestTranscriptExclusionMatcherReloads passes raw cwd, encoded Claude project paths, unrelated work, ordered negation, directory descendants, config removal and invalid-config error propagation without restart. A mutation disabling matching fails with cwd rule did not match. The config documentation ratchet passes. Ingest enforcement is the dependent T182.2.
     acceptance:
     - ~/.mnemo/config.json accepts a transcript_exclusions list of cwd globs and/or transcript-path globs.
     - The matcher is the same shape the vault ignore uses in spirit (gitignore-style) but is a distinct config key, not .mnemoignore.
     - Hot-reload works; a config change does not require a daemon restart to start excluding newly seen sessions.
+    context: 'Achieved 2026-11-25: TestTranscriptExclusionsHaveAConfigKey failed first because the key was absent. Config accepts an ordered list of gitignore-style path/cwd globs. TestTranscriptExclusionMatcherReloads passes raw cwd, encoded Claude project paths, unrelated work, ordered negation, directory descendants, config removal and invalid-config error propagation without restart. A mutation disabling matching fails with cwd rule did not match. The config documentation ratchet passes. Ingest enforcement is the dependent T182.2.'
     tags:
     - ingest
     - config
     origin: subdivide(🎯T182)
     discovered: 2026-09-13
+    achieved: 2026-11-25
   T182.2:
     name: New excluded transcripts are not ingested
     status: identified
