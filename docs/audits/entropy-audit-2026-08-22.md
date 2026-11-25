@@ -460,6 +460,10 @@ clients (Claude/Grok/Codex MCP, browser, Mnemo.app)
 
 ### ENT-008: Query-template and `WhoRan` APIs survived the tool deletion
 
+- **Closed 2026-11-25:** Unused query-template and command-history APIs,
+  their interface requirements and fake methods are removed. Historical
+  tables remain queryable. `TestRetiredQueryAPIsAbsent` prevents revival;
+  its method-name strings are the only remaining Go references.
 - **Priority:** P3
 - **Dimensions:** Local code quality; Change amplification
 - **Status:** observed fact

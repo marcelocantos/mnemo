@@ -959,17 +959,6 @@ type WhatsupResult struct {
 	System     SystemMetrics            `json:"system"`
 }
 
-// QueryTemplate is a named, parameterised query template stored in the database.
-type QueryTemplate struct {
-	ID          int      `json:"id"`
-	Name        string   `json:"name"`
-	Description string   `json:"description,omitempty"`
-	QueryText   string   `json:"query_text"`
-	ParamNames  []string `json:"param_names"`
-	CreatedAt   string   `json:"created_at"`
-	UpdatedAt   string   `json:"updated_at"`
-}
-
 // UsageResult holds aggregated token usage with totals.
 type UsageResult struct {
 	Days       int         `json:"days,omitempty"`
@@ -3293,57 +3282,6 @@ func (s *Store) queryPlans(q string, args ...any) ([]PlanInfo, error) {
 			continue
 		}
 		results = append(results, p)
-	}
-	return results, nil
-}
-
-// WhoRanResult holds a single result from a WhoRan query.
-type WhoRanResult struct {
-	SessionID string `json:"session_id"`
-	Repo      string `json:"repo"`
-	Command   string `json:"command"`
-	Timestamp string `json:"timestamp"`
-}
-
-// WhoRan returns sessions and timestamps for Bash tool_use entries matching pattern.
-func (s *Store) WhoRan(pattern string, days int, repoFilter string, limit int) ([]WhoRanResult, error) {
-
-	if days <= 0 {
-		days = 30
-	}
-	if limit <= 0 {
-		limit = 20
-	}
-
-	q := `SELECT m.session_id, COALESCE(sm.repo, ''), m.tool_command, m.timestamp
-		FROM messages m
-		LEFT JOIN session_meta sm ON sm.session_id = m.session_id
-		WHERE m.content_type = 'tool_use'
-		  AND m.tool_name = 'Bash'
-		  AND m.tool_command LIKE ?
-		  AND m.timestamp >= datetime('now', ? || ' days')`
-	args := []any{"%" + pattern + "%", fmt.Sprintf("-%d", days)}
-
-	if repoFilter != "" {
-		q += ` AND sm.repo LIKE ?`
-		args = append(args, "%"+repoFilter+"%")
-	}
-	q += ` ORDER BY m.timestamp DESC LIMIT ?`
-	args = append(args, limit)
-
-	rows, err := s.readDB.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var results []WhoRanResult
-	for rows.Next() {
-		var r WhoRanResult
-		if err := rows.Scan(&r.SessionID, &r.Repo, &r.Command, &r.Timestamp); err != nil {
-			continue
-		}
-		results = append(results, r)
 	}
 	return results, nil
 }
@@ -7311,7 +7249,6 @@ func IsQueryTruncated(err error) bool {
 //   - GET /api/context clamps its own LIMIT to QueryRowCap, so the cap cannot hide a row.
 //   - GET /api/active is one row per live session; 100 is the declared bound, and a hit is logged while the rows are kept.
 //   - GET /api/dbstats groups cost by model and sets cost_truncated when the cap hits.
-//   - EvaluateTemplate returns this error with the capped rows.
 func (s *Store) Query(query string, args ...any) ([]map[string]any, error) {
 	execSQL, err := sqldeep.Transpile(strings.TrimSpace(query))
 	if err != nil {
@@ -8521,90 +8458,6 @@ func (s *Store) sessionChainLink(sessionID string) (ChainLink, error) {
 		WHERE ss.session_id = ?`, sessionID,
 	).Scan(&link.Project, &link.FirstMsg, &link.LastMsg, &link.Topic, &link.Repo)
 	return link, nil
-}
-
-// DefineTemplate upserts a named query template.
-func (s *Store) DefineTemplate(name, description, queryText string, paramNames []string) error {
-	if paramNames == nil {
-		paramNames = []string{}
-	}
-	paramJSON, err := json.Marshal(paramNames)
-	if err != nil {
-		return fmt.Errorf("marshal param_names: %w", err)
-	}
-
-	_, err = s.writeDB.Exec(`
-		INSERT INTO query_templates (name, description, query_text, param_names, updated_at)
-		VALUES (?, ?, ?, ?, datetime('now'))
-		ON CONFLICT(name) DO UPDATE SET
-			description = excluded.description,
-			query_text = excluded.query_text,
-			param_names = excluded.param_names,
-			updated_at = datetime('now')
-	`, name, description, queryText, string(paramJSON))
-	return err
-}
-
-// EvaluateTemplate looks up a template by name, substitutes parameters, and executes it.
-func (s *Store) EvaluateTemplate(name string, params map[string]string) ([]map[string]any, error) {
-	var paramNamesJSON, queryText string
-	err := s.readDB.QueryRow(
-		`SELECT query_text, param_names FROM query_templates WHERE name = ?`, name,
-	).Scan(&queryText, &paramNamesJSON)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("template %q not found", name)
-		}
-		return nil, err
-	}
-
-	var paramNames []string
-	if err := json.Unmarshal([]byte(paramNamesJSON), &paramNames); err != nil {
-		return nil, fmt.Errorf("parse param_names: %w", err)
-	}
-
-	// Validate all required params are provided.
-	for _, p := range paramNames {
-		if _, ok := params[p]; !ok {
-			return nil, fmt.Errorf("missing parameter %q", p)
-		}
-	}
-
-	// Substitute {{param}} placeholders.
-	q := queryText
-	for k, v := range params {
-		q = strings.ReplaceAll(q, "{{"+k+"}}", v)
-	}
-
-	return s.Query(q)
-}
-
-// ListTemplates returns all stored query templates.
-func (s *Store) ListTemplates() ([]QueryTemplate, error) {
-
-	rows, err := s.readDB.Query(`
-		SELECT id, name, COALESCE(description, ''), query_text, param_names, created_at, updated_at
-		FROM query_templates
-		ORDER BY name
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var templates []QueryTemplate
-	for rows.Next() {
-		var t QueryTemplate
-		var paramNamesJSON string
-		if err := rows.Scan(&t.ID, &t.Name, &t.Description, &t.QueryText, &paramNamesJSON, &t.CreatedAt, &t.UpdatedAt); err != nil {
-			continue
-		}
-		if err := json.Unmarshal([]byte(paramNamesJSON), &t.ParamNames); err != nil {
-			t.ParamNames = []string{}
-		}
-		templates = append(templates, t)
-	}
-	return templates, nil
 }
 
 // GitHubActivityResult holds a single PR or issue record for MCP tool output.

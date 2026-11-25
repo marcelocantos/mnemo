@@ -9,12 +9,21 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 )
+
+func TestRetiredQueryAPIsAbsent(t *testing.T) {
+	for _, name := range []string{"WhoRan", "DefineTemplate", "EvaluateTemplate", "ListTemplates"} {
+		if _, exists := reflect.TypeOf((*Store)(nil)).MethodByName(name); exists {
+			t.Errorf("removed tool API %s remains exported", name)
+		}
+	}
+}
 
 // writeJSONL writes transcript entries as a JSONL file and returns the path.
 func writeJSONL(t *testing.T, dir, project, sessionID string, entries []map[string]any) string {

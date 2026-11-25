@@ -2445,20 +2445,25 @@ targets:
     discovered: 2026-08-22
   T148.8:
     name: Query-template and `WhoRan` APIs survived the tool deletion
-    status: identified
+    status: achieved
     value: 0.0
     cost: 0.0
+    attestation: TestRetiredQueryAPIsAbsent failed first for WhoRan, DefineTemplate, EvaluateTemplate and ListTemplates. Removed those unused exported methods/types and template interface requirements, retaining the historical tables. Removed stale mnemo_define advice. Targeted store query, tool surface and api compile tests pass. Sawmill found no callers; repository search found only dead definitions and removed fake stubs. Remaining Go name references are the absence ratchet test, not product API. ENT-008 closed.
     acceptance:
     - '`rg WhoRan` / `DefineTemplate` confined to'
     - '`store.go` historical comments or gone.'
     - 'ENT-008 in docs/audits/entropy-audit-2026-08-22.md is closed: the evidence cited there no longer reproduces on the shipped path'
-    context: 'Entropy-audit ENT-008 (P3). Status: observed fact. Dead methods still force fake updates and suggest that `mnemo_define` / `mnemo_who_ran` still exist (they do not; STABILITY.md lists them as removed). Remediation: unexport or delete the Go methods; keep tables. Remove `WhoRan` from `fakeBackend`. Blast: test fakes; grepping developers. Report: docs/audits/entropy-audit-2026-08-22.md.'
+    context: |-
+      Entropy-audit ENT-008 (P3). Status: observed fact. Dead methods still force fake updates and suggest that `mnemo_define` / `mnemo_who_ran` still exist (they do not; STABILITY.md lists them as removed). Remediation: unexport or delete the Go methods; keep tables. Remove `WhoRan` from `fakeBackend`. Blast: test fakes; grepping developers. Report: docs/audits/entropy-audit-2026-08-22.md.
+
+      Achieved 2026-11-25: TestRetiredQueryAPIsAbsent failed first for WhoRan, DefineTemplate, EvaluateTemplate and ListTemplates. Removed those unused exported methods/types and template interface requirements, retaining the historical tables. Removed stale mnemo_define advice. Targeted store query, tool surface and api compile tests pass. Sawmill found no callers; repository search found only dead definitions and removed fake stubs. Remaining Go name references are the absence ratchet test, not product API. ENT-008 closed.
     tags:
     - entropy-audit
     - ent-008
     - p3
     origin: entropy-audit 2026-08-22
     discovered: 2026-08-22
+    achieved: 2026-11-25
   T148.9:
     name: '`extractMetaFromFile` still uses the 1 MiB `bufio.Scanner` that T104 removed from ingest'
     status: achieved

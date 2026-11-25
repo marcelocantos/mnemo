@@ -291,7 +291,7 @@ Session types (derived from project path): interactive, subagent, worktree, ephe
 is_noise = 1 for interrupts, compaction summaries, tool-loaded markers, slash command markup.
 Results are capped at 100 rows. A result that hit the cap is not complete: it ends with a line starting [truncated]. Page by re-running with LIMIT 100 OFFSET N, where N is the number of data rows already returned, added to any OFFSET the query already has. A result under the cap has no [truncated] line.
 
-Tip: If you find yourself running the same complex query pattern repeatedly, save it as a template with mnemo_define for reuse.`),
+Reuse complex queries in your own scripts; mnemo_query executes each supplied query directly.`),
 			mcp.WithBoolean("describe", mcp.Description("Return the database schema catalogue instead of running a query; generated from the live database.")),
 			mcp.WithString("query",
 				mcp.Description("SQL SELECT/WITH query, or sqldeep nested syntax (FROM ... SELECT { ... })")),
