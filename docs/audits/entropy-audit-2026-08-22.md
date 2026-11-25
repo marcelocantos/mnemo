@@ -546,6 +546,11 @@ clients (Claude/Grok/Codex MCP, browser, Mnemo.app)
 
 ### ENT-011: Plugin in-process host evaluates operator JS in-process
 
+- **Closed 2026-11-25:** `TestInProcessHasNoFilesystemCapability`
+  drives the actual host and proxy: `os.Open` of a private sentinel path
+  is a ReferenceError. Injecting such a host function makes the test fail.
+  This proves the current capability boundary, not OS process isolation;
+  adding host capabilities remains a deliberate contract change.
 - **Priority:** P3
 - **Dimensions:** Security / dependencies
 - **Status:** inference

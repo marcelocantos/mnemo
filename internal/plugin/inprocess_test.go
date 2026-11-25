@@ -9,10 +9,37 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/marcelocantos/mnemo/internal/store"
 )
+
+func TestInProcessHasNoFilesystemCapability(t *testing.T) {
+	dir := t.TempDir()
+	database := filepath.Join(dir, "mnemo.db")
+	if err := os.WriteFile(database, []byte("private database sentinel"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(dir, "probe.js")
+	src := strings.Replace(sampleJSPlugin, `return { status: 404, body: "not found" };`, `
+  try { return {status:200, body:String(os.Open(params.database))}; }
+  catch (err) { return {status:200, body:err.name}; }`, 1)
+	if err := os.WriteFile(script, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(t.TempDir(), nil, testLogger())
+	t.Cleanup(m.Close)
+	m.Reconcile(context.Background(), []store.PluginEntry{{
+		Name: "probe", Enabled: true, Transport: store.PluginTransportInProcess,
+		Script: script, Params: map[string]any{"database": database},
+	}})
+	rr := httptest.NewRecorder()
+	ProxyHandler(m).ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/plugins/probe/probe", nil))
+	if rr.Code != http.StatusOK || rr.Body.String() != "ReferenceError" {
+		t.Fatalf("script reached a filesystem capability: status=%d body=%q", rr.Code, rr.Body.String())
+	}
+}
 
 const sampleJSPlugin = `
 function handle(req) {

@@ -2294,20 +2294,25 @@ targets:
     discovered: 2026-08-22
   T148.11:
     name: Plugin in-process host evaluates operator JS in-process
-    status: identified
+    status: achieved
     value: 0.0
     cost: 0.0
+    attestation: TestInProcessHasNoFilesystemCapability drives the actual plugin host and HTTP proxy, attempting os.Open on a private sentinel path; it passes with ReferenceError. Mutation injecting an os.Open host capability fails with the sentinel content in the response, then source is restored byte-for-byte. go test -p=2 -tags sqlite_fts5 -run TestInProcess ./internal/plugin passes. No product capability changed; the test locks the existing JS boundary, not OS process isolation. ENT-011 closed with that scope.
     acceptance:
     - a test that the VM cannot `os.Open` the DB
     - path unless a host func is added.
     - 'ENT-011 in docs/audits/entropy-audit-2026-08-22.md is closed: the evidence cited there no longer reproduces on the shipped path'
-    context: 'Entropy-audit ENT-011 (P3). Status: inference. a malicious or confused plugin script runs in the daemon process. goja is not an OS sandbox. Blast is limited by “operator-configured, localhost” but is still process-equivalent to the daemon’s filesystem and SQLite handles if the VM is given host functions. Remediation: keep the JS host on the documented contract; do not add filesystem/exec host functions without a second process. Treat this as accepted risk unless plugins grow. Blast: the daemon process, the transcript DB. Report: docs/audits/entropy-audit-2026-08-22.md.'
+    context: |-
+      Entropy-audit ENT-011 (P3). Status: inference. a malicious or confused plugin script runs in the daemon process. goja is not an OS sandbox. Blast is limited by “operator-configured, localhost” but is still process-equivalent to the daemon’s filesystem and SQLite handles if the VM is given host functions. Remediation: keep the JS host on the documented contract; do not add filesystem/exec host functions without a second process. Treat this as accepted risk unless plugins grow. Blast: the daemon process, the transcript DB. Report: docs/audits/entropy-audit-2026-08-22.md.
+
+      Achieved 2026-11-25: TestInProcessHasNoFilesystemCapability drives the actual plugin host and HTTP proxy, attempting os.Open on a private sentinel path; it passes with ReferenceError. Mutation injecting an os.Open host capability fails with the sentinel content in the response, then source is restored byte-for-byte. go test -p=2 -tags sqlite_fts5 -run TestInProcess ./internal/plugin passes. No product capability changed; the test locks the existing JS boundary, not OS process isolation. ENT-011 closed with that scope.
     tags:
     - entropy-audit
     - ent-011
     - p3
     origin: entropy-audit 2026-08-22
     discovered: 2026-08-22
+    achieved: 2026-11-25
   T148.12:
     name: '`make bullseye` cleanliness gate is what CI runs'
     status: identified
