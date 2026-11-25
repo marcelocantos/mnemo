@@ -37,9 +37,6 @@ type Backend interface {
 	SearchPlans(query string, repo string, limit int) ([]PlanInfo, error)
 	Permissions(days int, repoFilter string, limit int) (*PermissionsResult, error)
 	SearchCI(query string, repo string, conclusion string, days int, limit int) ([]CIRun, error)
-	DefineTemplate(name, description, queryText string, paramNames []string) error
-	EvaluateTemplate(name string, params map[string]string) ([]map[string]any, error)
-	ListTemplates() ([]QueryTemplate, error)
 	LiveSessions() map[string]int
 	Predecessor(sessionID string) (string, error)
 	Successor(sessionID string) (string, error)
