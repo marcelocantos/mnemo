@@ -289,7 +289,7 @@ File history — which sessions touched a file:
 
 Session types (derived from project path): interactive, subagent, worktree, ephemeral.
 is_noise = 1 for interrupts, compaction summaries, tool-loaded markers, slash command markup.
-Results capped at 100 rows.
+Results are capped at 100 rows. A result that hit the cap is not complete: it ends with a line starting [truncated]. Page by re-running with LIMIT 100 OFFSET N, where N is the number of data rows already returned, added to any OFFSET the query already has. A result under the cap has no [truncated] line.
 
 Tip: If you find yourself running the same complex query pattern repeatedly, save it as a template with mnemo_define for reuse.`),
 			mcp.WithBoolean("describe", mcp.Description("Return the database schema catalogue instead of running a query; generated from the live database.")),
@@ -756,7 +756,8 @@ func (h *callHandler) query(args map[string]any) (string, bool, error) {
 	}
 
 	rows, err := h.mem.Query(query)
-	if err != nil {
+	truncated := store.IsQueryTruncated(err)
+	if err != nil && !truncated {
 		// 🎯T74: timeout is distinct from SQL errors so agents refine
 		// rather than retry the same unbounded statement.
 		if store.IsQueryTimeout(err) {
@@ -774,6 +775,12 @@ func (h *callHandler) query(args map[string]any) (string, bool, error) {
 			fmt.Fprintf(&b, "%s: %v  ", k, v)
 		}
 		b.WriteByte('\n')
+	}
+	if truncated {
+		// The marker is a line of its own, after the data rows, so a
+		// caller that only counts lines of values can still see it (🎯T157).
+		fmt.Fprintf(&b, "[truncated] returned %d rows; the cap is %d. Page with LIMIT %d OFFSET %d, and add %d to any OFFSET already in the query.\n",
+			len(rows), store.QueryRowCap, store.QueryRowCap, len(rows), len(rows))
 	}
 	return b.String(), false, nil
 }

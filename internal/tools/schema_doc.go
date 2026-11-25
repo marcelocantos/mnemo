@@ -62,9 +62,10 @@ var tableNotes = map[string]string{
 
 // schemaCatalogue renders the catalogue from the live database.
 func schemaCatalogue(q func(string, ...any) ([]map[string]any, error)) (string, error) {
-	// Paginated deliberately: Store.Query truncates at 100 rows with a
-	// bare break — no error, no marker — and the live database has ~169
-	// schema objects. A single query would have silently omitted the tail,
+	// Paginated deliberately. Store.Query now marks a result past its
+	// row cap (🎯T157), and the live database has ~169 schema objects.
+	// This loop pages at 50 so it never depends on that marker. A single
+	// query would still have omitted the tail before the marker existed,
 	// and since sqlite_master is in creation order and the views are
 	// declared last, the tail is exactly entries_v / messages_v / docs_v:
 	// the ones this catalogue exists to point agents at. Keying off name

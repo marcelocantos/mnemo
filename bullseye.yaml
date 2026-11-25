@@ -3044,15 +3044,19 @@ targets:
     achieved: 2026-08-30
   T157:
     name: mnemo_query never returns a truncated result that looks complete
-    status: identified
+    status: achieved
     value: 0.0
     cost: 0.0
+    attestation: 'TestAdHocQueryCapsResultsAtOneHundred, TestAdHocQueryUnderCapIsNotTruncated, TestQueryResultMarksTruncation, and TestQueryDescriptionSaysHowToPage pass. A query past 100 rows returns the capped rows and ErrQueryTruncated; mnemo_query prints a [truncated] line and documents OFFSET paging. A result of 100 or fewer has no marker. Undo check: TestAdHocQueryCapsResultsAtOneHundred fails with a nil error when the cap is a bare break.'
     acceptance:
     - A result that hit the row cap is distinguishable from one that did not — the caller sees an explicit marker (a truncated flag, a trailing notice row, or an error), never a silently short list.
     - The cap is documented in mnemo_query's description alongside how to page past it, so an agent writing a query knows the boundary exists before it bites.
     - A test drives a query whose natural result exceeds the cap and asserts the truncation is signalled, and asserts a result under the cap carries no marker.
     - Existing in-tree callers of Store.Query that can legitimately exceed 100 rows are audited and either paginate or declare that 100 is enough for them.
-    context: 'Found while building 🎯T156''s generated schema catalogue. Store.Query accumulates rows and then `if len(results) >= 100 { break }` — a bare break with no error, no marker and nothing in the returned value to say the result was cut. mnemo_query is the agent-facing SQL surface and 🎯T143 deleted eighteen wrapper tools on the argument that mnemo_query already expresses their queries, so this silently truncates the one surface those tools were folded into. The failure is invisible by construction: an agent asking "how many sessions touched this file" or listing schema objects gets 100 rows and no reason to doubt them. It bit this work immediately — the live database has ~169 schema objects and sqlite_master is in creation order, so a single listing query dropped exactly the tail where entries_v / messages_v / docs_v live, which is what the catalogue exists to point agents at. The catalogue now paginates on name to sidestep the cap, but every other caller is still exposed. This is the same class as the 🎯T152 entries_v NULL window and the 🎯T151 docs writer: silently wrong beats loudly broken only for the person who does not have to debug it.'
+    context: |-
+      Found while building 🎯T156's generated schema catalogue. Store.Query accumulates rows and then `if len(results) >= 100 { break }` — a bare break with no error, no marker and nothing in the returned value to say the result was cut. mnemo_query is the agent-facing SQL surface and 🎯T143 deleted eighteen wrapper tools on the argument that mnemo_query already expresses their queries, so this silently truncates the one surface those tools were folded into. The failure is invisible by construction: an agent asking "how many sessions touched this file" or listing schema objects gets 100 rows and no reason to doubt them. It bit this work immediately — the live database has ~169 schema objects and sqlite_master is in creation order, so a single listing query dropped exactly the tail where entries_v / messages_v / docs_v live, which is what the catalogue exists to point agents at. The catalogue now paginates on name to sidestep the cap, but every other caller is still exposed. This is the same class as the 🎯T152 entries_v NULL window and the 🎯T151 docs writer: silently wrong beats loudly broken only for the person who does not have to debug it.
+
+      Achieved 2026-11-25: TestAdHocQueryCapsResultsAtOneHundred, TestAdHocQueryUnderCapIsNotTruncated, TestQueryResultMarksTruncation, and TestQueryDescriptionSaysHowToPage pass. A query past 100 rows returns the capped rows and ErrQueryTruncated; mnemo_query prints a [truncated] line and documents OFFSET paging. A result of 100 or fewer has no marker. Undo check: TestAdHocQueryCapsResultsAtOneHundred fails with a nil error when the cap is a bare break.
     tags:
     - mcp
     - query
@@ -3060,6 +3064,7 @@ targets:
     - silent-failure
     origin: manual
     discovered: 2026-08-30
+    achieved: 2026-11-25
   T158:
     name: An interrupted backup leaves no orphan behind, and retention counts what is actually on disk
     status: achieved

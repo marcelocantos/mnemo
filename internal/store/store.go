@@ -7295,6 +7295,22 @@ func parseLsofOutput(data []byte) map[string]int {
 	return result
 }
 
+// QueryRowCap is the most rows Query returns. A further row is not
+// dropped silently: Query returns ErrQueryTruncated along with the
+// capped rows (🎯T157).
+const QueryRowCap = 100
+
+// ErrQueryTruncated means the query produced a row past QueryRowCap.
+// The returned slice is the first QueryRowCap rows, in the query's
+// order. Callers that treat every error as failure must use
+// IsQueryTruncated and still read the rows.
+var ErrQueryTruncated = errors.New("result truncated at the row cap")
+
+// IsQueryTruncated reports whether err is a row-cap truncation.
+func IsQueryTruncated(err error) bool {
+	return errors.Is(err, ErrQueryTruncated)
+}
+
 // Query runs a read-only SQL query and returns rows as maps. Input is
 // unconditionally passed through sqldeep.Transpile — sqldeep is a strict
 // superset of SQL, so plain SELECT/WITH round-trips unchanged. Read-only
@@ -7306,6 +7322,14 @@ func parseLsofOutput(data []byte) map[string]int {
 // context cancels via the driver's interrupt path so a pathological
 // mnemo_query cannot wedge the shared read pool indefinitely (🎯T74).
 // This is distinct from PRAGMA busy_timeout (lock waits only).
+//
+// Callers and the cap (🎯T157):
+//   - mnemo_query prints the rows and a [truncated] line, and documents OFFSET paging.
+//   - the schema catalogue pages with LIMIT 50, under the cap.
+//   - GET /api/context clamps its own LIMIT to QueryRowCap, so the cap cannot hide a row.
+//   - GET /api/active is one row per live session; 100 is the declared bound, and a hit is logged while the rows are kept.
+//   - GET /api/dbstats groups cost by model and sets cost_truncated when the cap hits.
+//   - EvaluateTemplate returns this error with the capped rows.
 func (s *Store) Query(query string, args ...any) ([]map[string]any, error) {
 	execSQL, err := sqldeep.Transpile(strings.TrimSpace(query))
 	if err != nil {
@@ -7337,9 +7361,16 @@ func (s *Store) Query(query string, args ...any) ([]map[string]any, error) {
 
 	cols, _ := rows.Columns()
 	var results []map[string]any
+	truncated := false
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
 			return nil, mapQueryTimeout(err, ctx, timeout)
+		}
+		// One row past the cap is how truncation is known. Scanning it
+		// would make a full page of exactly QueryRowCap look truncated.
+		if len(results) >= QueryRowCap {
+			truncated = true
+			break
 		}
 		vals := make([]any, len(cols))
 		ptrs := make([]any, len(cols))
@@ -7354,9 +7385,6 @@ func (s *Store) Query(query string, args ...any) ([]map[string]any, error) {
 			row[col] = vals[i]
 		}
 		results = append(results, row)
-		if len(results) >= 100 {
-			break
-		}
 	}
 	// SQLITE_READONLY from PRAGMA query_only fires at sqlite3_step time,
 	// which surfaces as rows.Err() rather than the QueryContext result —
@@ -7364,6 +7392,10 @@ func (s *Store) Query(query string, args ...any) ([]map[string]any, error) {
 	// without an earlier prepare-time error.
 	if err := rows.Err(); err != nil {
 		return nil, mapQueryTimeout(err, ctx, timeout)
+	}
+	if truncated {
+		return results, fmt.Errorf("result truncated at %d rows; page with LIMIT %d OFFSET <rows already read>: %w",
+			QueryRowCap, QueryRowCap, ErrQueryTruncated)
 	}
 	return results, nil
 }
