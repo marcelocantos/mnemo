@@ -24,6 +24,18 @@ type ActivityProvider interface {
 	LastWriteAt() time.Time
 }
 
+// QuietDeadline is how long a nightly attempt waits for Quiescence of
+// inactivity before it takes the snapshot regardless (🎯T223).
+//
+// The wait is a courtesy to ingest, not a correctness condition:
+// VACUUM INTO reads inside one transaction, so the snapshot is
+// consistent however busy the store is. Skipping the night instead
+// lost 24 Nov 2026 to a session whose 15-minute check wrote for 7 s at
+// :06, :21, :36 and :51. Its gaps were 14m53s, so a 15-minute quiet
+// moment never came, and the newest backup aged past MaxAge. A store
+// that is never quiet is still owed its nightly snapshot.
+const QuietDeadline = time.Hour
+
 // Worker is the periodic backup goroutine. Constructed by NewWorker and
 // driven by Run; cancel its context to stop. Concurrency model: a single
 // Run call is in flight at a time; the registry starts one worker per
@@ -43,6 +55,9 @@ type Worker struct {
 	// inside the daily window. Test hook so we can run a fast version
 	// in unit tests; production uses time.Minute.
 	pollInterval time.Duration
+	// quietDeadline is how long an attempt waits for a quiet moment
+	// before snapshotting regardless: QuietDeadline, shortened in tests.
+	quietDeadline time.Duration
 	// lastSuccess is when the most recent successful daily snapshot
 	// started, loaded from StatusFile at startup and updated after each
 	// success. scheduleNext reads it so a window that has already
@@ -106,17 +121,18 @@ func NewWorker(cfg Config) (*Worker, error) {
 		statusDir = cfg.Dir
 	}
 	return &Worker{
-		src:          cfg.SrcPath,
-		dir:          cfg.Dir,
-		statusDir:    statusDir,
-		stagingDir:   cfg.StagingDir,
-		retention:    Retention{Keep: cfg.Keep, KeepManual: cfg.KeepManual}.normalized(),
-		windowStart:  cfg.WindowStart,
-		windowEnd:    cfg.WindowEnd,
-		quiescence:   cfg.Quiescence,
-		activity:     cfg.Activity,
-		rng:          rand.New(rand.NewPCG(seed, seed^0x9E3779B97F4A7C15)),
-		pollInterval: poll,
+		src:           cfg.SrcPath,
+		dir:           cfg.Dir,
+		statusDir:     statusDir,
+		stagingDir:    cfg.StagingDir,
+		retention:     Retention{Keep: cfg.Keep, KeepManual: cfg.KeepManual}.normalized(),
+		windowStart:   cfg.WindowStart,
+		windowEnd:     cfg.WindowEnd,
+		quiescence:    cfg.Quiescence,
+		activity:      cfg.Activity,
+		rng:           rand.New(rand.NewPCG(seed, seed^0x9E3779B97F4A7C15)),
+		pollInterval:  poll,
+		quietDeadline: QuietDeadline,
 	}, nil
 }
 
@@ -127,8 +143,8 @@ func NewWorker(cfg Config) (*Worker, error) {
 //     [WindowStart, WindowEnd) local-time window.
 //  2. Sleep until that time.
 //  3. Wait for ≥Quiescence of inactivity. Poll every PollInterval. If
-//     no quiescent moment is observed by WindowEnd+1h, log warn and
-//     skip the day.
+//     no quiescent moment arrives within QuietDeadline of the attempt
+//     time, log a warning and take the snapshot anyway (🎯T223).
 //  4. Snapshot into dir/Filename(TagDaily, now) and apply retention,
 //     via CreateAndRetain.
 //  5. Loop back to step 1. After a success that is tomorrow's window:
@@ -384,15 +400,16 @@ func (w *Worker) attemptBackup(ctx context.Context) bool {
 			return false
 		}
 	}
-	deadline := time.Now().Add(time.Hour) // bail if not quiescent within an hour past window_end
+	deadline := time.Now().Add(w.quietDeadline)
 	for {
 		if w.isQuiescent() {
 			break
 		}
 		if time.Now().After(deadline) {
-			slog.Warn("backup worker: no quiescent moment observed within deadline; skipping this attempt",
+			slog.Warn("backup worker: no quiet moment within the deadline; taking the snapshot anyway",
+				"waited", w.quietDeadline, "quiescence", w.quiescence,
 				"last_write_at", w.activity.LastWriteAt())
-			return false
+			break
 		}
 		select {
 		case <-ctx.Done():

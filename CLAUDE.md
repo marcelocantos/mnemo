@@ -265,7 +265,9 @@ retried in what remains of it. The `backup.recent` health check reads
 rather than looking for a snapshot file, so an offloaded nightly
 snapshot does not look like a missing backup and following the
 warning's `backup_now` remediation actually clears it.
-`last_daily_success` stays daily-only for the worker window. `backup.Decompress` reads both `.db.zst` and
+`last_daily_success` stays daily-only for the worker window. The worker waits up to `backup.QuietDeadline` (an hour) for 15 quiet
+minutes and then snapshots anyway: a session that writes on a beat
+shorter than the quiet period lost the 24 Nov 2026 night (🎯T223). `backup.Decompress` reads both `.db.zst` and
 `.db.gz`, so restoring never needs the zstd CLI.
 
 `backup.dir` is resolved once, by the registry, into
@@ -313,7 +315,11 @@ bring-up path: v0.117.0 ran it synchronously against a `backup.dir`
 whose `open()` macOS held, and the store never came up. Regression
 oracle: `TestStartupSurvivesHangingBackupDir` (darwin) interposes libc
 `open()` with a dylib so the directory really blocks, and fails against
-v0.117.0.
+v0.117.0. A stall is logged once when it starts and once when the stuck call
+returns, and `backup.recent` warns once a call has been stuck for
+`backup.HungWarnAfter` (10 min), staged or not: the cause seen so far
+is an unanswered macOS privacy prompt, often for another app, and the
+warning says to look for it (🎯T224).
 
 **Staging and replication (🎯T201).** With a custom `backup.dir`, a
 snapshot taken while it does not answer is written to

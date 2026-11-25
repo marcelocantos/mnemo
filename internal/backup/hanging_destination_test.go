@@ -5,6 +5,7 @@ package backup
 
 import (
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -200,5 +201,78 @@ func TestHangingDestinationSnapshotStaged(t *testing.T) {
 	a, _, _ := LastAttempt(statusDir)
 	if !a.OK || !a.Staged || a.Skipped || !strings.Contains(a.StagedBecause, "has not answered") {
 		t.Fatalf("attempt = %+v, want a staged success naming the hang", a)
+	}
+}
+
+// lockedBuf is a log sink safe to read while the stranded call's
+// goroutine writes to it.
+type lockedBuf struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedBuf) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuf) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// 🎯T224: a destination that stops answering is reported, once when it
+// stalls and once when it answers again, and Hung flags it only after
+// HungWarnAfter. The message points at any app's prompt, not at mnemo.
+func TestStuckDestinationIsReported(t *testing.T) {
+	var logs lockedBuf
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	dir := t.TempDir()
+	release := hangDest(t, dir)
+
+	_, err := readDir(dir)
+	if !errors.Is(err, ErrDestinationUnavailable) {
+		t.Fatalf("readDir on a hanging destination: %v", err)
+	}
+	if msg := err.Error(); strings.Contains(msg, "this mnemo binary") || !strings.Contains(msg, "any app") {
+		t.Errorf("the error should point at any app's prompt, not at mnemo: %v", msg)
+	}
+	// Refused calls while stuck add no further warnings.
+	for range 3 {
+		if err := probe(dir); !errors.Is(err, ErrDestinationUnavailable) {
+			t.Fatalf("probe while stuck: %v", err)
+		}
+	}
+	if n := strings.Count(logs.String(), "destination stopped answering"); n != 1 {
+		t.Errorf("stall logged %d times, want once:\n%s", n, logs.String())
+	}
+
+	now := time.Now()
+	if _, hung := Hung(dir, now); hung {
+		t.Error("Hung reported a call stuck for under a second")
+	}
+	what, hung := Hung(dir, now.Add(HungWarnAfter+time.Minute))
+	if !hung {
+		t.Fatal("Hung did not report a call stuck past HungWarnAfter")
+	}
+	if !strings.Contains(what, dir) || !strings.Contains(what, "readdir") {
+		t.Errorf("Hung detail = %q, want the directory and the stuck call", what)
+	}
+
+	release()
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(logs.String(), "destination answered again") {
+		if time.Now().After(deadline) {
+			t.Fatalf("no recovery logged after the stuck call returned:\n%s", logs.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, hung := Hung(dir, now.Add(HungWarnAfter+time.Minute)); hung {
+		t.Error("Hung still reports the directory after its call returned")
 	}
 }

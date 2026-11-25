@@ -171,6 +171,51 @@ func TestWorkerWaitsForQuiescenceThenFires(t *testing.T) {
 	}
 }
 
+// TestWorkerSnapshotsAnywayWhenNeverQuiet is 24 Nov 2026 (🎯T223): a
+// writer on a beat shorter than the quiescence period never leaves a
+// quiet moment. The night must still get its snapshot, once the quiet
+// deadline has passed and not before.
+func TestWorkerSnapshotsAnywayWhenNeverQuiet(t *testing.T) {
+	src := seedDB(t, 3)
+	dir := t.TempDir()
+	act := &fakeActivity{}
+	act.Set(time.Now())
+	w := newWorker(t, dir, src, act) // Quiescence 100ms
+	w.quietDeadline = 300 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	beat, stopBeat := context.WithCancel(ctx)
+	defer stopBeat()
+	go func() {
+		tick := time.NewTicker(20 * time.Millisecond) // well inside Quiescence
+		defer tick.Stop()
+		for {
+			select {
+			case <-beat.Done():
+				return
+			case <-tick.C:
+				act.Set(time.Now())
+			}
+		}
+	}()
+
+	start := time.Now()
+	if !w.attemptBackup(ctx) {
+		t.Fatal("attemptBackup skipped the night for lack of a quiet moment")
+	}
+	if waited := time.Since(start); waited < w.quietDeadline {
+		t.Errorf("snapshot taken after %s, before the %s quiet deadline", waited, w.quietDeadline)
+	}
+	list, err := List(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].Tag != TagDaily {
+		t.Fatalf("want one daily snapshot, got %+v", list)
+	}
+}
+
 func TestGCKeepsOnlyMostRecent(t *testing.T) {
 	dir := t.TempDir()
 	// Create 5 fake backups with increasing timestamps.

@@ -896,7 +896,19 @@ func backupRecentStaged(dir, statusDir, stagingDir string, now time.Time) diag.C
 					"the database volume once it answers")
 		}
 	}
-	if away := backup.Away(dir, statusDir); away != nil {
+	away := backup.Away(dir, statusDir)
+	// A destination stuck for minutes is held, not slow (🎯T224). Staging
+	// keeps the store protected meanwhile, which is why this used to stay
+	// healthy for hours; but nothing reaches the destination, and the fix
+	// is usually a dialog waiting for an answer.
+	if what, hung := backup.Hung(dir, now); hung {
+		msg := what + "; " + detail
+		if staged != "" {
+			msg += "; " + staged
+		}
+		return diag.Warning(msg, backup.HungRemediation)
+	}
+	if away != nil {
 		if healthy {
 			if staged != "" {
 				return diag.Healthy(fmt.Sprintf("%s; %s; %v", detail, staged, away))

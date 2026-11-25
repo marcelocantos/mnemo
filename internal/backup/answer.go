@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -44,6 +45,25 @@ const AnswerTimeout = 5 * time.Second
 // AnswerTimeout because a 64 MiB write to a slow USB disk legitimately
 // takes over a second.
 const DataTimeout = 60 * time.Second
+
+// HungWarnAfter is how long a call on a backup destination may stay
+// stuck before backup.recent warns about it (🎯T224).
+//
+// A spun-down disk answers in seconds, so ten minutes means something is
+// holding the volume. On 19-20, 22-23 and 24-25 Nov 2026 it was an
+// unanswered macOS privacy prompt, for vellum's dev build on the last
+// night rather than for mnemo, and mnemo's health stayed ok for up to 13
+// hours while the hang lasted.
+const HungWarnAfter = 10 * time.Minute
+
+// HungRemediation is what to do about a destination that has stopped
+// answering.
+const HungRemediation = "macOS holds every process's access to a removable volume while a " +
+	"privacy prompt about that volume waits for an answer, and the prompt may be for any app. " +
+	"Look for a dialog asking whether an app may access files on a removable volume and answer " +
+	"it; no restart, eject or remount is needed. If there is no dialog, the volume is " +
+	"unresponsive: check the drive. A snapshot due meanwhile waits in staging, when staging is " +
+	"on, and is copied across once the volume answers"
 
 // answerTimeout and dataTimeout are the values in force; tests shorten
 // them.
@@ -98,10 +118,16 @@ func answer[T any](dir, op string, timeout time.Duration, fn func() (T, error)) 
 		}
 		v, err := fn()
 		pendingMu.Lock()
-		if p, ok := pending[key]; ok && p.since.Equal(start) {
+		p, marked := pending[key]
+		marked = marked && p.since.Equal(start)
+		if marked {
 			delete(pending, key)
 		}
 		pendingMu.Unlock()
+		if marked {
+			slog.Info("backup: destination answered again", "dir", dir, "op", op,
+				"stuck_for", time.Since(start).Round(time.Second))
+		}
 		done <- result{v, err}
 	}()
 	timer := time.NewTimer(timeout)
@@ -119,18 +145,44 @@ func answer[T any](dir, op string, timeout time.Duration, fn func() (T, error)) 
 		return r.v, r.err
 	default:
 	}
-	if _, stuck := pending[key]; !stuck {
+	_, already := pending[key]
+	if !already {
 		pending[key] = pendingCall{op: op, since: start}
 	}
 	pendingMu.Unlock()
-	return zero, notAnswering(dir, op, timeout)
+	err := notAnswering(dir, op, timeout)
+	if !already {
+		// Once per stall: further calls are refused without logging until
+		// this one returns, so a health check polling every few minutes
+		// does not repeat it.
+		slog.Warn("backup: destination stopped answering; calls on it are refused until "+
+			"the stuck one returns", "err", err)
+	}
+	return zero, err
 }
 
 // notAnswering is the error for a call on dir that did not return.
 func notAnswering(dir, op string, waited time.Duration) error {
-	return fmt.Errorf("%w: %s (%s has not answered after %s: macOS may be waiting on a "+
-		"removable-volume permission decision for this mnemo binary, or the volume is unresponsive)",
+	return fmt.Errorf("%w: %s (%s has not answered after %s: macOS may be holding the volume "+
+		"behind an unanswered privacy permission prompt, which can be for any app, or the volume "+
+		"is unresponsive)",
 		ErrDestinationUnavailable, dir, op, waited.Round(time.Second))
+}
+
+// Hung reports a call on dir that has been stuck for at least
+// HungWarnAfter at now, and describes it. It does not touch the file
+// system.
+func Hung(dir string, now time.Time) (detail string, hung bool) {
+	op, since, stuck := NotAnswering(dir)
+	if !stuck {
+		return "", false
+	}
+	age := now.Sub(since)
+	if age < HungWarnAfter {
+		return "", false
+	}
+	return fmt.Sprintf("backup destination %s has not answered for %s: its %s call has not "+
+		"returned since %s", dir, age.Round(time.Minute), op, since.Format("15:04")), true
 }
 
 // NotAnswering reports whether a call on dir is still stuck, and since

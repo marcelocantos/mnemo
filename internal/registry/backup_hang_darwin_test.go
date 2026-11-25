@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/marcelocantos/mnemo/internal/backup"
+	"github.com/marcelocantos/mnemo/internal/diag"
 	"github.com/marcelocantos/mnemo/internal/store"
 	"github.com/marcelocantos/mnemo/internal/tools"
 )
@@ -196,5 +197,18 @@ func hangingBackupDirChild(t *testing.T) {
 			t.Errorf("backup.recent = %v %q, want it to name the unavailable destination", res.Severity, res.Detail)
 		}
 		t.Logf("backup.recent: %v %s", res.Severity, res.Detail)
+	})
+
+	// 🎯T224: once the open() has been stuck past HungWarnAfter,
+	// backup.recent warns and says what to look for.
+	later := time.Now().Add(backup.HungWarnAfter + time.Minute)
+	deadline("backup.recent, later", 12*time.Second, func() {
+		res := backupRecent(s.BackupDir(), statusDir, later)
+		if res.Severity != diag.Warn || !strings.Contains(res.Detail, "has not answered for") ||
+			!strings.Contains(res.Remediation, "privacy prompt") {
+			t.Errorf("backup.recent after %s stuck = %v %q (%q), want a warning naming the stuck call "+
+				"and the prompt", backup.HungWarnAfter, res.Severity, res.Detail, res.Remediation)
+		}
+		t.Logf("backup.recent, later: %v %s", res.Severity, res.Detail)
 	})
 }
