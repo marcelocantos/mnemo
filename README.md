@@ -187,15 +187,18 @@ mnemo --addr :19419           # deliberate network exposure
 
 `mnemo` always runs the HTTP daemon; there is no other mode and nothing
 about the invocation changes that. If the port is already taken — most
-often because `brew services` already has the daemon up — it prints the
-bind error and exits 1:
+often because `brew services` already has the daemon up — it names the
+holding process and exits 1:
 
 ```
-mnemo: listen tcp 127.0.0.1:19419: bind: address already in use
+mnemo: port 19419 held by pid 12345 (mnemo 0.118.0, lease host:12345); refusing to start: listen tcp 127.0.0.1:19419: bind: address already in use
 ```
 
-That is a running server, not a broken one. Check `brew services list`
-before concluding anything is wrong.
+A holder that is not mnemo is called an unrelated process. When the
+holder cannot be identified (no `lsof` or `netstat`, or the lookup
+exceeds a short timeout) the line is only the bind error. That is a
+running server, not a broken one. Check `brew services list` before
+concluding anything is wrong.
 
 ## Reopening a past conversation
 

@@ -185,6 +185,43 @@ func TestOpenLocalListenersImplicitDefaultFailsOnBusyFamily(t *testing.T) {
 	}
 }
 
+// TestRefusedListenNamesHoldingPID: a bind failure names the process
+// that already holds the port (🎯T161). The holder here is this test,
+// which is not a mnemo daemon, so the message must say so.
+func TestRefusedListenNamesHoldingPID(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("IPv4 loopback unavailable: %v", err)
+	}
+	defer ln.Close()
+
+	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	pid := strconv.Itoa(os.Getpid())
+	for _, tc := range []struct {
+		addr     string
+		implicit bool
+	}{
+		{addr: "127.0.0.1:" + port, implicit: false},
+		{addr: "localhost:" + port, implicit: true},
+	} {
+		set, err := openLocalListeners(tc.addr, tc.implicit)
+		if err == nil {
+			set.close()
+			t.Fatalf("listen %s succeeded on a bound port", tc.addr)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "held by pid "+pid) {
+			t.Errorf("listen %s should name holding pid %s, got: %s", tc.addr, pid, msg)
+		}
+		if !strings.Contains(msg, "unrelated") {
+			t.Errorf("listen %s holder is this test, not another mnemo: %s", tc.addr, msg)
+		}
+		if !strings.Contains(msg, "address already in use") {
+			t.Errorf("listen %s should keep the bind error, got: %s", tc.addr, msg)
+		}
+	}
+}
+
 func TestListenPort(t *testing.T) {
 	tests := map[string]string{
 		"127.0.0.1:19419":        "19419",

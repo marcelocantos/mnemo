@@ -707,7 +707,7 @@ func openLocalListeners(addr string, implicitDefault bool) (*localListenerSet, e
 	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		return nil, err
+		return nil, explainListenError(addr, err)
 	}
 	display := ln.Addr().String()
 	return &localListenerSet{
@@ -741,6 +741,8 @@ func openDefaultLoopbackListeners(port string) (*localListenerSet, error) {
 			wrapped := fmt.Errorf("%s %s: %w", target.network, addr, err)
 			if !missingAddressFamily(err) {
 				set.close()
+				explained := explainListenError(addr, err)
+				wrapped = fmt.Errorf("%s %s: %w", target.network, addr, explained)
 				return nil, fmt.Errorf("listen on default loopback port %s: %w", port, wrapped)
 			}
 			set.warnings = append(set.warnings, wrapped)
