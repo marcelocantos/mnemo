@@ -7,11 +7,29 @@ import (
 	"encoding/json"
 	"flag"
 	"io"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/marcelocantos/mnemo/internal/tools"
 )
+
+func TestReadmeListsEveryCLICommand(t *testing.T) {
+	body, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name := range otherCommands {
+		if !strings.Contains(string(body), "`mnemo "+name+"`") {
+			t.Errorf("README omits CLI command mnemo %s", name)
+		}
+	}
+	for name := range toolCommands() {
+		if !strings.Contains(string(body), "`mnemo "+name+"`") {
+			t.Errorf("README omits tool command mnemo %s", name)
+		}
+	}
+}
 
 // The CLI surface is derived, so these tests guard the derivation rather
 // than a list. They are the counterpart of internal/tools/surface_test.go,
