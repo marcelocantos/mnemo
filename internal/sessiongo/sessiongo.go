@@ -17,7 +17,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"github.com/marcelocantos/mnemo/internal/store"
 	"github.com/marcelocantos/mnemo/internal/terminal"
@@ -46,6 +48,10 @@ func (e *UserError) Error() string { return e.msg }
 func userErrorf(format string, a ...any) *UserError {
 	return &UserError{msg: fmt.Sprintf(format, a...)}
 }
+
+// commandLookPath is exec.LookPath. Tests replace it so a missing
+// resume binary is reported without spawning a terminal.
+var commandLookPath = exec.LookPath
 
 // Open resolves ref to exactly one session and reopens it in its own
 // working directory.
@@ -77,6 +83,15 @@ func Open(ctx context.Context, mem store.Backend, ref string) (Result, error) {
 	cmd, err := hit.ResumeCommand()
 	if err != nil {
 		return Result{}, &UserError{msg: err.Error()}
+	}
+	// The command is only a success if its binary can be started. Opening
+	// a terminal whose first command is "not found" looks like the session
+	// came back. 🎯T128.
+	bin, _, _ := strings.Cut(cmd, " ")
+	if _, lookErr := commandLookPath(bin); lookErr != nil {
+		return Result{}, userErrorf(
+			"%s is not on PATH, so session %s cannot be resumed (%s)",
+			bin, hit.SessionID, cmd)
 	}
 
 	res, err := terminal.Go(ctx, terminal.GoArgs{
