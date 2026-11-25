@@ -476,7 +476,10 @@ targets:
     - 'Popup/dashboard show per-repo p over a recent window (e.g. 30 days), decomposed by the four oracle-first cost terms: harness / generation / verification-friction / verification-judgment'
     - 'The derivation is documented: which transcript signals proxy ''required Marcelo personally'' (interrupts, manual user turns, corrective messages) vs autonomous completion (oracle-green retirements, uninterrupted agent runs)'
     - 'p trend over time is visible, so the multiplier J-curve prediction (memory: prediction_multiplier_jcurve) can be evaluated from the dashboard'
-    context: 'oracle-first doctrine (~/.claude/skills/oracle-first/): the productivity multiplier ∝ 1/p, and p tracks oracle availability, not difficulty — but p is currently unmeasured. mnemo holds the raw signals. Filed from the 2026-07-03 ~think discussion (session 1cf2248b). [Re-filed 2026-07-05 after local-master reset to origin discarded the original unpushed entry; discovered date was originally 2026-07-03.]'
+    context: |
+      oracle-first doctrine (~/.claude/skills/oracle-first/): the productivity multiplier ∝ 1/p, and p tracks oracle availability, not difficulty — but p is currently unmeasured. mnemo holds the raw signals. Filed from the 2026-07-03 ~think discussion (session 1cf2248b). [Re-filed 2026-07-05 after local-master reset to origin discarded the original unpushed entry; discovered date was originally 2026-07-03.]
+
+      2026-11-25 frontier run: left open. Which cost terms the menubar and dashboard should show, and how p is decomposed, is a product choice this run did not make.
     tags:
     - oracle-first
     - dashboard
@@ -2389,7 +2392,10 @@ targets:
     acceptance:
     - '`make fmt-check` empty; CI job fails if not.'
     - 'ENT-006 in docs/audits/entropy-audit-2026-08-22.md is closed: the evidence cited there no longer reproduces on the shipped path'
-    context: 'Entropy-audit ENT-006 (P2). Status: observed fact. format drift is invisible until someone runs `make fmt-check` / `make bullseye`. CI will not catch it. Seven files on master already would fail that local gate. Remediation: run `gofmt -w` on those seven (separate from this audit) and add `gofmt -l` + `go vet` steps to `ci.yml`. Blast: review noise; `make bullseye` (`Makefile:8–15`) is unusable on a clean master without first reformatting unrelated files. Report: docs/audits/entropy-audit-2026-08-22.md.'
+    context: |
+      Entropy-audit ENT-006 (P2). Status: observed fact. format drift is invisible until someone runs `make fmt-check` / `make bullseye`. CI will not catch it. Seven files on master already would fail that local gate. Remediation: run `gofmt -w` on those seven (separate from this audit) and add `gofmt -l` + `go vet` steps to `ci.yml`. Blast: review noise; `make bullseye` (`Makefile:8–15`) is unusable on a clean master without first reformatting unrelated files. Report: docs/audits/entropy-audit-2026-08-22.md.
+
+      2026-11-25 frontier run: `gofmt -l .` is empty on this tree, and `make bullseye` already fails when it is not. A GitHub Actions gofmt job is not added. This repo has no CI; the mnemo gate profile skips pr-workflow and ci-green, and `make bullseye` is the gate. The acceptance's CI clause stays open until that delivery policy changes.
     tags:
     - entropy-audit
     - ent-006
@@ -2405,7 +2411,10 @@ targets:
     - CI matrix includes darwin; a PR that breaks
     - '`/mcp` initialize fails in PR CI.'
     - 'ENT-007 in docs/audits/entropy-audit-2026-08-22.md is closed: the evidence cited there no longer reproduces on the shipped path'
-    context: 'Entropy-audit ENT-007 (P2). Status: observed fact. FSEvents watch caps, Vision OCR, and the menubar head can regress without a red PR. MCP serialisation / per-user routing bugs the e2e harness was built to catch (`e2e.go:4–12`) only fail on a non-blocking nightly. Dashboard geometry can be wrong with a green grep. Remediation: add `macos-latest` to the CI test matrix (native, cheap relative to Windows CGO). Keep e2e nightly, but add **one** thin daemon-MCP journey to PR CI (status + search round-trip) or name an explicit exception. Dashboard: Playwright bounding-box on one fixture **or** an explicit… Blast: every macOS Homebrew user (the documented default install in `agents-guide.md`); dashboard users; MCP transport bugs. Report: docs/audits/entropy-audit-2026-08-22.md.'
+    context: |
+      Entropy-audit ENT-007 (P2). Status: observed fact. FSEvents watch caps, Vision OCR, and the menubar head can regress without a red PR. MCP serialisation / per-user routing bugs the e2e harness was built to catch (`e2e.go:4–12`) only fail on a non-blocking nightly. Dashboard geometry can be wrong with a green grep. Remediation: add `macos-latest` to the CI test matrix (native, cheap relative to Windows CGO). Keep e2e nightly, but add **one** thin daemon-MCP journey to PR CI (status + search round-trip) or name an explicit exception. Dashboard: Playwright bounding-box on one fixture **or** an explicit… Blast: every macOS Homebrew user (the documented default install in `agents-guide.md`); dashboard users; MCP transport bugs. Report: docs/audits/entropy-audit-2026-08-22.md.
+
+      2026-11-25 frontier run: a macos-latest CI matrix and a pull-request daemon journey are not added. This repo ships from the local `make bullseye` gate, not from GitHub Actions. That delivery choice stays in force.
     tags:
     - entropy-audit
     - ent-007
@@ -2717,7 +2726,10 @@ targets:
     - 'The note defines: quarantine root rules; scope selectors (session, intra-session time range, multi-session/time range, repo/source filters); last-writer-wins vs conflict reporting; path safety (absolute paths, symlink escape, path traversal).'
     - 'Edge-case matrix covers at least: Edit/search_replace/apply_patch Update with no in-scope base; failed/is_error tool_use; truncated tool payloads; duplicate paths across sessions; deletes; renames if any provider expresses them; binary/huge files; Bash/exec/shell-only writes; Claude file-history enrichment; dry-run vs apply; partial failure mid-run.'
     - For each matrix row the note states the MVP behaviour (apply / skip+warn / hard-fail) rather than leaving it unspecified.
-    context: Design-first. The 'bazillion edge cases' live here as decided policy so adapters and the engine do not invent conflicting behaviour. MVP may skip shell reconstruction and treat it as skip+warn.
+    context: |
+      Design-first. The 'bazillion edge cases' live here as decided policy so adapters and the engine do not invent conflicting behaviour. MVP may skip shell reconstruction and treat it as skip+warn.
+
+      2026-11-25 frontier run: left open. The quarantine model and the edge-case policy matrix are design decisions. This run did not write that policy.
     tags:
     - design
     - replay
@@ -4075,6 +4087,8 @@ targets:
     - docs/design/summariser-load-factor.md defines W, O, lambda, C_call, the first-call affordability inequality, and the T131 fallback interaction.
     - The Sept 12 measurements cited on T183 (1520 compactons, ~55k avg prompt, $312.30; youtube 85% / $266.66; Claude-only lambda ~3.64) are derived from named queries against the live index, so they can be re-run.
     - The existing 0.10 max_token_ratio is described as a stop-after-overspend, not a prevent-first-call gate.
+    context: |
+      2026-11-25 frontier run: left open. Reproducing the 12 September load-factor numbers needs the live index. This run did not open the live store.
     tags:
     - cost
     - design
@@ -7543,7 +7557,7 @@ targets:
     - The catalog is triaged and the top few are selected with rationale.
     - At least the highest-value selected use case is implemented in the popup end to end (daemon + shim).
     - 'HUMAN GATE: the user confirms the selected set is the right direction before broad implementation.'
-    context: |-
+    context: |
       Now that the menu-bar popup exists (T85) and already surfaces per-thread state, activity, marker, and active/overdue TODO counts, it's a ready-made surface for more of mnemo's data. This target is to think broadly about what else the popup could show or do — pulling from mnemo's indexes — then triage by value and implement the best.
 
       Candidate ideas to evaluate (non-exhaustive): per-thread last-session summary / compaction excerpt (mnemo_compacted_session); recent decisions (mnemo_decisions); open PRs/CI status for the thread's repo (mnemo_prs/mnemo_ci); due-soon (not just overdue) and next-due-date; quick TODO add/toggle inline (mnemo_todo_add/set); jump-to-search across the thread's transcripts (mnemo_search); a global "what's hot across all threads" rollup; staleness/nudge indicators; one-click /cv or target status for a thread that's a repo; surfacing mnemo_doctor health. The popup's hover-preview + columns + footer are the available affordances; the daemon already has store access. Deliver a triaged catalog, then implement the top few.
@@ -7551,6 +7565,8 @@ targets:
       SCOPE CHANGE 2026-07-31, on Marcelo's instruction. The original candidate list included "token/cost for the thread (mnemo_usage)". That candidate has moved to 🎯T140, which owns spend and throttle rendering across every surface — dashboard, popup, CLI and tools — because it is one daemon feed with one set of push semantics, and splitting a single feed across two targets is how two surfaces end up disagreeing about the same number. If 🎯T140 ships a popup spend affordance, this target inherits it as an existing column rather than re-deciding it.
 
       This target is NOT retired by that move. The cost candidate was one of eleven, and nothing here has started: no catalog is written, no triage has happened, no use case is implemented, and the human gate has not been reached. Every non-cost candidate above, and the catalog/triage/implement/gate structure in the acceptance criteria, is untouched.
+
+      2026-11-25 frontier run: left open. Which signals the Threads popup should add is a product catalog this run did not choose.
     tags:
     - threads
     - ui
@@ -7571,7 +7587,10 @@ targets:
     - The 'go' verb opens the thread in Windows Terminal (wt.exe) in the thread directory.
     - A current mnemo daemon runs natively on Windows ARM64 (full cgo build) so the head talks to a local daemon, not only the Mac's over the network.
     - 'HUMAN GATE: the user confirms the Windows head is the right shape before broad build-out.'
-    context: 'T85/T86 shipped the macOS menu-bar app (Mnemo.app) as mnemo''s native head, deliberately thinned (A: daemon marker catalog; B'': WebView preview) so a second head reuses the daemon and reimplements only presentation. This target brings that head to Windows: a native system-tray app (.NET + WebView2 chosen over WinUI 3 for buildability/testability on the hms-vm via dotnet) that is a thin view over the daemon''s /api/thread/* + /api/events SSE, with WebView2 rendering /api/thread/preview (same URL as macOS). Build/test loop uses the hms-vm (Parallels Win11 ARM64) per [[reference_hms_vm_windows_testing]]. Two tracks: (1) the head GUI, developed against the Mac''s daemon exposed over the Parallels network for fast iteration; (2) a current Windows daemon (the heavier cgo cross-build — llvm-mingw + sqldeep per release.yml) for a fully native deployment. The ''go'' verb is macOS-specific (iTerm2); the Windows analog launches Windows Terminal (wt.exe) in the thread dir.'
+    context: |
+      T85/T86 shipped the macOS menu-bar app (Mnemo.app) as mnemo's native head, deliberately thinned (A: daemon marker catalog; B': WebView preview) so a second head reuses the daemon and reimplements only presentation. This target brings that head to Windows: a native system-tray app (.NET + WebView2 chosen over WinUI 3 for buildability/testability on the hms-vm via dotnet) that is a thin view over the daemon's /api/thread/* + /api/events SSE, with WebView2 rendering /api/thread/preview (same URL as macOS). Build/test loop uses the hms-vm (Parallels Win11 ARM64) per [[reference_hms_vm_windows_testing]]. Two tracks: (1) the head GUI, developed against the Mac's daemon exposed over the Parallels network for fast iteration; (2) a current Windows daemon (the heavier cgo cross-build — llvm-mingw + sqldeep per release.yml) for a fully native deployment. The 'go' verb is macOS-specific (iTerm2); the Windows analog launches Windows Terminal (wt.exe) in the thread dir.
+
+      2026-11-25 frontier run: left open. A Windows system-tray head is a product surface. This run did not choose its UI.
     tags:
     - windows
     - ui
