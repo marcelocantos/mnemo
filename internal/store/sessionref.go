@@ -4,6 +4,8 @@
 package store
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -73,6 +75,8 @@ func (s *Store) ResolveSessionRef(ref string) (SessionRef, error) {
 		if hit, err := s.sessionByExactID(ref); err == nil {
 			hit.Match = sessionMatchID
 			return hit, nil
+		} else if !isNoSessionMatch(err) {
+			return SessionRef{}, err
 		}
 	}
 
@@ -155,14 +159,14 @@ func parseLatest(ref string) (string, bool) {
 var errNoSessionMatch = fmt.Errorf("no matching session")
 
 func isNoSessionMatch(err error) bool {
-	return err != nil && strings.Contains(err.Error(), errNoSessionMatch.Error())
+	return errors.Is(err, errNoSessionMatch)
 }
 
 // codexResumeID is the whole-string form of the UUID `codex resume`
 // accepts. codexSessionID stores that UUID, not the rollout filename.
 var codexResumeID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
-const sessionRefCols = `sm.session_id, COALESCE(sm.repo,''), COALESCE(sm.cwd,''),
+const sessionRefCols = `COALESCE(sm.session_id, ss.session_id), COALESCE(sm.repo,''), COALESCE(sm.cwd,''),
 	COALESCE(sm.source,'claude'), COALESCE(ss.last_msg,''), COALESCE(sm.topic,'')`
 
 // sessionByExactID resolves a reference that is exactly a session id.
@@ -170,12 +174,16 @@ func (s *Store) sessionByExactID(ref string) (SessionRef, error) {
 	var out SessionRef
 	err := s.readDB.QueryRow(`
 		SELECT `+sessionRefCols+`
-		FROM session_meta sm
-		LEFT JOIN session_summary ss ON ss.session_id = sm.session_id
-		WHERE sm.session_id = ?
-	`, ref).Scan(&out.SessionID, &out.Repo, &out.CWD, &out.Source, &out.LastMsg, &out.Topic)
+		FROM (SELECT session_id FROM session_meta WHERE session_id = ?
+		      UNION SELECT session_id FROM session_summary WHERE session_id = ?) ids
+		LEFT JOIN session_meta sm ON sm.session_id = ids.session_id
+		LEFT JOIN session_summary ss ON ss.session_id = ids.session_id
+	`, ref, ref).Scan(&out.SessionID, &out.Repo, &out.CWD, &out.Source, &out.LastMsg, &out.Topic)
 	if err != nil {
-		return SessionRef{}, fmt.Errorf("%w for id %q", errNoSessionMatch, ref)
+		if errors.Is(err, sql.ErrNoRows) {
+			return SessionRef{}, fmt.Errorf("%w for id %q", errNoSessionMatch, ref)
+		}
+		return SessionRef{}, err
 	}
 	return out, nil
 }
@@ -185,12 +193,13 @@ func (s *Store) sessionByExactID(ref string) (SessionRef, error) {
 func (s *Store) sessionByIDPrefix(ref string) (SessionRef, error) {
 	rows, err := s.readDB.Query(`
 		SELECT `+sessionRefCols+`
-		FROM session_meta sm
-		LEFT JOIN session_summary ss ON ss.session_id = sm.session_id
-		WHERE sm.session_id LIKE ? ESCAPE '\'
+		FROM (SELECT session_id FROM session_meta WHERE session_id LIKE ? ESCAPE '\'
+		      UNION SELECT session_id FROM session_summary WHERE session_id LIKE ? ESCAPE '\') ids
+		LEFT JOIN session_meta sm ON sm.session_id = ids.session_id
+		LEFT JOIN session_summary ss ON ss.session_id = ids.session_id
 		ORDER BY ss.last_msg DESC
 		LIMIT 6
-	`, escapeLike(ref)+"%")
+	`, escapeLike(ref)+"%", escapeLike(ref)+"%")
 	if err != nil {
 		return SessionRef{}, err
 	}
@@ -202,6 +211,9 @@ func (s *Store) sessionByIDPrefix(ref string) (SessionRef, error) {
 			return SessionRef{}, err
 		}
 		hits = append(hits, r)
+	}
+	if err := rows.Err(); err != nil {
+		return SessionRef{}, err
 	}
 	switch len(hits) {
 	case 0:
@@ -238,8 +250,8 @@ func (s *Store) newestSession(scope string) (SessionRef, error) {
 	pattern := likeContains(scope)
 	q := `
 		SELECT ` + sessionRefCols + `
-		FROM session_meta sm
-		JOIN session_summary ss ON ss.session_id = sm.session_id
+		FROM session_summary ss
+		LEFT JOIN session_meta sm ON sm.session_id = ss.session_id
 		WHERE ss.substantive_msgs >= 2
 		  AND ss.session_type = 'interactive'
 		  AND (? = '' OR sm.repo LIKE ? ESCAPE '\' OR ss.project LIKE ? ESCAPE '\' OR sm.cwd LIKE ? ESCAPE '\')
@@ -249,6 +261,9 @@ func (s *Store) newestSession(scope string) (SessionRef, error) {
 	err := s.readDB.QueryRow(q, scope, pattern, pattern, pattern).Scan(
 		&out.SessionID, &out.Repo, &out.CWD, &out.Source, &out.LastMsg, &out.Topic)
 	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return SessionRef{}, err
+		}
 		if scope == "" {
 			return SessionRef{}, fmt.Errorf("%w: the index has no sessions yet", errNoSessionMatch)
 		}

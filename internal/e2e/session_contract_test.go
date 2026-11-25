@@ -34,6 +34,12 @@ func TestSessionAndQueryContracts(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(project, id+".jsonl"), []byte(transcript.String()), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// A short record with no cwd/branch/topic creates messages without
+	// optional session metadata; legacy id reads must still work.
+	orphan := `{"type":"user","uuid":"orphan-record","timestamp":"2026-11-01T10:00:00Z","message":{"content":"tinybody"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(project, "orphan.jsonl"), []byte(orphan), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	d := Start(t, Options{Home: home, Env: []string{"HOME=" + home}})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -63,6 +69,10 @@ func TestSessionAndQueryContracts(t *testing.T) {
 		out, err := d.Call(ctx, tool, map[string]any{"session": "latest session-contract"})
 		if err != nil || !strings.Contains(out, "Compacted view") || !strings.Contains(out, "contract body 2") {
 			t.Fatalf("%s: %q, err %v", tool, out, err)
+		}
+		out, err = d.Call(ctx, tool, map[string]any{"session_id": "orpha"})
+		if err != nil || !strings.Contains(out, "tinybody") {
+			t.Fatalf("legacy metadata-free %s call: %q, err %v", tool, out, err)
 		}
 	}
 	bin, err := ensureBinary()
