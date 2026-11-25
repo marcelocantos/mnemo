@@ -60,7 +60,9 @@ var commandLookPath = exec.LookPath
 // working tree, and reopening it somewhere else — the daemon's cwd, or
 // wherever the caller happens to be — gives the agent a context that
 // silently contradicts everything in its own transcript.
-func Open(ctx context.Context, mem store.Backend, ref string) (Result, error) {
+func Open(ctx context.Context, mem interface {
+	ResolveSessionRef(string) (store.SessionRef, error)
+}, ref string) (Result, error) {
 	hit, err := mem.ResolveSessionRef(ref)
 	if err != nil {
 		return Result{}, &UserError{msg: err.Error()}

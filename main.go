@@ -1442,7 +1442,7 @@ func runServe(ctx context.Context, addr string, implicitDefault bool, federatedA
 	})
 	mux.Handle("/mcp", mcpHandler)
 	mux.Handle("/mcp/", mcpHandler) // catch sub-paths used by the MCP transport
-	apiHandler := api.New(resolve)
+	apiHandler := api.New(func(user string) (api.Backend, error) { return resolve(user) })
 	apiHandler.SetDiagRunner(diagReg) // 🎯T83: serve GET /health from the diag registry
 	// GET /health reads the scheduler's merged snapshot instead of running
 	// every check per request; the registry above serves ?fresh=1.

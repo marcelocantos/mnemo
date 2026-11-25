@@ -167,6 +167,9 @@ clients (Claude/Grok/Codex MCP, browser, Mnemo.app)
 
 ### ENT-001: `store.Backend` / `store.go` remain the change hub after the tool-surface ratchet
 
+- **Closed 2026-11-25:** HTTP consumes its own nine-method `api.Backend`;
+  its fake implements only those methods. `TestHTTPBackendSurface` fails
+  at the previous 73-method dependency and ratchets the reduced surface.
 - **Priority:** P1
 - **Dimensions:** Architecture topology; Change amplification; Local code quality
 - **Status:** observed fact

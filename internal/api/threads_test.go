@@ -46,7 +46,7 @@ func setupThreadsHome(t *testing.T) *http.ServeMux {
 		t.Fatal(err)
 	}
 
-	h := New(func(string) (store.Backend, error) { return nil, nil })
+	h := New(func(string) (Backend, error) { return nil, nil })
 	mux := http.NewServeMux()
 	h.registerThreadRoutes(mux)
 	return mux

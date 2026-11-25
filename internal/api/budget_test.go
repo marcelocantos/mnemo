@@ -16,7 +16,7 @@ import (
 )
 
 func TestBudgetEndpointThrottledPayload(t *testing.T) {
-	h := New(func(string) (store.Backend, error) {
+	h := New(func(string) (Backend, error) {
 		return &fakeBackend{}, nil
 	})
 	h.SetBudgetProvider(func() (*BudgetSnapshot, error) {
@@ -74,7 +74,7 @@ func TestBudgetEndpointThrottledPayload(t *testing.T) {
 
 func TestAgentTreesEndpoint(t *testing.T) {
 	fb := &fakeBackend{}
-	h := New(func(string) (store.Backend, error) { return fb, nil })
+	h := New(func(string) (Backend, error) { return fb, nil })
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)
 	rr := httptest.NewRecorder()

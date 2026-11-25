@@ -11,8 +11,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/marcelocantos/mnemo/internal/store"
 )
 
 func TestEventHubFanOut(t *testing.T) {
@@ -92,7 +90,7 @@ func TestEventHubNonBlocking(t *testing.T) {
 
 // The SSE endpoint streams published events with correct event/data framing.
 func TestEventStreamFraming(t *testing.T) {
-	h := New(func(string) (store.Backend, error) { return nil, nil })
+	h := New(func(string) (Backend, error) { return nil, nil })
 	hub := NewEventHub()
 	h.SetEventHub(hub)
 	mux := http.NewServeMux()
