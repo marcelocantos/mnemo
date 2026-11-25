@@ -6,6 +6,7 @@ package sessiongo
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -91,6 +92,16 @@ func TestOpenRefusesSourceWithNoResumeCommand(t *testing.T) {
 // and must not open a terminal. commandLookPath is stubbed so this does
 // not depend on the machine and does not spawn codex.
 func TestOpenNamesMissingResumeBinary(t *testing.T) {
+	// Keep an undo experiment from opening a real terminal: if the
+	// executable guard is removed, terminal configuration refuses first.
+	home := t.TempDir()
+	t.Setenv(store.MnemoHomeEnv, home)
+	if err := os.MkdirAll(filepath.Join(home, ".mnemo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".mnemo", "config.json"), []byte(`{"terminal":{"backend":"deliberately-unavailable"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	orig := commandLookPath
 	commandLookPath = func(string) (string, error) { return "", errors.New("not found") }
 	t.Cleanup(func() { commandLookPath = orig })
