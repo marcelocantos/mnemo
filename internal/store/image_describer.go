@@ -153,6 +153,9 @@ type pendingImage struct {
 // startup are handled per-image via describeOneImage, triggered by
 // ingestImagesForEntry / ingestImageFromPath.
 func (s *Store) StartImageDescriber() {
+	if !imageDescriptionAllowed() {
+		return
+	}
 	if _, err := exec.LookPath("claude"); err != nil {
 		describerOnce.Do(func() {
 			slog.Warn("claude CLI not found on PATH — image descriptions will be skipped")
@@ -190,6 +193,9 @@ func (s *Store) StartImageDescriber() {
 // drainDescriberQueue processes pending batches until the queue is empty.
 func drainDescriberQueue(db *sql.DB) {
 	for {
+		if !imageDescriptionAllowed() {
+			return
+		}
 		batch, err := claimPendingBatch(db, describerBatchSize)
 		if err != nil {
 			slog.Warn("image describer claim failed", "err", err)
@@ -207,6 +213,9 @@ func drainDescriberQueue(db *sql.DB) {
 // INSERT OR IGNORE claim — if another worker (including backfill) has
 // already claimed this image, this call is a cheap no-op.
 func describeOneImage(db *sql.DB, imageID int64, data []byte, mimeType string) {
+	if !imageDescriptionAllowed() {
+		return
+	}
 	if _, err := exec.LookPath("claude"); err != nil {
 		return
 	}
@@ -330,6 +339,15 @@ func describeBatchAndStore(db *sql.DB, batch []pendingImage) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	// Recheck immediately before spending, including a toggle after claim.
+	if !imageDescriptionAllowed() {
+		for _, pi := range batch {
+			if _, err := db.Exec(`DELETE FROM image_descriptions WHERE image_id = ? AND error = 'claiming' AND model = ?`, pi.id, describerModelLabel); err != nil {
+				slog.Warn("release disabled image description claim", "image_id", pi.id, "err", err)
+			}
+		}
+		return
+	}
 
 	start := time.Now()
 	err = cmd.Run()
@@ -393,6 +411,22 @@ func describeBatchAndStore(db *sql.DB, batch []pendingImage) {
 		"input_tokens", envelope.Usage.InputTokens,
 		"output_tokens", envelope.Usage.OutputTokens,
 	)
+}
+
+// ImageDescriptionDisabled reads the owner switch on each attempt and
+// health check; no registry restart is needed to stop new calls.
+func ImageDescriptionDisabled() (bool, error) {
+	cfg, err := LoadConfig()
+	return cfg.ImageDescription.Disabled, err
+}
+
+func imageDescriptionAllowed() bool {
+	disabled, err := ImageDescriptionDisabled()
+	if err != nil {
+		slog.Warn("image description disabled: cannot read configuration", "err", err)
+		return false
+	}
+	return !disabled
 }
 
 // parseDescriptionArray extracts the JSON array Claude emitted. If the

@@ -85,6 +85,12 @@ type Config struct {
 	// See CLAUDE.md § External API egress.
 	ImageEmbeddings ImageEmbeddingsConfig `json:"image_embeddings,omitempty"`
 
+	// ImageDescription can stop Claude image description without a restart.
+	// The zero value preserves historical automatic description.
+	ImageDescription struct {
+		Disabled bool `json:"disabled,omitempty"`
+	} `json:"image_description,omitempty"`
+
 	// Summariser selects the claudia Task provider + model for mnemo-
 	// spawned LLM workers: compactor, CLAUDE.md reviewer, and streaming
 	// segmenter. Image description stays on Claude Code (separate path).

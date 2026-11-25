@@ -510,6 +510,20 @@ func (r *Registry) BuildDiagRegistry(defaultUser string, daemonStart time.Time) 
 				s.BackupStagingDir(), time.Now())
 		}},
 
+		diag.Check{Name: "images.describer", Tier: diag.Fast, Run: func(context.Context) diag.CheckResult {
+			disabled, err := store.ImageDescriptionDisabled()
+			if err != nil {
+				return diag.Warning("image description configuration unavailable: "+err.Error(), "repair ~/.mnemo/config.json; no new descriptions run while it is unreadable")
+			}
+			if disabled {
+				return diag.Healthy("image description disabled by config")
+			}
+			if _, err := exec.LookPath("claude"); err != nil {
+				return diag.Warning("claude CLI not found on PATH", "install Claude or set image_description.disabled=true")
+			}
+			return diag.Healthy("image description enabled")
+		}},
+
 		// 🎯T121: whether the image embedder ran or was skipped, and why,
 		// without reading the daemon log. Never fails — an absent embedder
 		// is a normal deployment, not a fault.

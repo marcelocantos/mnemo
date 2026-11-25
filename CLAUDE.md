@@ -417,6 +417,35 @@ mnemo is conservative about outbound calls to hosted APIs. The
 ingest path is fully local (filesystem only); only a few features
 talk to external services, and each is gated independently.
 
+### Provider-token path audit (2026-11-25)
+
+| Built-in path | Owner control that stops new calls |
+|---|---|
+| Compaction (`internal/compact/claudia.go`) | `summariser.disabled: true` |
+| CLAUDE.md summary reviewer (same caller, registry worker) | `summariser.disabled: true` |
+| Streaming spans (`internal/streamseg/claudia.go`) | `streaming_segmentation.enabled: false` |
+| Image descriptions (`internal/store/image_describer.go`) | `image_description.disabled: true` |
+| Vault LLM labels (`internal/cluster/anthropic_label.go`) | `vault_clustering.label.engine: "bigram"` |
+| Voyage embeddings (`internal/cluster/voyage.go`) | `vault_clustering.engine: "heuristic"` |
+| Operator plugin processes/scripts | Their `plugins[].enabled: false` |
+
+Image description reads the switch before backfill claims, per-image
+claims and each provider invocation. An unreadable config stops new calls;
+an invocation already running may finish. A claim interrupted by the
+switch is released for later processing. `/health` and `mnemo_ops
+op=doctor` report deliberate disablement through `images.describer`.
+The zero value preserves automatic descriptions when Claude is installed.
+To stop that behavior without restarting, write:
+
+```json
+{ "image_description": { "disabled": true } }
+```
+
+These controls have different defaults: compaction/review and image
+description preserve their historical enabled defaults; streaming and
+hosted vault features require opt-in. A credential alone does not enable
+the latter. Plugin internals are operator code, controlled at plugin level.
+
 **Anthropic Admin API (cost reconciliation, 🎯T63).** Disabled by
 default. The reconciler — which fetches authoritative daily costs
 from the Admin API to populate `reconciled_costs` — only starts when
