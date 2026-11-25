@@ -513,6 +513,39 @@ or run `mnemo --help-agent`.
 Every MCP tool is also a shell command: drop the `mnemo_` prefix and
 hyphenate the rest.
 
+| Command | Purpose |
+|---|---|
+| `mnemo search` | Search across indexed corpora |
+| `mnemo sessions` | Browse recent sessions |
+| `mnemo read-session` | Read a session by id, prefix, repo, or latest shorthand |
+| `mnemo compacted-session` | Read summaries and the addenda tail |
+| `mnemo session-structure` | Inspect session structure |
+| `mnemo locate-uuid` | Find an entry by UUID |
+| `mnemo recent-activity` | Activity by repository |
+| `mnemo status` | Index freshness and session status |
+| `mnemo stats` | Index totals |
+| `mnemo repos` | Repository inventory |
+| `mnemo usage` | Token usage and estimated costs |
+| `mnemo hours` | Attended and agent hours |
+| `mnemo query` | Read-only SQL and schema catalogue |
+| `mnemo rework-history` | Prior attempts at a target |
+| `mnemo vault` | Vault status, export, and maintenance |
+| `mnemo ops` | Operational diagnostics and controls |
+| `mnemo thread` | List, show, create, archive, and open threads |
+| `mnemo resume` | Reopen a session in its working directory |
+| `mnemo budget` | Spend, projection, and throttle state |
+| `mnemo register-mcp` | Register this daemon with a client |
+| `mnemo unregister-mcp` | Remove a client registration |
+| `mnemo install-service` | Install the OS service definition |
+| `mnemo uninstall-service` | Remove the OS service definition |
+| `mnemo diagnose` | Check the daemon and registrations |
+| `mnemo print-endpoint` | Print the MCP endpoint |
+| `mnemo print-federated-addr` | Print the mTLS listen address |
+| `mnemo ping-peer` | Probe a federation peer |
+| `mnemo edge` | Manage federation edges |
+| `mnemo replay-files` | Re-ingest transcript files |
+| `mnemo dedupe-entries` | Remove duplicate rows while the daemon is stopped |
+
 ```bash
 mnemo search qr pairing protocol --repo mnemo --limit 5
 mnemo status --days 3
@@ -530,6 +563,61 @@ non-zero.
 
 The command surface is derived from the tools' own schemas rather than
 written by hand, so it cannot drift from what an agent sees.
+
+### Operational commands
+
+Use these through `mnemo ops <op>` or `mnemo_ops(op=...)`:
+
+| Operation | Purpose |
+|---|---|
+| `op=doctor` | Run health diagnostics |
+| `op=compactor` | Inspect the compaction queue and breaker |
+| `op=divergence` | Report gaps between desired and indexed state |
+| `op=backup_status` | Inspect retained and staged backups |
+| `op=backup_now` | Take a retained snapshot |
+| `op=restore` | Retrieve compacted context; requires a session id |
+| `op=budget` | Budget, projection, throttling, and top agent trees |
+| `op=agent_trees` | Attribute cost to whole agent trees |
+| `op=compress_status` | Compression accounting and backfill state |
+| `op=compress_train` | Train a compression dictionary |
+| `op=compress_gc` | Repack historical rows |
+| `op=dedupe_entries` | Inspect duplicates; `apply=true` removes them |
+
+### Budgeting and outbound calls
+
+Set a monthly cap in `~/.mnemo/config.json`:
+
+```json
+{
+  "pricing": { "enabled": true },
+  "budget": { "monthly_cap_usd": 500, "timezone": "Australia/Sydney" }
+}
+```
+
+`mnemo budget`, `mnemo_ops(op=budget)` and the dashboard report spend,
+projection and soft-limit throttling. Throttling delays work mnemo starts
+itself; it does not stop agents started independently by the owner.
+`mnemo_ops(op=agent_trees)` attributes a fan-out's aggregate cost. With no
+rate card enabled, usage remains counted but unpriced, rather than $0.
+
+Transcript ingestion reads local files. Enrichment has separate controls:
+
+| Outbound path | Default and control |
+|---|---|
+| Admin cost reconciliation | Off; needs `cost_reconciliation.enabled=true` and an admin API key |
+| Model rate card | Off; `pricing.enabled=true` allows its public download |
+| CLIP models/dependencies | Off; `image_embeddings.enabled=true` allows downloads |
+| Vault embeddings and LLM labels | Local heuristic/bigram defaults; hosted engines require their config choice and API key |
+| Federation | Off unless `linked_instances` names peers |
+| Compaction and summary review | Historical enabled default; `summariser.disabled=true` stops them |
+| Streaming spans | Off; enabled explicitly by `streaming_segmentation.enabled` |
+| Image descriptions | Historical enabled default when Claude is installed; `image_description.disabled=true` stops new calls live |
+| GitHub mirrors | Session-discovered GitHub repos are polled when authenticated `gh` is available |
+
+A key alone does not enable the features that require both configuration
+and a key. The historical model-worker and GitHub defaults above are
+exceptions to an all-opt-in posture. See the provider-path audit and
+per-feature details in [CLAUDE.md](CLAUDE.md#external-api-egress).
 
 ## Federation across linked instances
 

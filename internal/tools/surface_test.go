@@ -33,6 +33,18 @@ func TestReadmeToolLedger(t *testing.T) {
 	}
 }
 
+func TestReadmeListsEveryOperationalOp(t *testing.T) {
+	body, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range opsOps.names() {
+		if !strings.Contains(string(body), "`op="+name+"`") {
+			t.Errorf("README omits operational op %s", name)
+		}
+	}
+}
+
 // registeredToolNames returns what Tools() actually registers.
 func registeredToolNames(t *testing.T) map[string]bool {
 	t.Helper()
