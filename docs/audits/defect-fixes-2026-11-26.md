@@ -28,7 +28,7 @@ go test -tags sqlite_fts5 -count=1 -timeout=5m -v -run TestHunt ./internal/store
 
 All seven findings failed for the reported reasons before any product fixes.
 
-The following commands omit only the common isolation environment described above. Pueue IDs refer to this run; raw logs are saved in the ignored `bin/fix-hunt-evidence.json` for local review.
+The following commands omit only the common isolation environment described above. Pueue IDs refer to this run. Raw logs for the full gate and recovery tasks (1997, 2003, 2006, 2007) are saved in the ignored `bin/fix-hunt-evidence.json` for local review. Earlier tasks had already left the shared queue before archival; their deciding lines were observed during this session and are recorded below.
 
 ## Finding 1: stale compression overwrites a refresh — reproduced and fixed
 
@@ -154,7 +154,7 @@ The required `make bullseye` was run **once**, through Pueue group `default`, ta
 
 One failure concerned this change: the read ratchet interpreted the FTS INSERT target column named text as a bare read in the same SQL literal as its decoded source SELECT. Commit `26c49aa` separates the decoded source read and binds the FTS delete values. The guard was not relaxed.
 
-Other failures were caused by the test environment described above: snapshot and replay live-tree refusals, ancestor-ledger discovery, overlong Unix socket paths, fixture HOME overrides and watcher paths inside the checkout's bin directory. Targeted diagnosis **2003** reproduced the causes. The snapshot/replay/targets/proxy/cursor/whatsup and filesystem watcher failures all disappear with ordinary temporary directories and no global MNEMO_HOME override.
+Other failures were caused by the test environment described above: snapshot and replay live-tree refusals, ancestor-ledger discovery, overlong Unix socket paths and fixture HOME overrides. Targeted diagnosis **2003** reproduced these causes. The snapshot/replay/targets/proxy/cursor/whatsup failures all disappear with ordinary temporary directories and no global MNEMO_HOME override. The filesystem watcher test also passed after those environment changes.
 
 Pueue **2006** reran **every named test that failed in 1997**, plus the late-sidecar and watcher regressions, with `-count=1`; all six selected packages passed. Deciding lines include:
 
