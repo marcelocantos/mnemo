@@ -172,6 +172,15 @@ func backupWith(srcPath, destPath string, args *BackupArgs) (_ Result, err error
 		return Result{}, fmt.Errorf("destPath must end in %s: %s", ExtZstd, destPath)
 	}
 	destDir := filepath.Dir(destPath)
+	// Include pre-migration and direct callers in collision avoidance.
+	// Publication below is still exclusive: two processes can choose the
+	// same free name, and neither is allowed to replace the other's copy.
+	if tag, at, ok := parseFilename(filepath.Base(destPath)); ok {
+		destPath, err = uniqueDest(destDir, tag, at)
+		if err != nil {
+			return Result{}, err
+		}
+	}
 
 	// VACUUM INTO target. Same directory as destPath so the eventual gzip
 	// rename is on the same filesystem.
@@ -208,17 +217,20 @@ func backupWith(srcPath, destPath string, args *BackupArgs) (_ Result, err error
 	}
 
 	step(fmt.Sprintf("compressing %d MB snapshot", rawInfo.Size()/(1<<20)))
-	// Own the destination namespace's cleanup here rather than trusting
-	// the compressor to tidy up after itself. compressFile does remove
-	// its own .tmp on error, but this function's documented contract is
-	// that a failure leaves NOTHING behind, and a contract that depends
-	// on a collaborator's diligence is one refactor from being false.
-	defer func() {
-		if err != nil {
-			os.Remove(destPath + ".tmp")
-		}
-	}()
-	size, err := compressFileFn(tmpDBPath, destPath)
+	compressed, err := os.CreateTemp(destDir, "mnemo-*.db.zst.tmp")
+	if err != nil {
+		return Result{}, err
+	}
+	privatePath := compressed.Name()
+	if err := compressed.Close(); err != nil {
+		os.Remove(privatePath)
+		return Result{}, err
+	}
+	markTempLive(privatePath)
+	defer markTempDone(privatePath)
+	defer os.Remove(privatePath)
+	defer os.Remove(privatePath + ".tmp")
+	size, err := compressFileFn(tmpDBPath, privatePath)
 	if err != nil {
 		return Result{}, err
 	}
@@ -231,10 +243,15 @@ func backupWith(srcPath, destPath string, args *BackupArgs) (_ Result, err error
 	// leave nothing. Decompression validates the frame's XXH64 checksum
 	// end to end and costs seconds at zstd speeds.
 	step("verifying compressed snapshot")
-	if err := verifyCompressed(destPath, rawInfo.Size()); err != nil {
-		os.Remove(destPath)
+	if err := verifyCompressed(privatePath, rawInfo.Size()); err != nil {
 		return Result{}, err
 	}
+	// Link publishes a complete file atomically and refuses an existing
+	// destination. Rename would silently destroy the previous snapshot.
+	if err := os.Link(privatePath, destPath); err != nil {
+		return Result{}, fmt.Errorf("publish compressed backup: %w", err)
+	}
+	syncDir(destDir)
 
 	return Result{
 		Path:           destPath,
