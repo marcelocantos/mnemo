@@ -136,8 +136,15 @@ func RetainPlaced(pl Placement, tag Tag, written string, r Retention) ([]string,
 		return nil, err
 	}
 	var removed []string
+	// List is newest first. Completion order is not snapshot order: a
+	// slow older backup must not discard a newer one that finished first.
+	kept := ""
 	for _, b := range list {
-		if b.Tag != tag || b.Path == written {
+		if b.Tag != tag {
+			continue
+		}
+		if kept == "" {
+			kept = b.Path
 			continue
 		}
 		if err := os.Remove(b.Path); err != nil {
@@ -148,7 +155,7 @@ func RetainPlaced(pl Placement, tag Tag, written string, r Retention) ([]string,
 		_ = os.Remove(progressPath(b.Path))
 		removed = append(removed, b.Path)
 		slog.Info("backup staging: newer snapshot replaces one still waiting for the destination",
-			"removed", b.Name, "kept", filepath.Base(written))
+			"removed", b.Name, "kept", filepath.Base(kept))
 	}
 	st := readStagingState(pl.Dir)
 	if st.WaitingSince.IsZero() {
