@@ -871,6 +871,10 @@ func registerFanoutTools(s *server.MCPServer, h *tools.Handler, fed *federation.
 // entirely; the daemon makes no outbound peer calls and accepts no
 // inbound mTLS connections.
 func runServe(ctx context.Context, addr string, implicitDefault bool, federatedAddr string) error {
+	// Losing singleton ownership must stop every worker, including store
+	// pools which only stop on Close. Use the ordinary bounded drain.
+	ctx, cancelServe := context.WithCancel(ctx)
+	defer cancelServe()
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
 	})))
@@ -980,11 +984,19 @@ func runServe(ctx context.Context, addr string, implicitDefault bool, federatedA
 		bgLease, lerr = upgrade.NewLease(&upgrade.LeaseArgs{
 			Path:     upgrade.DefaultLeasePath(homeForLease),
 			HolderID: upgrade.DefaultHolderID(),
+			OnLost: func() {
+				slog.Error("background lease lost; draining daemon to stop singleton workers")
+				cancelServe()
+			},
 		})
 		if lerr != nil {
 			slog.Warn("background lease unavailable", "err", lerr)
 		} else {
 			reg.SetLease(bgLease)
+			defer func() {
+				reg.Close()
+				reg.ReleaseLease()
+			}()
 			if ok, aerr := bgLease.TryAcquire(); aerr != nil {
 				slog.Warn("background lease acquire failed", "err", aerr)
 			} else if ok {
@@ -1002,6 +1014,9 @@ func runServe(ctx context.Context, addr string, implicitDefault bool, federatedA
 					case <-ctx.Done():
 						return
 					case <-t.C:
+						if ctx.Err() != nil {
+							return
+						}
 						if bgLease.Held() {
 							continue
 						}
@@ -1076,7 +1091,9 @@ func runServe(ctx context.Context, addr string, implicitDefault bool, federatedA
 			return nil
 		},
 		DrainOld: func(ctx context.Context) error {
-			reg.ReleaseLease()
+			// Keep singleton ownership until the old backend actually
+			// stops its workers in runServe's drain. Pinned sessions can
+			// keep this backend alive throughout the affinity wait.
 			if homeForLease == "" || !upgrade.RouteConfigured(homeForLease) {
 				return restartManagedDaemon(ctx)
 			}
@@ -1607,11 +1624,11 @@ func runServe(ctx context.Context, addr string, implicitDefault bool, federatedA
 		// Ordered graceful drain (🎯T97.1), bounded by drainDeadline:
 		//   1. stop intake      — refuse new MCP/HTTP/federated requests,
 		//                          let in-flight ones finish
-		//   2. release lease     — seam for 🎯T97.4 (no-op until it exists)
-		//   3. stop workers      — cancel per-user worker contexts
-		//   4. quiesce read pool — close each readDB
-		//   5. checkpoint writer — PRAGMA wal_checkpoint(TRUNCATE)
-		// Steps 3–5 are driven by reg.Close(), which is idempotent, so the
+		//   2. stop workers      — cancel per-user worker contexts
+		//   3. quiesce read pool — close each readDB
+		//   4. checkpoint writer — PRAGMA wal_checkpoint(TRUNCATE)
+		//   5. release lease     — only after workers have stopped
+		// Steps 2–4 are driven by reg.Close(), which is idempotent, so the
 		// deferred reg.Close() above is a harmless second call. If the whole
 		// sequence overruns drainDeadline we hard-exit — safe under crash-only
 		// durability (residual WAL frames replay on the next start).
@@ -1637,13 +1654,12 @@ func runServe(ctx context.Context, addr string, implicitDefault bool, federatedA
 				force = append(force, fedSrv)
 			}
 			drainIntake(drainIntakeGrace, graceful, force)
-			// 2. Release singleton background lease (🎯T97.4) so a peer
-			// backend can acquire and start ingest/compaction.
-			slog.Info("drain: releasing background lease")
-			reg.ReleaseLease()
-			// 3–5. Stop workers, quiesce read pools, checkpoint each writer.
+			// Stop workers, quiesce read pools, checkpoint each writer.
 			slog.Info("drain: stopping workers + checkpointing stores")
 			reg.Close()
+			// Only now may a peer start singleton background work.
+			slog.Info("drain: releasing background lease")
+			reg.ReleaseLease()
 		}()
 		select {
 		case <-drained:

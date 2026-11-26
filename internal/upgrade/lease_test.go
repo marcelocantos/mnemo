@@ -22,10 +22,12 @@ func TestLeaseExclusiveHoldAndHandoff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = a.Release() })
 	b, err := NewLease(&LeaseArgs{Path: path, HolderID: "b", TTL: time.Second, Now: now})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = b.Release() })
 
 	ok, err := a.TryAcquire()
 	if err != nil || !ok {
@@ -49,6 +51,14 @@ func TestLeaseExclusiveHoldAndHandoff(t *testing.T) {
 
 	// Crash a: stop heartbeats and advance clock past TTL.
 	a.SetRunningBackground(false)
+	// A real crash closes the OS handle even when the heartbeat file
+	// remains. Simulate that here, not just a paused heartbeat loop.
+	a.mu.Lock()
+	if err := a.guard.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a.guard = nil
+	a.mu.Unlock()
 	// Simulate crash without clean Release — just forget hold in memory
 	// but leave stale file; advance clock.
 	clock = clock.Add(2 * time.Second)
@@ -90,6 +100,7 @@ func TestLeaseReleaseAllowsOther(t *testing.T) {
 	now := func() time.Time { return clock }
 	a, _ := NewLease(&LeaseArgs{Path: path, HolderID: "a", TTL: time.Second, Now: now})
 	b, _ := NewLease(&LeaseArgs{Path: path, HolderID: "b", TTL: time.Second, Now: now})
+	t.Cleanup(func() { _ = a.Release(); _ = b.Release() })
 	if ok, _ := a.TryAcquire(); !ok {
 		t.Fatal("a")
 	}
