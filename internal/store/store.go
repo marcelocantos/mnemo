@@ -5101,6 +5101,8 @@ func (s *Store) Watch(ctx context.Context) error {
 	poller := fswatch.NewPollTracker(2*time.Minute, fswatch.DefaultPollMaxPerTick)
 	pollTick := time.NewTicker(watchPollInterval)
 	defer pollTick.Stop()
+	toolOutputTick := time.NewTicker(toolOutputRetryInterval)
+	defer toolOutputTick.Stop()
 
 	// canonPath gives an event path the spelling IngestAll and the safety
 	// poll key it by: symlinks resolved (FSEvents reports /private/var for
@@ -5222,6 +5224,16 @@ func (s *Store) Watch(ctx context.Context) error {
 				return nil
 			}
 			slog.Error("watcher error", "err", err)
+		case <-toolOutputTick.C:
+			// Sidecars can appear after the JSONL cursor has advanced.
+			// Retry unresolved previews even when the transcript is idle.
+			if s.Have(CapSchemaCurrent) && s.CompressionReady() {
+				db.enqueue("tool-output-retry", func() {
+					if _, err := s.ToolOutputBackfill(ctx); err != nil && ctx.Err() == nil {
+						slog.Warn("tool output retry failed", "err", err)
+					}
+				})
+			}
 		case <-pollTick.C:
 			var candN int
 			s.safetyPoll(poller, func(path string) {
