@@ -1085,8 +1085,11 @@ func (s *Store) compressBackfill(ctx context.Context, fs familySpec, family stri
 	if fs.extraSet != "" {
 		extra = ", " + fs.extraSet
 	}
-	updateSQL := fmt.Sprintf(`UPDATE %[1]s SET %[2]s = %[4]s, %[3]s = ?, plain_len = ?, z_len = ?%[5]s WHERE id = ?`,
-		fs.table, fs.plainCol, fs.zCol, fs.sentinel, extra)
+	// Foreground ingest can refresh a mutable row while we encode. Only
+	// clear the plain bytes if they still describe the frame we verified.
+	updateSQL := fmt.Sprintf(`UPDATE %[1]s SET %[2]s = %[4]s, %[3]s = ?, plain_len = ?, z_len = ?%[5]s
+		WHERE id = ? AND %[3]s IS NULL AND COALESCE(%[6]s, '') = ?`,
+		fs.table, fs.plainCol, fs.zCol, fs.sentinel, extra, fs.readExpr)
 	maxSQL := fmt.Sprintf(`SELECT COALESCE(MAX(id), 0) FROM %s`, fs.table)
 	enc := s.codec.encoder(family)
 	var walDirty int64 // compressed bytes written since the last checkpoint
@@ -1140,6 +1143,7 @@ func (s *Store) compressBackfill(ctx context.Context, fs familySpec, family stri
 			z        []byte
 			saved    int64
 			plainLen int
+			plain    string
 		}
 		var (
 			toWrite   []packed
@@ -1164,14 +1168,12 @@ func (s *Store) compressBackfill(ctx context.Context, fs familySpec, family stri
 				return fmt.Errorf("%s id %d: round-trip mismatch (%v); backfill halted", fs.table, r.id, err)
 			}
 			d := int64(len(r.text) - len(z))
-			toWrite = append(toWrite, packed{id: r.id, z: z, saved: d, plainLen: len(r.text)})
-			saved += d
-			zBytes += int64(len(z))
+			toWrite = append(toWrite, packed{id: r.id, z: z, saved: d, plainLen: len(r.text), plain: r.text})
 		}
 		encodeDur = time.Since(encodeStart)
 
 		writeStart := time.Now()
-		var skipped int64
+		var skipped, compressed int64
 		var lastSkipErr error
 		if len(toWrite) > 0 {
 			tx, err := s.writeDB.BeginTx(ctx, nil)
@@ -1184,7 +1186,8 @@ func (s *Store) compressBackfill(ctx context.Context, fs familySpec, family stri
 				return err
 			}
 			for _, w := range toWrite {
-				if _, err := stmt.ExecContext(ctx, w.z, w.plainLen, len(w.z), w.id); err != nil {
+				result, err := stmt.ExecContext(ctx, w.z, w.plainLen, len(w.z), w.id, w.plain)
+				if err != nil {
 					// One unwritable row must not strand the family
 					// (🎯T169). entries.raw carries materialised twins in
 					// extraSet, and writing them can collide with the
@@ -1210,6 +1213,15 @@ func (s *Store) compressBackfill(ctx context.Context, fs familySpec, family stri
 					tx.Rollback()
 					return err
 				}
+				n, err := result.RowsAffected()
+				if err != nil {
+					stmt.Close()
+					tx.Rollback()
+					return err
+				}
+				compressed += n
+				saved += n * w.saved
+				zBytes += n * int64(len(w.z))
 			}
 			stmt.Close()
 			if err := tx.Commit(); err != nil {
@@ -1219,7 +1231,7 @@ func (s *Store) compressBackfill(ctx context.Context, fs familySpec, family stri
 		writeDur := time.Since(writeStart)
 
 		res.Rows += int64(len(batch))
-		res.Compressed += int64(len(toWrite)) - skipped
+		res.Compressed += compressed
 		res.Saved += saved
 		res.Skipped += skipped
 		if lastSkipErr != nil {
