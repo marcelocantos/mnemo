@@ -71,3 +71,41 @@ func TestHuntReplicatorChecksEveryExistingChunk(t *testing.T) {
 		})
 	}
 }
+
+func TestHuntReplicatorFaultKeepsStaging(t *testing.T) {
+	origChunk, origFault := replicaChunk, replicaFault
+	replicaChunk = 1024
+	defer func() {
+		replicaChunk = origChunk
+		replicaFault = origFault
+	}()
+	for _, mode := range []string{"write", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			staging, destDir := t.TempDir(), t.TempDir()
+			staged, good := stageRandom(t, staging, TagDaily, time.Unix(1_700_000_200, 0).UTC(), 4096)
+			final := filepath.Join(destDir, filepath.Base(staged))
+			body := append([]byte(nil), good...)
+			body[0] ^= 0xff
+			if err := os.WriteFile(final, body, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			replicaFault = func(string, int64) error {
+				if mode == "cancel" {
+					cancel()
+					return nil
+				}
+				return fmt.Errorf("injected destination write failure")
+			}
+			rep := &Replicator{Dest: destDir, StagingDir: staging, Retention: Retention{Keep: 2}}
+			_, err := rep.Pass(ctx)
+			if err == nil {
+				t.Fatal("destination fault reported success")
+			}
+			if _, statErr := os.Stat(staged); statErr != nil {
+				t.Fatalf("destination fault deleted staging: %v", statErr)
+			}
+		})
+	}
+}
