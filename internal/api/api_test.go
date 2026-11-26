@@ -4,20 +4,27 @@
 package api
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/marcelocantos/mnemo/internal/store"
 )
 
-// fakeBackend is a minimal stub that satisfies store.Backend for handler tests.
+func TestHTTPBackendSurface(t *testing.T) {
+	port := reflect.TypeOf((&Handler{}).resolve).Out(0)
+	const methods = 9
+	if port.NumMethod() != methods {
+		t.Fatalf("HTTP backend has %d methods, want %d; review every new dependency", port.NumMethod(), methods)
+	}
+}
+
+// fakeBackend is a minimal stub that satisfies the HTTP Backend for handler tests.
 // Only the methods called by the api handlers are implemented; the rest panic
 // so any unexpected call is immediately visible.
 type fakeBackend struct {
@@ -35,15 +42,8 @@ func (f *fakeBackend) AgentTrees(store.AgentTreeParams) ([]store.AgentTree, erro
 	return nil, nil
 }
 
-func (f *fakeBackend) BudgetStatusNow(store.BudgetConfig, time.Time) (*store.BudgetStatus, error) {
-	return &store.BudgetStatus{}, nil
-}
-
 func (f *fakeBackend) Usage(p store.UsageParams) (*store.UsageResult, error) {
 	return f.usageResult, nil
-}
-func (f *fakeBackend) Hours(store.HoursParams) (*store.HoursReport, error) {
-	return &store.HoursReport{}, nil
 }
 func (f *fakeBackend) ListSessions(sessionType string, minMessages int, limit int, projectFilter, repoFilter, workTypeFilter string) ([]store.SessionInfo, error) {
 	return f.sessions, nil
@@ -62,202 +62,13 @@ func (f *fakeBackend) ReadSession(sessionID string, role string, offset int, lim
 }
 
 // Unimplemented methods — panic on unexpected call.
-func (f *fakeBackend) Search(query string, limit int, sessionType, repoFilter string, contextBefore, contextAfter int, substantiveOnly bool) ([]store.SearchResult, error) {
-	panic("unexpected Search call")
-}
-func (f *fakeBackend) AttachSegmentExpand(results []store.SearchResult, mode string) ([]store.SearchResult, error) {
-	panic("unexpected AttachSegmentExpand call")
-}
-func (f *fakeBackend) QuerySegments(q store.SegmentQuery) ([]store.TopicSegment, error) {
-	panic("unexpected QuerySegments call")
-}
-func (f *fakeBackend) ListRepos(filter string) ([]store.RepoInfo, error) {
-	panic("unexpected ListRepos call")
-}
-func (f *fakeBackend) ResolveNonce(nonce string) (string, error) {
-	panic("unexpected ResolveNonce call")
-}
-func (f *fakeBackend) Status(days int, repoFilter string, maxSessions int, maxExcerpts int, truncateLen int) (*store.StatusResult, error) {
-	panic("unexpected Status call")
-}
-func (f *fakeBackend) UpsertReconciledCost(date string, costUSD float64) error {
-	panic("unexpected UpsertReconciledCost call")
-}
-func (f *fakeBackend) SearchMemories(query string, memType string, project string, limit int) ([]store.MemoryInfo, error) {
-	panic("unexpected SearchMemories call")
-}
-func (f *fakeBackend) GetMemory(project, name string) (*store.MemoryInfo, error) {
-	panic("unexpected GetMemory call")
-}
-func (f *fakeBackend) SearchSkills(query string, limit int) ([]store.SkillInfo, error) {
-	panic("unexpected SearchSkills call")
-}
-func (f *fakeBackend) SearchClaudeConfigs(query string, repo string, limit int) ([]store.ClaudeConfigInfo, error) {
-	panic("unexpected SearchClaudeConfigs call")
-}
-func (f *fakeBackend) SearchAuditLogs(query string, repo string, skill string, limit int) ([]store.AuditEntryInfo, error) {
-	panic("unexpected SearchAuditLogs call")
-}
-func (f *fakeBackend) SearchTargets(query string, repo string, status string, limit int) ([]store.TargetInfo, error) {
-	panic("unexpected SearchTargets call")
-}
-func (f *fakeBackend) SearchPlans(query string, repo string, limit int) ([]store.PlanInfo, error) {
-	panic("unexpected SearchPlans call")
-}
-func (f *fakeBackend) SearchDocs(query string, repo string, kind string, limit int) ([]store.DocInfo, error) {
-	panic("unexpected SearchDocs call")
-}
-func (f *fakeBackend) SearchSynthesis(query string, taxonomy string, repo string, limit int) ([]store.DocInfo, error) {
-	panic("unexpected SearchSynthesis call")
-}
-func (f *fakeBackend) WhoRan(pattern string, days int, repoFilter string, limit int) ([]store.WhoRanResult, error) {
-	panic("unexpected WhoRan call")
-}
-func (f *fakeBackend) Permissions(days int, repoFilter string, limit int) (*store.PermissionsResult, error) {
-	panic("unexpected Permissions call")
-}
-func (f *fakeBackend) SearchCI(query string, repo string, conclusion string, days int, limit int) ([]store.CIRun, error) {
-	panic("unexpected SearchCI call")
-}
-func (f *fakeBackend) DefineTemplate(name, description, queryText string, paramNames []string) error {
-	panic("unexpected DefineTemplate call")
-}
-func (f *fakeBackend) EvaluateTemplate(name string, params map[string]string) ([]map[string]any, error) {
-	panic("unexpected EvaluateTemplate call")
-}
-func (f *fakeBackend) ListTemplates() ([]store.QueryTemplate, error) {
-	panic("unexpected ListTemplates call")
-}
-func (f *fakeBackend) LiveSessions() map[string]int { panic("unexpected LiveSessions call") }
-func (f *fakeBackend) Predecessor(sessionID string) (string, error) {
-	panic("unexpected Predecessor call")
-}
-func (f *fakeBackend) Successor(sessionID string) (string, error) {
-	panic("unexpected Successor call")
-}
-func (f *fakeBackend) Chain(sessionID string) ([]store.ChainLink, error) {
-	panic("unexpected Chain call")
-}
-func (f *fakeBackend) UnifiedSearchOpts(string, store.UnifiedOpts, time.Time) (*store.UnifiedSearchResult, error) {
-	panic("unexpected UnifiedSearchOpts call")
-}
-func (f *fakeBackend) SearchDecisions(query string, repo string, days int, limit int) ([]store.DecisionInfo, error) {
-	panic("unexpected SearchDecisions call")
-}
-func (f *fakeBackend) PostNote(p store.NotePostParams) (*store.Note, error) {
-	panic("unexpected PostNote call")
-}
-func (f *fakeBackend) RecvNotes(p store.NoteRecvParams) ([]store.Note, error) {
-	panic("unexpected RecvNotes call")
-}
-func (f *fakeBackend) ListNotes(p store.NoteListParams) ([]store.Note, error) {
-	panic("unexpected ListNotes call")
-}
-func (f *fakeBackend) SearchGitHubActivity(query string, repo string, state string, author string, activityType string, days int, limit int) ([]store.GitHubActivityResult, error) {
-	panic("unexpected SearchGitHubActivity call")
-}
-func (f *fakeBackend) SearchCommits(query string, repo string, author string, days int, limit int) ([]store.GitCommit, error) {
-	panic("unexpected SearchCommits call")
-}
-func (f *fakeBackend) DiscoverPatterns(days int, repoFilter string, minOccurrences int) ([]store.PatternCandidate, error) {
-	panic("unexpected DiscoverPatterns call")
-}
-func (f *fakeBackend) ListPatterns(q store.PatternQuery) ([]store.PatternCandidate, error) {
-	panic("unexpected ListPatterns call")
-}
-func (f *fakeBackend) SearchImages(query string, repo string, session string, days int, limit int) ([]store.ImageSearchResult, error) {
-	panic("unexpected SearchImages call")
-}
-func (f *fakeBackend) SearchImagesFiltered(query string, repo string, session string, days int, limit int, searchFields string) ([]store.ImageSearchResult, error) {
-	panic("unexpected SearchImagesFiltered call")
-}
-func (f *fakeBackend) SearchImagesSemantic(query string, repo string, session string, days int, limit int) ([]store.ImageSearchResult, error) {
-	panic("unexpected SearchImagesSemantic call")
-}
-func (f *fakeBackend) SearchImagesSimilar(similarTo int, repo string, session string, days int, limit int) ([]store.ImageSearchResult, error) {
-	panic("unexpected SearchImagesSimilar call")
-}
-func (f *fakeBackend) ToolResult(sessionID, toolUseID string, offset, truncateLen int) (*store.ToolResultPayload, error) {
-	panic("unexpected ToolResult call")
-}
-func (f *fakeBackend) ChainCompactions(sessionID string) ([]store.Compaction, error) {
-	panic("unexpected ChainCompactions call")
-}
-func (f *fakeBackend) CompactionsForConnection(connectionID string) ([]store.Compaction, error) {
-	panic("unexpected CompactionsForConnection call")
-}
-func (f *fakeBackend) ListCompactions(sessionID string, limit int) ([]store.Compaction, error) {
-	panic("unexpected ListCompactions call")
-}
 func (f *fakeBackend) ResolveSessionRef(ref string) (store.SessionRef, error) {
 	panic("unexpected ResolveSessionRef call")
 }
 
-func (f *fakeBackend) CompactedView(sessionID string, addendaLimit int) (*store.SessionCompactedView, error) {
-	panic("unexpected CompactedView call")
-}
-func (f *fakeBackend) SessionTokens(sessionID string) (int64, int64, error) {
-	panic("unexpected SessionTokens call")
-}
-func (f *fakeBackend) CompactionTokens(sessionID string) (int64, int64, error) {
-	panic("unexpected CompactionTokens call")
-}
-func (f *fakeBackend) RecordConnectionOpen(connectionID string, pid int, acceptedAt time.Time) {
-	panic("unexpected RecordConnectionOpen call")
-}
-func (f *fakeBackend) RecordConnectionSession(connectionID, sessionID string) {
-	panic("unexpected RecordConnectionSession call")
-}
-func (f *fakeBackend) ConnectionsForSession(sessionID string) ([]store.ConnectionSession, error) {
-	panic("unexpected ConnectionsForSession call")
-}
-func (f *fakeBackend) InferChainHeuristic(sessionID string, limit int) ([]store.ChainCandidate, error) {
-	panic("unexpected InferChainHeuristic call")
-}
-func (f *fakeBackend) SessionStructure(sessionID string) (*store.SessionStructure, error) {
-	panic("unexpected SessionStructure call")
-}
-func (f *fakeBackend) LocateUUID(prefix string, contextBefore, contextAfter int) ([]store.UUIDMatch, error) {
-	panic("unexpected LocateUUID call")
-}
-func (f *fakeBackend) ReworkHistory(targetID string, repo string, limit int) ([]store.ReworkAttempt, error) {
-	panic("unexpected ReworkHistory call")
-}
-
-func (f *fakeBackend) DBPath() string                              { return "" }
-func (f *fakeBackend) BackupDir() string                           { return "" }
-func (f *fakeBackend) BackupStagingDir() string                    { return "" }
-func (f *fakeBackend) StreamDivergences() []store.StreamDivergence { return nil }
-func (f *fakeBackend) SourceDrift() store.SourceDriftReport        { return store.SourceDriftReport{} }
-func (f *fakeBackend) RecordVaultOutput(notePath, entityKind, entityID, contentHash string, writtenAt time.Time) error {
-	return nil
-}
-func (f *fakeBackend) ScanVaultOrphans(vaultPath string) (store.VaultOrphans, error) {
-	return store.VaultOrphans{}, nil
-}
-func (f *fakeBackend) RemoveVaultManifestRow(notePath string) error { return nil }
-func (f *fakeBackend) RunCluster(ctx context.Context, args store.ClusterRunArgs) (*store.ClusterRunResult, error) {
-	panic("unexpected RunCluster call")
-}
-func (f *fakeBackend) InspectTheme(ref string) (*store.ThemeInspect, error) {
-	panic("unexpected InspectTheme call")
-}
-func (f *fakeBackend) PinTheme(themeID string, unpin bool, reason string) error {
-	panic("unexpected PinTheme call")
-}
-func (f *fakeBackend) SetThemeOverride(themeID, directive, payload string) error {
-	panic("unexpected SetThemeOverride call")
-}
-func (f *fakeBackend) LatestClusterRun() (*store.ClusterRunResult, error) {
-	panic("unexpected LatestClusterRun call")
-}
-func (f *fakeBackend) ListThemes(includeArchived bool) ([]store.ThemeSummary, error) {
-	panic("unexpected ListThemes call")
-}
-
 // newTestHandler returns a Handler and ServeMux wired up with a fakeBackend.
 func newTestHandler(fb *fakeBackend) (*Handler, *http.ServeMux) {
-	h := New(func(string) (store.Backend, error) { return fb, nil })
+	h := New(func(string) (Backend, error) { return fb, nil })
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)
 	return h, mux
@@ -449,7 +260,7 @@ func TestGetOnlyRejectsPost(t *testing.T) {
 }
 
 func TestResolveError(t *testing.T) {
-	h := New(func(string) (store.Backend, error) {
+	h := New(func(string) (Backend, error) {
 		return nil, fmt.Errorf("no backend")
 	})
 	mux := http.NewServeMux()

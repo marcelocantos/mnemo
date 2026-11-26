@@ -36,6 +36,10 @@ type Config struct {
 	// skipped at ingest/watch time rather than failing.
 	ExtraProjectDirs []string `json:"extra_project_dirs,omitempty"`
 
+	// TranscriptExclusions are ordered gitignore-style globs matched against
+	// transcript paths or session cwds. They do not exclude document artifacts.
+	TranscriptExclusions []string `json:"transcript_exclusions,omitempty"`
+
 	// SynthesisRoots are filesystem roots walked by the synthesis-doc
 	// indexer (🎯T34) to index analysis/research/design/planning docs
 	// under docs/{papers,design,analysis,plans}/ plus docs/audit-log.md
@@ -85,6 +89,12 @@ type Config struct {
 	// See CLAUDE.md § External API egress.
 	ImageEmbeddings ImageEmbeddingsConfig `json:"image_embeddings,omitempty"`
 
+	// ImageDescription can stop Claude image description without a restart.
+	// The zero value preserves historical automatic description.
+	ImageDescription struct {
+		Disabled bool `json:"disabled,omitempty"`
+	} `json:"image_description,omitempty"`
+
 	// Summariser selects the claudia Task provider + model for mnemo-
 	// spawned LLM workers: compactor, CLAUDE.md reviewer, and streaming
 	// segmenter. Image description stays on Claude Code (separate path).
@@ -97,12 +107,6 @@ type Config struct {
 	// ImageEmbeddings — an ambient capability is not consent.
 	// Model, when empty, inherits Summariser.Model / provider defaults.
 	StreamingSegmentation StreamingSegmentationConfig `json:"streaming_segmentation,omitempty"`
-
-	// TodoGlobs are extra repo-relative globs (filepath.Match semantics)
-	// that the TODO indexer matches when discovering TODO files (🎯T78),
-	// beyond the default TODO.md / todos.md names found at any depth.
-	// E.g. ["TASKS.md", "docs/roadmap.md"]. Empty → defaults only.
-	TodoGlobs []string `json:"todo_globs,omitempty"`
 
 	// DisableHealthNotifications turns off self-diagnostics notifications
 	// (🎯T83). They are opt-out — enabled by default, fail-severity only,

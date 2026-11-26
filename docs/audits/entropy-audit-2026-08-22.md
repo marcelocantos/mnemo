@@ -167,6 +167,9 @@ clients (Claude/Grok/Codex MCP, browser, Mnemo.app)
 
 ### ENT-001: `store.Backend` / `store.go` remain the change hub after the tool-surface ratchet
 
+- **Closed 2026-11-25:** HTTP consumes its own nine-method `api.Backend`;
+  its fake implements only those methods. `TestHTTPBackendSurface` fails
+  at the previous 73-method dependency and ratchets the reduced surface.
 - **Priority:** P1
 - **Dimensions:** Architecture topology; Change amplification; Local code quality
 - **Status:** observed fact
@@ -265,6 +268,9 @@ clients (Claude/Grok/Codex MCP, browser, Mnemo.app)
 
 ### ENT-003: Published tool-count and tool lists disagree with the ledger
 
+- **Closed 2026-11-25:** README tool tables match `toolConsumers` in
+  both directions, enforced by `TestReadmeToolLedger`; the missing hours
+  row and agent-guide session browsing bullets have been added.
 - **Priority:** P2
 - **Dimensions:** Documentation / governance; Redundancy / sources of truth
 - **Status:** observed fact
@@ -298,6 +304,9 @@ clients (Claude/Grok/Codex MCP, browser, Mnemo.app)
 
 ### ENT-004: Todo indexer was removed at the tool and ingest layers but not at config, watch, or schema
 
+- **Closed 2026-11-25:** The inert config field, setter and reload
+  wiring are removed; transcript watches no longer nominate TODO files.
+  Historical tables remain under the append-only schema policy.
 - **Priority:** P2
 - **Dimensions:** Redundancy / sources of truth; Change amplification
 - **Status:** observed fact
@@ -338,6 +347,10 @@ clients (Claude/Grok/Codex MCP, browser, Mnemo.app)
 
 ### ENT-005: `mnemo_search` still has two backends
 
+- **Closed 2026-11-25:** Expansion enriches message hits after unified
+  ranking. It preserves corpus scope, ranking and non-message hits;
+  `TestExpandedSearchKeepsUnifiedRankingAndCorpora` rejects a legacy
+  backend call. The isolated daemon contract test drives the MCP path.
 - **Priority:** P2
 - **Dimensions:** Redundancy / sources of truth; Change amplification
 - **Status:** observed fact
@@ -447,6 +460,10 @@ clients (Claude/Grok/Codex MCP, browser, Mnemo.app)
 
 ### ENT-008: Query-template and `WhoRan` APIs survived the tool deletion
 
+- **Closed 2026-11-25:** Unused query-template and command-history APIs,
+  their interface requirements and fake methods are removed. Historical
+  tables remain queryable. `TestRetiredQueryAPIsAbsent` prevents revival;
+  its method-name strings are the only remaining Go references.
 - **Priority:** P3
 - **Dimensions:** Local code quality; Change amplification
 - **Status:** observed fact
@@ -475,6 +492,10 @@ clients (Claude/Grok/Codex MCP, browser, Mnemo.app)
 
 ### ENT-009: `extractMetaFromFile` still uses the 1 MiB `bufio.Scanner` that T104 removed from ingest
 
+- **Closed 2026-11-25:** `TestExtractMetaFromFileReadsPastScannerCap`
+  and `TestMetadataBackfillReadsPastScannerCap` pass with an oversized
+  JSONL record; undoing the reader change makes both fail with empty
+  metadata. The latter checks the stored cwd, repo and topic after backfill.
 - **Priority:** P3
 - **Dimensions:** Local code quality; Correctness / verification
 - **Status:** observed fact
@@ -525,6 +546,11 @@ clients (Claude/Grok/Codex MCP, browser, Mnemo.app)
 
 ### ENT-011: Plugin in-process host evaluates operator JS in-process
 
+- **Closed 2026-11-25:** `TestInProcessHasNoFilesystemCapability`
+  drives the actual host and proxy: `os.Open` of a private sentinel path
+  is a ReferenceError. Injecting such a host function makes the test fail.
+  This proves the current capability boundary, not OS process isolation;
+  adding host capabilities remains a deliberate contract change.
 - **Priority:** P3
 - **Dimensions:** Security / dependencies
 - **Status:** inference

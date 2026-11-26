@@ -61,9 +61,11 @@ type FreshnessInfo struct {
 // project directory. All counts come from a bounded walk + stat.
 type TranscriptSource struct {
 	Path            string       `json:"path"`
+	Error           string       `json:"error,omitempty"`
 	Exists          bool         `json:"exists"`
 	Readable        bool         `json:"readable"`
 	TotalFiles      int          `json:"total_files"`
+	ExcludedFiles   int          `json:"excluded_files"`
 	UnknownOffset   int          `json:"unknown_offset_files"` // never ingested (no ingest_state row)
 	BehindFiles     int          `json:"behind_files"`         // on-disk size past the ingest offset
 	PendingBytes    int64        `json:"pending_bytes"`
@@ -150,11 +152,17 @@ func (s *Store) newestIndexedTimestamp() string {
 // on-disk vs indexed coverage. The ingest cursors (offset + recorded
 // size/mtime fingerprint, 🎯T68.6) classify each file's state.
 func (s *Store) transcriptSources() []TranscriptSource {
+	matcher, matchErr := loadTranscriptExclusions()
 	cursors := s.readIngestCursors()
 	dirs := s.projectDirs()
 	out := make([]TranscriptSource, 0, len(dirs))
 	for _, dir := range dirs {
 		ts := TranscriptSource{Path: dir}
+		if matchErr != nil {
+			ts.Error = "read transcript exclusions: " + matchErr.Error()
+			out = append(out, ts)
+			continue
+		}
 		info, err := os.Stat(dir)
 		if err != nil || !info.IsDir() {
 			out = append(out, ts) // Exists=false
@@ -168,6 +176,10 @@ func (s *Store) transcriptSources() []TranscriptSource {
 				return nil
 			}
 			ts.TotalFiles++
+			if matcher.Match(path, s.noteTranscriptCWD(path, "")) {
+				ts.ExcludedFiles++
+				return nil
+			}
 			mt := fi.ModTime().UTC()
 			if mt.After(newestMtime) {
 				newestMtime = mt

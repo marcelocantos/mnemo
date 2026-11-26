@@ -20,7 +20,7 @@ import (
 // rather than on raw BM25 scores that mean different things per index.
 func (h *callHandler) unifiedSearch(query, kindsArg string, limit int,
 	sessionType, repoFilter string, contextBefore, contextAfter int,
-	substantiveOnly bool, exclude, caller string, include bool,
+	substantiveOnly bool, exclude, caller string, include bool, expand string,
 ) (string, bool, error) {
 	var kinds []string
 	for _, k := range strings.Split(kindsArg, ",") {
@@ -48,6 +48,32 @@ func (h *callHandler) unifiedSearch(query, kindsArg string, limit int,
 	}, time.Now())
 	if err != nil {
 		return fmt.Sprintf("search failed: %v", err), true, nil
+	}
+	if expand != "" && expand != store.SegmentExpandNone {
+		var messages []store.SearchResult
+		var positions []int
+		for i, hit := range res.Hits {
+			if hit.Kind == "message" && hit.Message != nil {
+				messages = append(messages, *hit.Message)
+				positions = append(positions, i)
+			}
+		}
+		if len(messages) > 0 {
+			messages, err = h.mem.AttachSegmentExpand(messages, expand)
+			if err != nil {
+				return fmt.Sprintf("segment expand failed: %v", err), true, nil
+			}
+			if len(messages) != len(positions) {
+				return "segment expand changed the number of search hits", true, nil
+			}
+			for i, pos := range positions {
+				res.Hits[pos].Message = &messages[i]
+				if span := messages[i].Segment; span != nil {
+					res.Hits[pos].SegmentLabel = span.Label
+					res.Hits[pos].SegmentSummary = span.Summary
+				}
+			}
+		}
 	}
 	if len(res.Hits) == 0 {
 		return fmt.Sprintf("No results found across %s. Try different terms — "+

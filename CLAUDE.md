@@ -102,6 +102,8 @@ user. Good moments to reach for mnemo:
 - `mnemo_search` — Full-text search spanning the index (🎯T144). Covers messages plus tool_output, segment, decision, doc, target, commit, pr and memory corpora by default; plan/config/skill/audit on request via `kinds`. Message hits keep context (default 3 before/after), repo and session_type filters, and carry the enclosing topic span. Cross-corpus ranking is by **calibrated quantile** — a BM25 score maps to its position in its own corpus's distribution, because BM25 is not comparable between indexes (avgdl is per-index). Each hit reports `ranking`: `calibrated`, or `fusion` when a corpus has no fresh distribution, with `degraded` naming which and why. Cost is one FTS query per corpus in scope (9 by default).
 - `mnemo_sessions` — List sessions by recency, type, project, repo, work type
 - `mnemo_read_session` — Read messages from a specific session (supports prefix IDs)
+- `mnemo_session_structure` — Entry, role, content-block and tool counts for a session.
+- `mnemo_locate_uuid` — Locate an entry by full or prefix UUID with surrounding context.
 - `mnemo_usage` — Token usage analytics: aggregated input/output/cache tokens with costs. Filters by repo, model, date range. Groups by day, model, repo, session, or 5-hour billing block. Costs come from a fetched rate card matched on the **exact** model identifier — no prefix matching, no fallback (🎯T135). Two disclosure fields matter as much as the totals: `unpriced_models` (counted but not costed, because the card has no entry — normal for a newly released model, which is exactly the spend you want to see) and `uncounted` (volume EXCLUDED from every total, per source, with the reason: a record with no message id cannot be deduplicated, and deduplication is worth 1.95x-2.83x).
 - `mnemo_query` — SQL SELECT/WITH or sqldeep nested syntax (FROM ... SELECT { }) against the transcript database. Call `mnemo_query(describe=true)`, or read the `mnemo://schema` resource, for the table/column catalogue — it is generated from the live database, so unlike the old inline listing it cannot drift (🎯T156). Read entries through `entries_v`, message text through `messages_v`, doc content through `docs_v`.
 - `mnemo_recent_activity` — Per-repo summary of recent session activity (counts, recency, work types, topics)
@@ -148,6 +150,16 @@ fails on any drift in either direction.
 
 ## Code Structure
 
+Transcript exclusions are separate from vault ignores. Configure ordered
+gitignore-style patterns in `transcript_exclusions`, for example
+`["~/think/knowledge/youtube/*", "!~/think/knowledge/youtube/keep"]`.
+Patterns match a transcript path or session cwd; `*` stays within a path
+component, `**` crosses components, and a trailing slash means the whole
+tree. The last matching rule wins. Cwd rules also match Claude's encoded
+project-directory spelling; that encoding is lossy, so prefer a raw-cwd
+re-inclusion when a hyphenated name collides. The matcher reads current
+config for each new ingest attempt. It does not exclude synopsis Markdown.
+
 ```
 mnemo/
 ├── main.go                 # Entry point: HTTP MCP daemon
@@ -168,6 +180,15 @@ GOWORK=off go test -tags "sqlite_fts5" ./...
 ```
 
 ## Text compression (🎯T151)
+
+`internal/store/deprecated_columns.go` is the read and GC registry.
+It names each unsafe legacy column and its replacement; compression
+roots determine both the supported GC families and the read ratchet.
+Generated entries fields determine the packer's materialisation list.
+The ratchet is limited to SQL literals and its documented SQL-shape
+heuristics; it cannot check dynamically assembled or user-supplied SQL.
+Persisted tool output is also a GC family (`tool_outputs.text`), including
+index-only status accounting and lossless `mnemo_text(text, text_z)` reads.
 
 `messages.text` and `docs.content` are stored per-row zstd-compressed in
 `text_z` / `content_z`, with the legacy column holding `''` for those
@@ -420,6 +441,35 @@ means data removal is decoupled from schema change.
 mnemo is conservative about outbound calls to hosted APIs. The
 ingest path is fully local (filesystem only); only a few features
 talk to external services, and each is gated independently.
+
+### Provider-token path audit (2026-11-25)
+
+| Built-in path | Owner control that stops new calls |
+|---|---|
+| Compaction (`internal/compact/claudia.go`) | `summariser.disabled: true` |
+| CLAUDE.md summary reviewer (same caller, registry worker) | `summariser.disabled: true` |
+| Streaming spans (`internal/streamseg/claudia.go`) | `streaming_segmentation.enabled: false` |
+| Image descriptions (`internal/store/image_describer.go`) | `image_description.disabled: true` |
+| Vault LLM labels (`internal/cluster/anthropic_label.go`) | `vault_clustering.label.engine: "bigram"` |
+| Voyage embeddings (`internal/cluster/voyage.go`) | `vault_clustering.engine: "heuristic"` |
+| Operator plugin processes/scripts | Their `plugins[].enabled: false` |
+
+Image description reads the switch before backfill claims, per-image
+claims and each provider invocation. An unreadable config stops new calls;
+an invocation already running may finish. A claim interrupted by the
+switch is released for later processing. `/health` and `mnemo_ops
+op=doctor` report deliberate disablement through `images.describer`.
+The zero value preserves automatic descriptions when Claude is installed.
+To stop that behavior without restarting, write:
+
+```json
+{ "image_description": { "disabled": true } }
+```
+
+These controls have different defaults: compaction/review and image
+description preserve their historical enabled defaults; streaming and
+hosted vault features require opt-in. A credential alone does not enable
+the latter. Plugin internals are operator code, controlled at plugin level.
 
 **Anthropic Admin API (cost reconciliation, 🎯T63).** Disabled by
 default. The reconciler — which fetches authoritative daily costs

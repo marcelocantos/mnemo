@@ -141,6 +141,90 @@ func TestResolveSessionRefNoMatch(t *testing.T) {
 	}
 }
 
+// TestResolveSessionRefExactIDBeatsLatestToken: a session whose id is the
+// reserved word is that session. The shorthand must not swallow it.
+func TestResolveSessionRefExactIDBeatsLatestToken(t *testing.T) {
+	s := newTestStore(t, t.TempDir())
+	seedSession(t, s, "latest", "o/literal", "-p", "/w/literal", "claude", "2026-01-01T00:00:00Z", 4)
+	seedSession(t, s, "ffffffff-0000-0000-0000-0000000000aa",
+		"o/newer", "-p", "/w/newer", "claude", "2026-08-01T00:00:00Z", 4)
+
+	got, err := s.ResolveSessionRef("latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SessionID != "latest" {
+		t.Fatalf("ResolveSessionRef(\"latest\") = %s, want the session whose id is that word", got.SessionID)
+	}
+}
+
+// TestResolveSessionRefSkipsNonInteractive: a repo's newest worktree or
+// subagent is not "the mnemo session".
+func TestResolveSessionRefSkipsNonInteractive(t *testing.T) {
+	s := newTestStore(t, t.TempDir())
+	seedSession(t, s, "11111111-0000-0000-0000-0000000000a1",
+		"marcelocantos/mnemo", "workbench", "/w/mnemo", "claude", "2026-06-01T00:00:00Z", 4)
+	seedSession(t, s, "22222222-0000-0000-0000-0000000000a2",
+		"marcelocantos/mnemo", "subagents", "/w/mnemo-sub", "claude", "2026-08-01T00:00:00Z", 4)
+	seedSession(t, s, "33333333-0000-0000-0000-0000000000a3",
+		"marcelocantos/mnemo", "x-worktrees-y", "/w/mnemo-wt", "claude", "2026-09-01T00:00:00Z", 4)
+
+	got, err := s.ResolveSessionRef("latest mnemo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SessionID != "11111111-0000-0000-0000-0000000000a1" {
+		t.Fatalf("latest mnemo = %s, want the interactive session", got.SessionID)
+	}
+}
+
+// TestResolveSessionRefMatchesCWD: a checkout path is a reference even
+// when the repo name does not contain it.
+func TestResolveSessionRefMatchesCWD(t *testing.T) {
+	s := newTestStore(t, t.TempDir())
+	const id = "44444444-0000-0000-0000-0000000000a4"
+	seedSession(t, s, id, "unrelated/x", "workbench",
+		"/work/github.com/acme/widget", "claude", "2026-04-01T00:00:00Z", 4)
+
+	got, err := s.ResolveSessionRef("acme/widget")
+	if err != nil {
+		t.Fatalf("path fragment: %v", err)
+	}
+	if got.SessionID != id {
+		t.Fatalf("path fragment resolved to %s, want %s", got.SessionID, id)
+	}
+}
+
+// TestResolveSessionRefShortPrefixWhenNotARepo keeps the id-prefix
+// behaviour session_id already had for a stem shorter than six
+// characters, when that stem is not a repo.
+func TestResolveSessionRefShortPrefixWhenNotARepo(t *testing.T) {
+	s := newTestStore(t, t.TempDir())
+	const id = "abc12345-0000-0000-0000-000000000099"
+	seedSession(t, s, id, "o/short", "workbench", "/w/short", "claude", "2026-05-01T00:00:00Z", 4)
+
+	got, err := s.ResolveSessionRef("abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SessionID != id {
+		t.Fatalf("short prefix = %s, want %s", got.SessionID, id)
+	}
+}
+
+// TestResolveSessionRefPercentIsLiteral: a reference is a literal
+// substring. "%" must not become a LIKE wildcard and match every repo.
+func TestResolveSessionRefPercentIsLiteral(t *testing.T) {
+	s := newTestStore(t, t.TempDir())
+	seedSession(t, s, "55555555-0000-0000-0000-0000000000a5",
+		"ab", "workbench", "/w/ab", "claude", "2026-05-01T00:00:00Z", 4)
+
+	ref := "a" + "%" + "b"
+	if _, err := s.ResolveSessionRef(ref); err == nil {
+		t.Fatal("percent sign in the reference was used as a wildcard and matched a repo")
+	}
+}
+
 // TestResolveSessionRefSkipsTrivialSessions: resuming a one-message
 // session is never what "latest" meant.
 func TestResolveSessionRefSkipsTrivialSessions(t *testing.T) {
@@ -217,12 +301,65 @@ func TestResumeCommandIsSourceAware(t *testing.T) {
 		t.Errorf("resume must reopen the session, not continue unfinished work: %q", ompCmd)
 	}
 
-	// Codex/ChatGPT has no verified terminal resume (🎯T128) — the indexed
-	// sessions look like Desktop/IDE conversations, not CLI ones. Refusing
-	// by name beats inventing a command that runs and does something else.
+	// A non-UUID is not passed through. `codex resume` (codex-cli 0.167.1)
+	// treats a non-UUID as a session name, which would open a different
+	// conversation. 🎯T128.
 	if _, err := (SessionRef{SessionID: "abc", Source: "codex"}).ResumeCommand(); err == nil {
-		t.Error("codex has no verified resume command; it must refuse rather than guess")
+		t.Error("a non-UUID codex id must be refused rather than resumed as a name")
 	} else if !strings.Contains(err.Error(), "codex") {
 		t.Errorf("refusal should name the source, got: %v", err)
+	}
+}
+
+// TestCodexResumeUsesVerifiedCLI: `codex resume --help` on codex-cli
+// 0.167.1 says `codex resume [SESSION_ID]` and "UUIDs take precedence if
+// it parses". The binary is still named codex; a chatgpt source tag uses
+// the same command.
+func TestCodexResumeUsesVerifiedCLI(t *testing.T) {
+	const id = "019ee369-54e2-7203-afce-ddde7bfe1723"
+	for _, source := range []string{"codex", "chatgpt"} {
+		cmd, err := (SessionRef{SessionID: id, Source: source}).ResumeCommand()
+		if err != nil {
+			t.Fatalf("source %s: %v", source, err)
+		}
+		if cmd != "codex resume "+id {
+			t.Errorf("source %s resume = %q, want `codex resume %s`", source, cmd, id)
+		}
+	}
+}
+
+func TestSessionReferencePrefixIsLiteral(t *testing.T) {
+	s := newTestStore(t, t.TempDir())
+	seedSession(t, s, "abcdef01-real", "o/r", "project", "/w/r", "claude", "2026-07-01T00:00:00Z", 2)
+	for _, ref := range []string{"abcdef%", "abcdef_", "%"} {
+		if hit, err := s.ResolveSessionRef(ref); err == nil {
+			t.Errorf("literal prefix %q resolved unrelated id %q", ref, hit.SessionID)
+		}
+	}
+}
+
+func TestSessionReferencePreservesDatabaseErrors(t *testing.T) {
+	s := newTestStore(t, t.TempDir())
+	s.AwaitStartup()
+	if err := s.readDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range []string{"latest", "missing-prefix"} {
+		if _, err := s.ResolveSessionRef(ref); err == nil || !strings.Contains(err.Error(), "database is closed") {
+			t.Errorf("database failure became a missing session for %q: %v", ref, err)
+		}
+	}
+}
+
+func TestSessionProjectReferenceWithoutMetadata(t *testing.T) {
+	s := newTestStore(t, t.TempDir())
+	s.AwaitStartup()
+	for range 2 {
+		mustExec(t, s, `INSERT INTO messages (session_id, project, role, type, text, timestamp)
+			VALUES ('summary-only', 'legacy-project', 'user', 'text', 'substantive legacy body', '2026-11-01T00:00:00Z')`)
+	}
+	hit, err := s.ResolveSessionRef("latest legacy-project")
+	if err != nil || hit.SessionID != "summary-only" {
+		t.Fatalf("project lookup requires optional metadata: %+v, err %v", hit, err)
 	}
 }

@@ -4,11 +4,32 @@
 package store
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/marcelocantos/mnemo/internal/backup"
 )
+
+func TestTodoIndexRetired(t *testing.T) {
+	for _, key := range ConfigKeys() {
+		if key == "todo_globs" {
+			t.Error("the retired TODO index must not advertise configuration")
+		}
+	}
+	if _, exists := reflect.TypeOf((*Store)(nil)).MethodByName("SetTodoGlobs"); exists {
+		t.Error("the retired TODO index still exposes a setter")
+	}
+}
+
+func TestTranscriptExclusionsHaveAConfigKey(t *testing.T) {
+	for _, key := range ConfigKeys() {
+		if key == "transcript_exclusions" {
+			return
+		}
+	}
+	t.Fatal("transcript_exclusions is not accepted by the configuration schema")
+}
 
 // TestConfigDocsCoverEveryKey is the anti-drift ratchet for 🎯T156.
 //

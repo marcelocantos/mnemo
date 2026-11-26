@@ -123,6 +123,17 @@ var configDocs = map[string]configFieldDoc{
 			"Python dependencies from PyPI and download ~340 MB of model weights " +
 			"from HuggingFace on first use.",
 	},
+	"transcript_exclusions": {
+		summary: "Ordered gitignore-style transcript-path or cwd exclusion globs.",
+		detail: "Supports *, **, ?, character classes, # comments and ! re-inclusion; last matching rule wins. " +
+			"Use absolute paths or ~/...; a trailing slash excludes a directory tree. Claude's encoded project directories also match cwd rules. " +
+			"Read on each ingest attempt, without restart. Document artifacts are unaffected.",
+	},
+	"image_description": {
+		summary: "Claude image description control.",
+		detail: "disabled: true stops new backfill and per-image calls without a restart. " +
+			"An already running call may finish. The default preserves automatic description when Claude is available.",
+	},
 	"budget": {
 		summary: "Monthly spend cap and warning threshold.",
 		detail:  "monthly_cap_usd, timezone, warn_at_pct. Throttling only governs agents mnemo invokes itself.",
@@ -198,13 +209,6 @@ var configDocs = map[string]configFieldDoc{
 	"vault_indexing_ignore_file": {
 		summary: "Name of the ignore file consulted at the vault root.",
 		detail:  "Empty defaults to \".mnemoignore\". Only this single file is consulted; nested ones are not.",
-	},
-	"todo_globs": {
-		summary: "DEPRECATED — accepted but inert.",
-		detail: "Extra globs for the TODO indexer (🎯T78), which was removed with " +
-			"its tools in 🎯T143.1. The key is still parsed so an existing " +
-			"config.json does not fail to load; it has no effect. 🎯T148.4 " +
-			"tracks removing the remaining config, watch and schema residue.",
 	},
 	"summariser": {
 		summary: "Compaction summaries: on/off, provider and model.",

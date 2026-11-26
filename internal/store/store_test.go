@@ -9,12 +9,21 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 )
+
+func TestRetiredQueryAPIsAbsent(t *testing.T) {
+	for _, name := range []string{"WhoRan", "DefineTemplate", "EvaluateTemplate", "ListTemplates"} {
+		if _, exists := reflect.TypeOf((*Store)(nil)).MethodByName(name); exists {
+			t.Errorf("removed tool API %s remains exported", name)
+		}
+	}
+}
 
 // writeJSONL writes transcript entries as a JSONL file and returns the path.
 func writeJSONL(t *testing.T, dir, project, sessionID string, entries []map[string]any) string {
@@ -632,13 +641,69 @@ func TestReadSessionRejectsAmbiguousIDPrefix(t *testing.T) {
 func TestAdHocQueryCapsResultsAtOneHundred(t *testing.T) {
 	s := newTestStore(t, t.TempDir())
 	rows, err := s.Query(`WITH RECURSIVE numbers(n) AS (
-		VALUES (1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 101
+		VALUES (1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 150
 	) SELECT n FROM numbers ORDER BY n`)
-	if err != nil {
-		t.Fatal(err)
+	// 150 source rows must not look like a complete result (🎯T157).
+	if err == nil || !strings.Contains(err.Error(), "truncated") {
+		t.Fatalf("query error = %v, want a truncation marker; got %d rows", err, len(rows))
 	}
 	if len(rows) != 100 || rows[99]["n"] != int64(100) {
 		t.Fatalf("query returned %d rows, want the first 100", len(rows))
+	}
+}
+
+func TestExtractMetaFromFileReadsPastScannerCap(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session.jsonl")
+	// Bigger than bufio.Scanner's 1 MiB token cap, which T104 removed
+	// from ingest and extractMetaFromFile still had (🎯T148.9).
+	pad := strings.Repeat("y", 1<<20)
+	line := `{"type":"user","cwd":"/work/github.com/acme/widget","gitBranch":"feature","message":{"content":"please remember ` + pad + ` the topic"}}` + "\n"
+	if err := os.WriteFile(path, []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cwd, branch, topic := extractMetaFromFile(path)
+	if cwd != "/work/github.com/acme/widget" || branch != "feature" || !strings.Contains(topic, "please remember") {
+		t.Fatalf("oversized line was dropped: cwd=%q branch=%q topic=%q", cwd, branch, topic)
+	}
+}
+
+func TestAdHocQueryUnderCapIsNotTruncated(t *testing.T) {
+	s := newTestStore(t, t.TempDir())
+	for _, n := range []int{3, 100} {
+		q := fmt.Sprintf(`WITH RECURSIVE numbers(n) AS (
+			VALUES (1) UNION ALL SELECT n + 1 FROM numbers WHERE n < %d
+		) SELECT n FROM numbers ORDER BY n`, n)
+		rows, err := s.Query(q)
+		if err != nil || len(rows) != n {
+			t.Fatalf("n=%d: %d rows, err %v; a result at or under the cap must be unmarked", n, len(rows), err)
+		}
+	}
+}
+
+func TestMetadataBackfillReadsPastScannerCap(t *testing.T) {
+	s := newTestStore(t, t.TempDir())
+	s.AwaitStartup()
+	projects := t.TempDir()
+	project := filepath.Join(projects, "fixture")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	line := `{"type":"user","cwd":"/work/github.com/acme/widget","gitBranch":"feature","padding":"` + strings.Repeat("x", 1<<20) + `","message":{"content":"backfilled metadata topic"}}`
+	if err := os.WriteFile(filepath.Join(project, "large-meta.jsonl"), []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.writeDB.Exec(`INSERT INTO messages (session_id, project, role, text, timestamp, type)
+		VALUES ('large-meta', 'fixture', 'user', 'backfilled metadata topic', '2026-01-01T00:00:00Z', 'text')`); err != nil {
+		t.Fatal(err)
+	}
+	backfillSessionMeta(s.writeDB, projects)
+	var cwd, repo, topic string
+	if err := s.readDB.QueryRow(`SELECT cwd, repo, topic FROM session_meta WHERE session_id = 'large-meta'`).Scan(&cwd, &repo, &topic); err != nil {
+		t.Fatal(err)
+	}
+	if cwd != "/work/github.com/acme/widget" || repo != "acme/widget" || topic != "backfilled metadata topic" {
+		t.Fatalf("metadata backfill lost the oversized record: cwd=%q repo=%q topic=%q", cwd, repo, topic)
 	}
 }
 

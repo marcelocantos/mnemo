@@ -6,7 +6,51 @@ package tools
 import (
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/marcelocantos/mnemo/internal/store"
 )
+
+type expandedSearchBackend struct {
+	store.Backend
+	t *testing.T
+}
+
+func (f expandedSearchBackend) Search(string, int, string, string, int, int, bool) ([]store.SearchResult, error) {
+	f.t.Fatal("expand left unified search for the legacy backend")
+	return nil, nil
+}
+
+func (f expandedSearchBackend) UnifiedSearchOpts(_ string, opts store.UnifiedOpts, _ time.Time) (*store.UnifiedSearchResult, error) {
+	if opts.Repo != "fixture" || len(opts.Kinds) != 2 {
+		f.t.Fatalf("expand lost unified filters: %+v", opts)
+	}
+	return &store.UnifiedSearchResult{Ranking: "calibrated", Corpora: []string{"message", "doc"}, Hits: []store.UnifiedHit{
+		{Kind: "message", ID: 7, Body: "message body", Ranking: "calibrated", Score: 0.9, Message: &store.SearchResult{MessageID: 7}},
+		{Kind: "doc", ID: 8, Body: "document body", Ranking: "calibrated", Score: 0.8},
+	}}, nil
+}
+
+func (f expandedSearchBackend) AttachSegmentExpand(hits []store.SearchResult, mode string) ([]store.SearchResult, error) {
+	if len(hits) != 1 || hits[0].MessageID != 7 || mode != store.SegmentExpandFine {
+		f.t.Fatalf("expand must receive only unified message hits: %+v, %q", hits, mode)
+	}
+	hits[0].Segment = &store.SegmentExpandHit{Label: "enclosing span", Summary: "span summary"}
+	return hits, nil
+}
+
+func TestExpandedSearchKeepsUnifiedRankingAndCorpora(t *testing.T) {
+	h := &callHandler{mem: expandedSearchBackend{t: t}}
+	out, bad, err := h.searchWith(map[string]any{"query": "fixture", "repo": "fixture", "kinds": "message,doc", "expand": "segment"}, "", "", false)
+	if err != nil || bad {
+		t.Fatalf("expanded search: %s, %v", out, err)
+	}
+	for _, want := range []string{"[message]", "[doc]", "calibrated 0.90", "document body", "enclosing span", "span summary"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expanded unified output omits %q: %s", want, out)
+		}
+	}
+}
 
 // Tool-level tests for 🎯T144's unified search.
 //

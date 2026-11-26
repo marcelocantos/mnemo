@@ -8,6 +8,7 @@ package store
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"database/sql"
 	_ "embed"
@@ -216,16 +217,13 @@ type Store struct {
 	// existence is checked lazily in ompDirs.
 	ompRoots []string
 
-	// todoGlobs are extra repo-relative globs that IngestTodos matches
-	// when discovering TODO files, beyond the default TODO.md / todos.md
-	// names (🎯T78). Mutated only via SetTodoGlobs, read under
-	// rootsMu.RLock.
-	todoGlobs []string
-
 	// liveness cache
 	liveMu        sync.Mutex
 	liveCache     map[string]int // sessionID → PID
 	liveCacheTime time.Time
+	// Transcript cwd facts retained even when a file is intentionally not
+	// indexed, so diagnostics do not count that file as owed. Guarded by mu.
+	transcriptCwds map[string]string
 
 	// notCheckout memoises repo roots the commits stream has established
 	// are not git checkouts, so it stops re-shelling `git` at them every
@@ -556,19 +554,6 @@ func (s *Store) SetSynthesisRoots(roots []string) {
 		return
 	}
 	s.synthesisRoots = append(s.synthesisRoots[:0:0], roots...)
-}
-
-// SetTodoGlobs configures extra repo-relative globs that IngestTodos
-// matches when discovering TODO files, beyond the default TODO.md /
-// todos.md names (🎯T78). Call once after Store.New.
-func (s *Store) SetTodoGlobs(globs []string) {
-	s.rootsMu.Lock()
-	defer s.rootsMu.Unlock()
-	if len(globs) == 0 {
-		s.todoGlobs = nil
-		return
-	}
-	s.todoGlobs = append(s.todoGlobs[:0:0], globs...)
 }
 
 // transcriptRoots is every directory whose transcript files are keyed
@@ -975,17 +960,6 @@ type WhatsupResult struct {
 	Sessions   []WhatsupSession         `json:"sessions"`
 	Postmortem []WhatsupPostmortemEntry `json:"postmortem,omitempty"`
 	System     SystemMetrics            `json:"system"`
-}
-
-// QueryTemplate is a named, parameterised query template stored in the database.
-type QueryTemplate struct {
-	ID          int      `json:"id"`
-	Name        string   `json:"name"`
-	Description string   `json:"description,omitempty"`
-	QueryText   string   `json:"query_text"`
-	ParamNames  []string `json:"param_names"`
-	CreatedAt   string   `json:"created_at"`
-	UpdatedAt   string   `json:"updated_at"`
 }
 
 // UsageResult holds aggregated token usage with totals.
@@ -3315,57 +3289,6 @@ func (s *Store) queryPlans(q string, args ...any) ([]PlanInfo, error) {
 	return results, nil
 }
 
-// WhoRanResult holds a single result from a WhoRan query.
-type WhoRanResult struct {
-	SessionID string `json:"session_id"`
-	Repo      string `json:"repo"`
-	Command   string `json:"command"`
-	Timestamp string `json:"timestamp"`
-}
-
-// WhoRan returns sessions and timestamps for Bash tool_use entries matching pattern.
-func (s *Store) WhoRan(pattern string, days int, repoFilter string, limit int) ([]WhoRanResult, error) {
-
-	if days <= 0 {
-		days = 30
-	}
-	if limit <= 0 {
-		limit = 20
-	}
-
-	q := `SELECT m.session_id, COALESCE(sm.repo, ''), m.tool_command, m.timestamp
-		FROM messages m
-		LEFT JOIN session_meta sm ON sm.session_id = m.session_id
-		WHERE m.content_type = 'tool_use'
-		  AND m.tool_name = 'Bash'
-		  AND m.tool_command LIKE ?
-		  AND m.timestamp >= datetime('now', ? || ' days')`
-	args := []any{"%" + pattern + "%", fmt.Sprintf("-%d", days)}
-
-	if repoFilter != "" {
-		q += ` AND sm.repo LIKE ?`
-		args = append(args, "%"+repoFilter+"%")
-	}
-	q += ` ORDER BY m.timestamp DESC LIMIT ?`
-	args = append(args, limit)
-
-	rows, err := s.readDB.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var results []WhoRanResult
-	for rows.Next() {
-		var r WhoRanResult
-		if err := rows.Scan(&r.SessionID, &r.Repo, &r.Command, &r.Timestamp); err != nil {
-			continue
-		}
-		results = append(results, r)
-	}
-	return results, nil
-}
-
 // CIRun holds a single CI run record from the index.
 type CIRun struct {
 	ID          int    `json:"id"`
@@ -4734,6 +4657,22 @@ func (s *Store) runWriter(parsedCh <-chan parsedFile, totalFiles int) error {
 // an offset past that line. A failed cursor write is returned for the
 // same reason.
 func (s *Store) writeParsedFile(ws *writerState, pf parsedFile) error {
+	matcher, err := loadTranscriptExclusions()
+	if err != nil {
+		return fmt.Errorf("read transcript exclusions: %w", err)
+	}
+	if len(matcher.rules) > 0 {
+		cwd := pf.cwd
+		if cwd == "" {
+			if err := ws.tx.QueryRow(`SELECT COALESCE(cwd, '') FROM session_meta WHERE session_id = ?`, pf.sessionID).Scan(&cwd); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("read transcript cwd: %w", err)
+			}
+		}
+		cwd = s.noteTranscriptCWD(pf.path, cwd)
+		if matcher.Match(pf.path, cwd) {
+			return nil
+		}
+	}
 	if pf.snapshot != nil && !pf.restarted {
 		if err := s.checkJSONLResume(pf.path, pf.snapshot); err != nil {
 			return err
@@ -7295,6 +7234,22 @@ func parseLsofOutput(data []byte) map[string]int {
 	return result
 }
 
+// QueryRowCap is the most rows Query returns. A further row is not
+// dropped silently: Query returns ErrQueryTruncated along with the
+// capped rows (🎯T157).
+const QueryRowCap = 100
+
+// ErrQueryTruncated means the query produced a row past QueryRowCap.
+// The returned slice is the first QueryRowCap rows, in the query's
+// order. Callers that treat every error as failure must use
+// IsQueryTruncated and still read the rows.
+var ErrQueryTruncated = errors.New("result truncated at the row cap")
+
+// IsQueryTruncated reports whether err is a row-cap truncation.
+func IsQueryTruncated(err error) bool {
+	return errors.Is(err, ErrQueryTruncated)
+}
+
 // Query runs a read-only SQL query and returns rows as maps. Input is
 // unconditionally passed through sqldeep.Transpile — sqldeep is a strict
 // superset of SQL, so plain SELECT/WITH round-trips unchanged. Read-only
@@ -7306,6 +7261,13 @@ func parseLsofOutput(data []byte) map[string]int {
 // context cancels via the driver's interrupt path so a pathological
 // mnemo_query cannot wedge the shared read pool indefinitely (🎯T74).
 // This is distinct from PRAGMA busy_timeout (lock waits only).
+//
+// Callers and the cap (🎯T157):
+//   - mnemo_query prints the rows and a [truncated] line, and documents OFFSET paging.
+//   - the schema catalogue pages with LIMIT 50, under the cap.
+//   - GET /api/context clamps its own LIMIT to QueryRowCap, so the cap cannot hide a row.
+//   - GET /api/active is one row per live session; 100 is the declared bound, and a hit is logged while the rows are kept.
+//   - GET /api/dbstats groups cost by model and sets cost_truncated when the cap hits.
 func (s *Store) Query(query string, args ...any) ([]map[string]any, error) {
 	execSQL, err := sqldeep.Transpile(strings.TrimSpace(query))
 	if err != nil {
@@ -7337,9 +7299,16 @@ func (s *Store) Query(query string, args ...any) ([]map[string]any, error) {
 
 	cols, _ := rows.Columns()
 	var results []map[string]any
+	truncated := false
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
 			return nil, mapQueryTimeout(err, ctx, timeout)
+		}
+		// One row past the cap is how truncation is known. Scanning it
+		// would make a full page of exactly QueryRowCap look truncated.
+		if len(results) >= QueryRowCap {
+			truncated = true
+			break
 		}
 		vals := make([]any, len(cols))
 		ptrs := make([]any, len(cols))
@@ -7354,9 +7323,6 @@ func (s *Store) Query(query string, args ...any) ([]map[string]any, error) {
 			row[col] = vals[i]
 		}
 		results = append(results, row)
-		if len(results) >= 100 {
-			break
-		}
 	}
 	// SQLITE_READONLY from PRAGMA query_only fires at sqlite3_step time,
 	// which surfaces as rows.Err() rather than the QueryContext result —
@@ -7364,6 +7330,10 @@ func (s *Store) Query(query string, args ...any) ([]map[string]any, error) {
 	// without an earlier prepare-time error.
 	if err := rows.Err(); err != nil {
 		return nil, mapQueryTimeout(err, ctx, timeout)
+	}
+	if truncated {
+		return results, fmt.Errorf("result truncated at %d rows; page with LIMIT %d OFFSET <rows already read>: %w",
+			QueryRowCap, QueryRowCap, ErrQueryTruncated)
 	}
 	return results, nil
 }
@@ -7463,39 +7433,43 @@ func extractMetaFromFile(path string) (cwd, branch, topic string) {
 	}
 	defer f.Close()
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 1<<20), 1<<20)
-
-	for scanner.Scan() {
-		var entry jsonlEntry
-		if json.Unmarshal(scanner.Bytes(), &entry) != nil {
-			continue
-		}
-		if entry.Cwd != "" && cwd == "" {
-			cwd = entry.Cwd
-		}
-		if entry.GitBranch != "" && branch == "" {
-			branch = entry.GitBranch
-		}
-
-		// Extract topic from first substantive user text message.
-		if topic == "" && entry.Type == "user" {
-			for _, b := range extractBlocks(entry.Message) {
-				if b.ContentType == "text" && len(b.Text) >= 10 && !isNoise(b.Text) && !isBoilerplate(b.Text) {
-					topic = b.Text
-					if len(topic) > 200 {
-						topic = topic[:197] + "..."
+	// ReadBytes, not bufio.Scanner. Scanner's 1 MiB token cap drops the
+	// line, so a session whose opening record is a large payload loses
+	// cwd, branch, and topic. Ingest already reads this way (🎯T104,
+	// 🎯T148.9).
+	reader := bufio.NewReader(f)
+	for {
+		raw, readErr := reader.ReadBytes('\n')
+		if len(raw) > 0 {
+			raw = bytes.TrimRight(raw, "\r\n")
+			var entry jsonlEntry
+			if json.Unmarshal(raw, &entry) == nil {
+				if entry.Cwd != "" && cwd == "" {
+					cwd = entry.Cwd
+				}
+				if entry.GitBranch != "" && branch == "" {
+					branch = entry.GitBranch
+				}
+				if topic == "" && entry.Type == "user" {
+					for _, b := range extractBlocks(entry.Message) {
+						if b.ContentType == "text" && len(b.Text) >= 10 && !isNoise(b.Text) && !isBoilerplate(b.Text) {
+							topic = b.Text
+							if len(topic) > 200 {
+								topic = topic[:197] + "..."
+							}
+							break
+						}
 					}
-					break
 				}
 			}
 		}
-
 		if cwd != "" && branch != "" && topic != "" {
 			return
 		}
+		if readErr != nil {
+			return
+		}
 	}
-	return
 }
 
 // repoPattern extracts org/repo from paths like /Users/.../github.com/org/repo/...
@@ -7765,6 +7739,17 @@ func (s *Store) ingestFile(path string) error {
 // ingestClaudeOnce reads one Claude transcript. A retry passes its known
 // source status to restart from zero, retaining already indexed records.
 func (s *Store) ingestClaudeOnce(path, statusClass string) error {
+	matcher, matchErr := loadTranscriptExclusions()
+	if matchErr != nil {
+		return fmt.Errorf("read transcript exclusions: %w", matchErr)
+	}
+	if len(matcher.rules) > 0 {
+		cwd, _, _ := extractMetaFromFile(path)
+		cwd = s.noteTranscriptCWD(path, cwd)
+		if matcher.Match(path, cwd) {
+			return nil
+		}
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -8503,90 +8488,6 @@ func (s *Store) sessionChainLink(sessionID string) (ChainLink, error) {
 		WHERE ss.session_id = ?`, sessionID,
 	).Scan(&link.Project, &link.FirstMsg, &link.LastMsg, &link.Topic, &link.Repo)
 	return link, nil
-}
-
-// DefineTemplate upserts a named query template.
-func (s *Store) DefineTemplate(name, description, queryText string, paramNames []string) error {
-	if paramNames == nil {
-		paramNames = []string{}
-	}
-	paramJSON, err := json.Marshal(paramNames)
-	if err != nil {
-		return fmt.Errorf("marshal param_names: %w", err)
-	}
-
-	_, err = s.writeDB.Exec(`
-		INSERT INTO query_templates (name, description, query_text, param_names, updated_at)
-		VALUES (?, ?, ?, ?, datetime('now'))
-		ON CONFLICT(name) DO UPDATE SET
-			description = excluded.description,
-			query_text = excluded.query_text,
-			param_names = excluded.param_names,
-			updated_at = datetime('now')
-	`, name, description, queryText, string(paramJSON))
-	return err
-}
-
-// EvaluateTemplate looks up a template by name, substitutes parameters, and executes it.
-func (s *Store) EvaluateTemplate(name string, params map[string]string) ([]map[string]any, error) {
-	var paramNamesJSON, queryText string
-	err := s.readDB.QueryRow(
-		`SELECT query_text, param_names FROM query_templates WHERE name = ?`, name,
-	).Scan(&queryText, &paramNamesJSON)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("template %q not found", name)
-		}
-		return nil, err
-	}
-
-	var paramNames []string
-	if err := json.Unmarshal([]byte(paramNamesJSON), &paramNames); err != nil {
-		return nil, fmt.Errorf("parse param_names: %w", err)
-	}
-
-	// Validate all required params are provided.
-	for _, p := range paramNames {
-		if _, ok := params[p]; !ok {
-			return nil, fmt.Errorf("missing parameter %q", p)
-		}
-	}
-
-	// Substitute {{param}} placeholders.
-	q := queryText
-	for k, v := range params {
-		q = strings.ReplaceAll(q, "{{"+k+"}}", v)
-	}
-
-	return s.Query(q)
-}
-
-// ListTemplates returns all stored query templates.
-func (s *Store) ListTemplates() ([]QueryTemplate, error) {
-
-	rows, err := s.readDB.Query(`
-		SELECT id, name, COALESCE(description, ''), query_text, param_names, created_at, updated_at
-		FROM query_templates
-		ORDER BY name
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var templates []QueryTemplate
-	for rows.Next() {
-		var t QueryTemplate
-		var paramNamesJSON string
-		if err := rows.Scan(&t.ID, &t.Name, &t.Description, &t.QueryText, &paramNamesJSON, &t.CreatedAt, &t.UpdatedAt); err != nil {
-			continue
-		}
-		if err := json.Unmarshal([]byte(paramNamesJSON), &t.ParamNames); err != nil {
-			t.ParamNames = []string{}
-		}
-		templates = append(templates, t)
-	}
-	return templates, nil
 }
 
 // GitHubActivityResult holds a single PR or issue record for MCP tool output.

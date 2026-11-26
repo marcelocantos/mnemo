@@ -68,7 +68,7 @@ func Interest(path string, mode WatchMode) bool {
 			return true
 		}
 		switch base {
-		case "CLAUDE.md", "audit-log.md", "targets.md", "TODO.md", "todo.md", "todos.md", "Todos.md":
+		case "CLAUDE.md", "audit-log.md", "targets.md":
 			return true
 		}
 		// .planning/**/*.md

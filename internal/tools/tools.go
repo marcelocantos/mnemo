@@ -237,11 +237,20 @@ COST. One FTS query per corpus in scope: 9 by default. Narrow kinds when you kno
 			mcp.WithString("work_type", mcp.Description(`Filter by work type: "development", "feature", "bugfix", "refactor", "chore", "docs", "test", "ci", "release", "review", "branch-work"`)),
 		),
 		mcp.NewTool("mnemo_read_session",
-			mcp.WithDescription("Read messages from a specific session transcript. Returns messages ordered chronologically."),
-			mcp.WithString("session_id", mcp.Required(), mcp.Description("Session ID (the JSONL filename stem, or a prefix)")),
-			mcp.WithString("role", mcp.Description(`Filter by role: "user" or "assistant". Omit for all roles.`)),
-			mcp.WithNumber("offset", mcp.Description("Skip first N messages (default 0)")),
-			mcp.WithNumber("limit", mcp.Description("Max messages to return (default 50)")),
+			mcp.WithDescription(`Read a session. session_id — session is an alias — is one value, read by what it contains:
+- an id or a prefix (aaaaaaaa, or the full id)
+- a repo, project, or path fragment (marcelocantos/mnemo)
+- latest or recent, with an optional scope (latest mnemo, latest:mnemo, recent yourworld)
+
+An exact id wins over a repo of the same name. A prefix that matches several sessions is an error listing them. A repo that matches several is the newest interactive session, not an error; subagent, worktree, and ephemeral sessions are skipped. Nothing matching is an error.
+
+An id or prefix returns the raw transcript (role, offset, and limit apply). A repo or latest returns the compacted view unless view=raw. view=compacted forces that view for an id. Raw messages stay available through view=raw.`),
+			mcp.WithString("session_id", mcp.Description("Id, prefix, repo, or latest/recent. Examples: aaaaaaaa, marcelocantos/mnemo, latest mnemo. Required unless session is supplied.")),
+			mcp.WithString("session", mcp.Description("Alias of session_id.")),
+			mcp.WithString("view", mcp.Description(`raw (default for an id or prefix) or compacted (default for a repo or latest). view=raw forces the transcript.`)),
+			mcp.WithString("role", mcp.Description(`Filter by role: "user" or "assistant". Omit for all roles. Applies to the raw transcript.`)),
+			mcp.WithNumber("offset", mcp.Description("Skip first N messages of the raw transcript (default 0)")),
+			mcp.WithNumber("limit", mcp.Description("Max raw messages to return (default 50)")),
 		),
 		mcp.NewTool("mnemo_query",
 			mcp.WithDescription(`Run a read-only query against the transcript database.
@@ -280,9 +289,9 @@ File history — which sessions touched a file:
 
 Session types (derived from project path): interactive, subagent, worktree, ephemeral.
 is_noise = 1 for interrupts, compaction summaries, tool-loaded markers, slash command markup.
-Results capped at 100 rows.
+Results are capped at 100 rows. A result that hit the cap is not complete: it ends with a line starting [truncated]. Page by re-running with LIMIT 100 OFFSET N, where N is the number of data rows already returned, added to any OFFSET the query already has. A result under the cap has no [truncated] line.
 
-Tip: If you find yourself running the same complex query pattern repeatedly, save it as a template with mnemo_define for reuse.`),
+Reuse complex queries in your own scripts; mnemo_query executes each supplied query directly.`),
 			mcp.WithBoolean("describe", mcp.Description("Return the database schema catalogue instead of running a query; generated from the live database.")),
 			mcp.WithString("query",
 				mcp.Description("SQL SELECT/WITH query, or sqldeep nested syntax (FROM ... SELECT { ... })")),
@@ -352,8 +361,11 @@ Costing needs {"pricing": {"enabled": true}} in ~/.mnemo/config.json; with it of
 		mcp.NewTool("mnemo_compacted_session",
 			mcp.WithDescription(`Return the compacted view of a session: its compaction summaries (the dense, durable layer) followed by the addenda tail — the substantive messages past the latest compaction cursor, computed live from the index.
 
-This is the token-volume retrieval form (🎯T72): a converged session is mostly summary plus a bounded tail; a session below the size floor has no summary and the addenda ARE the whole session (its raw entries are its retrieval form). Use this instead of mnemo_read_session when you want the distilled view rather than the raw transcript.`),
-			mcp.WithString("session_id", mcp.Required(), mcp.Description("Session ID (exact or prefix, consistent with mnemo_read_session).")),
+This is the token-volume retrieval form (🎯T72): a converged session is mostly summary plus a bounded tail; a session below the size floor has no summary and the addenda ARE the whole session (its raw entries are its retrieval form). Use this instead of mnemo_read_session when you want the distilled view rather than the raw transcript.
+
+session_id accepts the same forms as mnemo_read_session, including a repo (marcelocantos/mnemo) and latest mnemo. The body here is always the compacted view; raw messages are mnemo_read_session with view=raw.`),
+			mcp.WithString("session_id", mcp.Description("Same forms as mnemo_read_session: an id or prefix, marcelocantos/mnemo, or latest mnemo. Required unless session is supplied.")),
+			mcp.WithString("session", mcp.Description("Alias of session_id.")),
 			mcp.WithNumber("addenda_limit", mcp.Description("Max addenda messages past the cursor to include (default 200).")),
 		),
 		mcp.NewTool("mnemo_session_structure",
@@ -531,79 +543,9 @@ func (h *callHandler) searchWith(args map[string]any, exclude, caller string, in
 	// one corpus was protecting against an expense that does not exist,
 	// at the price of the feature not being on.
 	//
-	// `expand` still selects the legacy single-corpus renderer, since
-	// segment expansion has its own output shape.
-	if expand == store.SegmentExpandNone || expand == "" {
-		kinds, _ := args["kinds"].(string)
-		return h.unifiedSearch(query, kinds, limit, sessionType, repoFilter,
-			contextBefore, contextAfter, substantiveOnly, exclude, caller, include)
-	}
-
-	var (
-		results []store.SearchResult
-		err     error
-	)
-	if ex, ok := h.mem.(interface {
-		SearchExcluding(query string, limit int, sessionType, repoFilter string, contextBefore, contextAfter int, substantiveOnly bool, excludeSession string) ([]store.SearchResult, error)
-	}); ok {
-		results, err = ex.SearchExcluding(query, limit, sessionType, repoFilter, contextBefore, contextAfter, substantiveOnly, exclude)
-	} else {
-		results, err = h.mem.Search(query, limit, sessionType, repoFilter, contextBefore, contextAfter, substantiveOnly)
-	}
-	if err != nil {
-		return fmt.Sprintf("search failed: %v", err), true, nil
-	}
-	if expand != store.SegmentExpandNone && expand != "" {
-		results, err = h.mem.AttachSegmentExpand(results, expand)
-		if err != nil {
-			return fmt.Sprintf("segment expand failed: %v", err), true, nil
-		}
-	}
-	if len(results) == 0 {
-		return "No results found. Try different terms — the content may use different vocabulary than expected.", false, nil
-	}
-
-	var b strings.Builder
-	for _, r := range results {
-		// Vault annotation hits use SessionID to carry the file path; render
-		// them as a single "[vault] <path>" header rather than the message
-		// format with empty Project/Timestamp/sessionID fields.
-		if r.Role == "vault" {
-			fmt.Fprintf(&b, ">> [vault] %s\n>> %s\n\n", r.SessionID, r.Text)
-			continue
-		}
-		// Compaction summaries (🎯T72) are the dense layer: render as a
-		// "[compaction] <session>" header carrying the summary prose.
-		if r.Role == "compaction" {
-			sid := r.SessionID
-			if len(sid) > 8 {
-				sid = sid[:8]
-			}
-			fmt.Fprintf(&b, ">> [compaction] %s\n>> %s\n\n", sid, r.Text)
-			continue
-		}
-		sid := r.SessionID
-		if len(sid) > 8 {
-			sid = sid[:8]
-		}
-		for _, cm := range r.Before {
-			fmt.Fprintf(&b, "  [%s] %s\n", cm.Role, cm.Text)
-		}
-		if r.Segment != nil {
-			fmt.Fprintf(&b, "  [segment %s L%d] msgs %d–%d · %s\n",
-				r.Segment.ID, r.Segment.Level, r.Segment.FromMsgID, r.Segment.ToMsgID, r.Segment.Label)
-			if r.Segment.Summary != "" {
-				fmt.Fprintf(&b, "  [segment summary] %s\n", r.Segment.Summary)
-			}
-		}
-		fmt.Fprintf(&b, ">> [%s] %s | %s | %s | msg:%d\n>> %s\n",
-			r.Role, r.Project, sid, r.Timestamp, r.MessageID, r.Text)
-		for _, cm := range r.After {
-			fmt.Fprintf(&b, "  [%s] %s\n", cm.Role, cm.Text)
-		}
-		b.WriteByte('\n')
-	}
-	return b.String(), false, nil
+	kinds, _ := args["kinds"].(string)
+	return h.unifiedSearch(query, kinds, limit, sessionType, repoFilter,
+		contextBefore, contextAfter, substantiveOnly, exclude, caller, include, expand)
 }
 
 func (h *callHandler) sessions(args map[string]any) (string, bool, error) {
@@ -662,10 +604,48 @@ func (h *callHandler) sessions(args map[string]any) (string, bool, error) {
 	return b.String(), false, nil
 }
 
-func (h *callHandler) readSession(args map[string]any) (string, bool, error) {
+// resolveSessionParameter reads the one session reference shared by
+// mnemo_read_session and mnemo_compacted_session (🎯T115). session_id
+// keeps working; session is the same value under the other name.
+func (h *callHandler) resolveSessionParameter(args map[string]any) (store.SessionRef, string, bool) {
+	session, _ := args["session"].(string)
 	sessionID, _ := args["session_id"].(string)
-	if sessionID == "" {
-		return "session_id is required", true, nil
+	session = strings.TrimSpace(session)
+	sessionID = strings.TrimSpace(sessionID)
+	if session != "" && sessionID != "" && session != sessionID {
+		return store.SessionRef{}, "pass session or session_id, not both", true
+	}
+	ref := session
+	if ref == "" {
+		ref = sessionID
+	}
+	if ref == "" {
+		return store.SessionRef{}, "session is required — an id or prefix, a repo such as marcelocantos/mnemo, or latest mnemo", true
+	}
+	hit, err := h.mem.ResolveSessionRef(ref)
+	if err != nil {
+		return store.SessionRef{}, err.Error(), true
+	}
+	return hit, "", false
+}
+
+func (h *callHandler) readSession(args map[string]any) (string, bool, error) {
+	hit, errText, bad := h.resolveSessionParameter(args)
+	if bad {
+		return errText, true, nil
+	}
+	view, _ := args["view"].(string)
+	view = strings.ToLower(strings.TrimSpace(view))
+	switch view {
+	case "", "raw", "messages", "compacted":
+	default:
+		return fmt.Sprintf("view %q is not raw or compacted", view), true, nil
+	}
+	// A repo or a latest/recent shorthand is "that project", not one
+	// transcript the caller already named, so the default body is the
+	// compacted view. An id still returns the raw transcript.
+	if view == "compacted" || (view == "" && (hit.Match == "latest" || hit.Match == "repo")) {
+		return h.compactedText(hit.SessionID, 200)
 	}
 	role, _ := args["role"].(string)
 	offset := 0
@@ -676,7 +656,10 @@ func (h *callHandler) readSession(args map[string]any) (string, bool, error) {
 	if l, ok := args["limit"].(float64); ok && l > 0 {
 		limit = int(l)
 	}
+	return h.rawText(hit.SessionID, role, offset, limit)
+}
 
+func (h *callHandler) rawText(sessionID, role string, offset, limit int) (string, bool, error) {
 	messages, err := h.mem.ReadSession(sessionID, role, offset, limit)
 	if err != nil {
 		return fmt.Sprintf("read session failed: %v", err), true, nil
@@ -703,7 +686,8 @@ func (h *callHandler) query(args map[string]any) (string, bool, error) {
 	}
 
 	rows, err := h.mem.Query(query)
-	if err != nil {
+	truncated := store.IsQueryTruncated(err)
+	if err != nil && !truncated {
 		// 🎯T74: timeout is distinct from SQL errors so agents refine
 		// rather than retry the same unbounded statement.
 		if store.IsQueryTimeout(err) {
@@ -721,6 +705,12 @@ func (h *callHandler) query(args map[string]any) (string, bool, error) {
 			fmt.Fprintf(&b, "%s: %v  ", k, v)
 		}
 		b.WriteByte('\n')
+	}
+	if truncated {
+		// The marker is a line of its own, after the data rows, so a
+		// caller that only counts lines of values can still see it (🎯T157).
+		fmt.Fprintf(&b, "[truncated] returned %d rows; the cap is %d. Page with LIMIT %d OFFSET %d, and add %d to any OFFSET already in the query.\n",
+			len(rows), store.QueryRowCap, store.QueryRowCap, len(rows), len(rows))
 	}
 	return b.String(), false, nil
 }
@@ -1140,15 +1130,18 @@ func (h *callHandler) restore(args map[string]any) (string, bool, error) {
 // distilled retrieval form of a session — compaction summaries plus the
 // live addenda tail past the latest cursor.
 func (h *callHandler) compactedSession(args map[string]any) (string, bool, error) {
-	sessionID, _ := args["session_id"].(string)
-	if sessionID == "" {
-		return "session_id is required", true, nil
+	hit, errText, bad := h.resolveSessionParameter(args)
+	if bad {
+		return errText, true, nil
 	}
 	limit := 200
 	if l, ok := args["addenda_limit"].(float64); ok && l > 0 {
 		limit = int(l)
 	}
+	return h.compactedText(hit.SessionID, limit)
+}
 
+func (h *callHandler) compactedText(sessionID string, limit int) (string, bool, error) {
 	v, err := h.mem.CompactedView(sessionID, limit)
 	if err != nil {
 		return fmt.Sprintf("compacted view failed: %v", err), true, nil

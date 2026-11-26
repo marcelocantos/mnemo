@@ -1,7 +1,7 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
-// Package api exposes a thin JSON REST layer over the store.Backend so
+// Package api exposes a thin JSON REST layer over the transcript store so
 // the web dashboard can pull data without going through MCP.
 package api
 
@@ -35,12 +35,28 @@ type HealthSource interface {
 	Latest() (diag.Report, bool)
 }
 
+// Backend is the read surface consumed by HTTP handlers. Keep this
+// separate from the MCP/vault control surface in store.Backend.
+type Backend interface {
+	Stats() (*store.StatsResult, error)
+	Usage(store.UsageParams) (*store.UsageResult, error)
+	ListSessions(string, int, int, string, string, string) ([]store.SessionInfo, error)
+	ReadSession(string, string, int, int) ([]store.SessionMessage, error)
+	Query(string, ...any) ([]map[string]any, error)
+	RecentActivity(int, string) ([]store.RecentActivityInfo, error)
+	Whatsup(bool) (*store.WhatsupResult, error)
+	AgentTrees(store.AgentTreeParams) ([]store.AgentTree, error)
+	ResolveSessionRef(string) (store.SessionRef, error)
+}
+
+var _ Backend = (*store.Store)(nil)
+
 // Handler wraps a store resolver and serves JSON REST endpoints.
 // resolve("") returns the default user's backend, matching the behaviour
 // of a local single-user deployment; multi-user deployments can pass a
 // username explicitly if needed in future.
 type Handler struct {
-	resolve        func(string) (store.Backend, error)
+	resolve        func(string) (Backend, error)
 	diags          DiagRunner     // optional; nil until wired by SetDiagRunner
 	analytics      *respCache     // 🎯T92: TTL cache for heavy read-only endpoints
 	events         *EventHub      // optional; nil until wired by SetEventHub (🎯T86)
@@ -63,7 +79,7 @@ const analyticsCacheTTL = 15 * time.Second
 // New creates a Handler backed by resolve. Pass the same resolver used
 // by the MCP layer so the dashboard always reflects the default user's
 // store.
-func New(resolve func(string) (store.Backend, error)) *Handler {
+func New(resolve func(string) (Backend, error)) *Handler {
 	return &Handler{resolve: resolve, analytics: newRespCache(analyticsCacheTTL)}
 }
 
@@ -71,8 +87,8 @@ func New(resolve func(string) (store.Backend, error)) *Handler {
 // startup wiring, before serving requests.
 func (h *Handler) SetDiagRunner(r DiagRunner) { h.diags = r }
 
-// backend returns the default user's store.Backend.
-func (h *Handler) backend() (store.Backend, error) {
+// backend returns the default user's HTTP backend.
+func (h *Handler) backend() (Backend, error) {
 	return h.resolve("")
 }
 
@@ -266,6 +282,8 @@ func (h *Handler) context(w http.ResponseWriter, r *http.Request) {
 	days := clamp(queryInt(q.Get("days"), 1), 1, 365)
 	limit := clamp(queryInt(q.Get("limit"), 20), 1, 100)
 
+	// limit is clamped to store.QueryRowCap and the statement carries
+	// that LIMIT, so the row cap cannot hide a further session.
 	rows, err := mem.Query(`
 		SELECT
 			s.session_id,
@@ -382,6 +400,12 @@ func (h *Handler) active(w http.ResponseWriter, r *http.Request) {
 			LEFT JOIN session_meta m ON m.session_id = s.session_id
 			WHERE s.session_id IN (`+placeholders+`)
 		`, args...)
+		// One row per live session. A hundred concurrent sessions is
+		// the declared bound (🎯T157); the rows up to the cap are still used.
+		if store.IsQueryTruncated(err) {
+			slog.Warn("api/active: session metadata truncated at row cap", "cap", store.QueryRowCap)
+			err = nil
+		}
 		if err != nil {
 			slog.Warn("api/active: metadata query failed", "err", err)
 		} else {
@@ -502,6 +526,9 @@ type DBStats struct {
 	Compactions     int64   `json:"compactions"`
 	AllTimeCostUSD  float64 `json:"all_time_cost_usd"`
 	IngestDrift     int     `json:"ingest_drift"` // total files_on_disk - files_indexed across all streams
+	// CostTruncated is set when the per-model rollup hit the query row
+	// cap, so the dollar figure is a partial sum (🎯T157).
+	CostTruncated bool `json:"cost_truncated,omitempty"`
 }
 
 // dbstats serves GET /api/dbstats
@@ -548,8 +575,13 @@ func (h *Handler) dbstats(w http.ResponseWriter, r *http.Request) {
 		WHERE input_tokens_m IS NOT NULL
 		GROUP BY model_m
 	`)
-	if err != nil {
+	costTruncated := store.IsQueryTruncated(err)
+	if err != nil && !costTruncated {
 		slog.Warn("api/dbstats: cost query failed", "err", err)
+		costRows = nil
+	}
+	if costTruncated {
+		slog.Warn("api/dbstats: per-model cost truncated at row cap", "cap", store.QueryRowCap)
 	}
 
 	var allTimeCost float64
@@ -577,7 +609,7 @@ func (h *Handler) dbstats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	out := DBStats{FileSizeBytes: fileSize, IngestDrift: drift, AllTimeCostUSD: allTimeCost}
+	out := DBStats{FileSizeBytes: fileSize, IngestDrift: drift, AllTimeCostUSD: allTimeCost, CostTruncated: costTruncated}
 	if len(countRows) == 1 {
 		out.Images = int64(num(countRows[0]["images"]))
 		out.ImagesDescribed = int64(num(countRows[0]["described"]))
