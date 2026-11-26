@@ -348,18 +348,36 @@ func verifyCompressed(path string, wantBytes int64) error {
 // poor disaster-recovery artefact. gzip was universally available; zstd
 // is not yet, so mnemo carries its own reader.
 func Decompress(srcPath, destPath string) (int64, error) {
-	out, err := os.Create(destPath)
+	// Never truncate the only good database while testing an archive.
+	// A unique sibling also keeps concurrent restore attempts independent.
+	out, err := os.CreateTemp(filepath.Dir(destPath), ".restore-*.db")
 	if err != nil {
 		return 0, fmt.Errorf("create restore target: %w", err)
 	}
-	n, err := decompressTo(srcPath, out)
-	if cerr := out.Close(); err == nil && cerr != nil {
-		err = cerr
-	}
-	if err != nil {
-		os.Remove(destPath)
+	tmp := out.Name()
+	defer os.Remove(tmp)
+	defer out.Close()
+	if info, err := os.Stat(destPath); err == nil {
+		if err := out.Chmod(info.Mode().Perm()); err != nil {
+			return 0, err
+		}
+	} else if !os.IsNotExist(err) {
 		return 0, err
 	}
+	n, err := decompressTo(srcPath, out)
+	if err != nil {
+		return 0, err
+	}
+	if err := out.Sync(); err != nil {
+		return 0, err
+	}
+	if err := out.Close(); err != nil {
+		return 0, err
+	}
+	if err := os.Rename(tmp, destPath); err != nil {
+		return 0, fmt.Errorf("publish restored database: %w", err)
+	}
+	syncDir(filepath.Dir(destPath))
 	return n, nil
 }
 
