@@ -251,12 +251,18 @@ func (ws *writerState) insertToolOutput(messageID int64, sessionID, project, too
 		// These FTS tables are external-content, with insert/delete
 		// triggers only. Delete the old terms before replacing the body,
 		// including a stem row only if its backfill reached this output.
+		var oldText, oldSession string
+		if err := ws.tx.QueryRow(`SELECT mnemo_text(text, text_z), session_id FROM tool_outputs WHERE id = ?`, id).Scan(&oldText, &oldSession); err != nil {
+			return err
+		}
 		for _, index := range []string{"tool_outputs_fts", "tool_outputs_fts_stem"} {
+			if source == ToolOutputSourceNone {
+				continue
+			}
 			query := fmt.Sprintf(`INSERT INTO %[1]s(%[1]s, rowid, text, session_id)
-				SELECT 'delete', id, mnemo_text(text, text_z), session_id
-				FROM tool_outputs WHERE id = ? AND source != 'none'
+				SELECT 'delete', ?, ?, ? WHERE 1
 				AND EXISTS (SELECT 1 FROM %[1]s_docsize WHERE id = ?)`, index)
-			if _, err := ws.tx.Exec(query, id, id); err != nil {
+			if _, err := ws.tx.Exec(query, id, oldText, oldSession, id); err != nil {
 				return err
 			}
 		}
