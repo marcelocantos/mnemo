@@ -29,36 +29,53 @@ func TestWatcherCreateAndAppend(t *testing.T) {
 	}
 	defer w.Close()
 
-	// Drain startup noise briefly.
-	time.Sleep(150 * time.Millisecond)
-	drain(w, 50*time.Millisecond)
-
 	path := filepath.Join(sess, "updates.jsonl")
+	changedAt := time.Now()
 	if err := os.WriteFile(path, []byte(`{"t":1}`+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	ev, ok := waitEvent(t, w, path, 3*time.Second)
-	if !ok {
-		// FSEvents can be slow in CI; append may still surface.
-		t.Log("create event not seen; trying append signal")
-	} else {
-		t.Logf("create/write event: %+v", ev)
+	appendFixture := func() {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, writeErr := f.WriteString(`{"t":2}` + "\n")
+		closeErr := f.Close()
+		if writeErr != nil {
+			t.Fatal(writeErr)
+		}
+		if closeErr != nil {
+			t.Fatal(closeErr)
+		}
 	}
-
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.WriteString(`{"t":2}` + "\n"); err != nil {
-		t.Fatal(err)
-	}
-	_ = f.Close()
-
-	if _, ok := waitEvent(t, w, path, 3*time.Second); !ok {
-		// On some platforms append coalescing is flaky; Interest+backend still covered
-		// by FD oracle and filter tests. Require at least one event for the path overall.
-		if !ok && ev.Path == "" {
+	appendFixture()
+	// Native delivery can coalesce these changes, and under CPU contention
+	// a raw FSEvents stream took over 14 seconds even with 50ms latency.
+	// Keep appending until the real backend delivers the path, rather than
+	// assuming either individual write must be reported. The minute is a
+	// deadlock bound, not an event-latency assertion.
+	const signalInterval = 250 * time.Millisecond
+	signal := time.NewTicker(signalInterval)
+	defer signal.Stop()
+	deadline := time.NewTimer(time.Minute)
+	defer deadline.Stop()
+	for {
+		select {
+		case ev, ok := <-w.Events():
+			if !ok {
+				t.Fatal("watcher stopped before delivering the fixture event")
+			}
+			if pathsEqual(ev.Path, path) {
+				t.Logf("create/append event after %v: %+v", time.Since(changedAt), ev)
+				return
+			}
+		case err := <-w.Errors():
+			t.Fatalf("watcher: %v", err)
+		case <-signal.C:
+			appendFixture()
+		case <-deadline.C:
 			t.Fatalf("no create or append event for %s backend=%s", path, w.Backend())
 		}
 	}

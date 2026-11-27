@@ -36,7 +36,10 @@ func TestCursorWALUpdateReachesIndexViaWatcher(t *testing.T) {
 	savedPollInterval := watchPollInterval
 	watchPollInterval = time.Hour
 	t.Cleanup(func() { watchPollInterval = savedPollInterval })
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// This is a deadlock bound, not an FSEvents latency assertion. Under
+	// CPU contention even a raw native stream took over 14 seconds to
+	// deliver a closed-file create (before filtering or ingest).
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	watchErr := make(chan error, 1)
 	go func() { watchErr <- s.Watch(ctx) }()
 	t.Cleanup(func() {
@@ -78,10 +81,32 @@ func TestCursorWALUpdateReachesIndexViaWatcher(t *testing.T) {
 	// A write to an open WAL can be silent on FSEvents. Change the
 	// sidecar's metadata to deliver an explicit event for this test.
 	stamp := time.Now().Add(time.Hour)
+	updatedAt := time.Now()
 	if err := os.Chtimes(path+"-wal", stamp, stamp); err != nil {
 		t.Fatal(err)
 	}
-	await("WAL-only update never reached the index", func() bool { return countText(t, s, updated) == 1 })
+	// FSEvents may coalesce or lose an individual metadata notification.
+	// Keep signalling the WAL until dispatch has refreshed the index. This
+	// tests the real event route, not one syscall's delivery guarantee; the
+	// safety poll remains disabled and the main database stays untouched.
+	// Leave more than Watch's 300ms debounce between signals, so an
+	// immediately delivered event can finish ingest before the next one.
+	const signalInterval = time.Second
+	nextSignal := time.Now().Add(signalInterval)
+	await("WAL-only update never reached the index", func() bool {
+		if countText(t, s, updated) == 1 {
+			return true
+		}
+		if now := time.Now(); !now.Before(nextSignal) {
+			stamp := now.Add(time.Hour)
+			if err := os.Chtimes(path+"-wal", stamp, stamp); err != nil {
+				t.Fatal(err)
+			}
+			nextSignal = now.Add(signalInterval)
+		}
+		return false
+	})
+	t.Logf("WAL-only update reached the index after %v", time.Since(updatedAt))
 	if n := countText(t, s, old); n != 0 {
 		t.Fatalf("watch left %d old blob messages after refresh", n)
 	}
