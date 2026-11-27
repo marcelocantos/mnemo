@@ -290,24 +290,35 @@ func (r *Replicator) replicate(ctx context.Context, b Info) (resumed, copied int
 	final := filepath.Join(r.Dest, b.Name)
 	part := final + ReplicaPartExt
 	progPath := progressPath(b.Path)
-
-	// Already there: a crash between the rename and deleting the staged
-	// copy. The rename only happens after verification.
-	if fi, err := statIn(r.Dest, final); err == nil {
-		if fi.Size() == b.Size {
-			slog.Info("backup replicator: snapshot already on the destination; removing staged copy",
-				"name", b.Name)
-			r.dropStaged(b)
-			return 0, 0, nil
-		}
-		return 0, 0, fmt.Errorf("%s already exists on the destination with a different size", b.Name)
-	}
-
 	src, err := os.Open(b.Path)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer src.Close()
+
+	// Already there: a crash between the rename and deleting the staged
+	// copy. Revalidate bytes: equal length cannot prove that the verified
+	// destination survived intact since the previous pass.
+	if fi, err := statIn(r.Dest, final); err == nil {
+		if fi.Size() == b.Size {
+			same, err := r.sameSnapshot(ctx, src, final, b.Size)
+			if err != nil {
+				return 0, 0, err
+			}
+			if same {
+				slog.Info("backup replicator: verified snapshot already on the destination; removing staged copy",
+					"name", b.Name)
+				src.Close()
+				r.dropStaged(b)
+				return 0, 0, nil
+			}
+			// Repair a damaged copy through the usual verified .part path.
+		} else {
+			return 0, 0, fmt.Errorf("%s already exists on the destination with a different size", b.Name)
+		}
+	} else if !os.IsNotExist(err) {
+		return 0, 0, err
+	}
 	sfi, err := src.Stat()
 	if err != nil {
 		return 0, 0, err
@@ -422,6 +433,51 @@ func (r *Replicator) replicate(ctx context.Context, b Info) (resumed, copied int
 		"name", b.Name, "dest", r.Dest, "copied_gib", fmt.Sprintf("%.2f", gib(copied)),
 		"resumed_from_gib", fmt.Sprintf("%.2f", gib(resumed)), "elapsed", time.Since(start).Round(time.Second))
 	return resumed, copied, nil
+}
+
+// sameSnapshot compares a previously published destination with the
+// staged source, bounded just like the normal copy's destination I/O.
+func (r *Replicator) sameSnapshot(ctx context.Context, src *os.File, path string, size int64) (same bool, err error) {
+	dst, err := answer(r.Dest, "open", answerTimeout, func() (*os.File, error) { return os.Open(path) })
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		_, closeErr := answer(r.Dest, "close", answerTimeout, func() (struct{}, error) { return struct{}{}, dst.Close() })
+		if err == nil && closeErr != nil {
+			same, err = false, closeErr
+		}
+	}()
+	fi, err := answer(r.Dest, "stat", answerTimeout, func() (os.FileInfo, error) { return dst.Stat() })
+	if err != nil {
+		return false, err
+	}
+	if fi.Size() != size {
+		return false, nil
+	}
+	buf := make([]byte, replicaChunk)
+	for off := int64(0); off < size; off += replicaChunk {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		want := buf[:min(replicaChunk, size-off)]
+		if _, err := src.ReadAt(want, off); err != nil {
+			return false, err
+		}
+		at := off
+		got, err := answer(r.Dest, "read", dataTimeout, func() ([]byte, error) {
+			chunk := make([]byte, len(want))
+			_, err := dst.ReadAt(chunk, at)
+			return chunk, err
+		})
+		if err != nil {
+			return false, err
+		}
+		if !bytes.Equal(want, got) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // resumePoint works out where a copy can safely continue from, and

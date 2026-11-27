@@ -238,12 +238,53 @@ func (s *Store) toolOutputsWritable() bool {
 // insertToolOutput stores one resolved body against its preview message
 // inside the writer's transaction. Idempotent through UNIQUE(message_id).
 func (ws *writerState) insertToolOutput(messageID int64, sessionID, project, toolUseID string, out *toolOutputText) error {
+	var id int64
+	var source string
+	err := ws.tx.QueryRow(`SELECT id, source FROM tool_outputs WHERE message_id = ?`, messageID).Scan(&id, &source)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err == nil {
+		if source == ToolOutputSourceSidecar || out.source != ToolOutputSourceSidecar {
+			return nil // Never downgrade a body, or rewrite an unchanged fallback.
+		}
+		// These FTS tables are external-content, with insert/delete
+		// triggers only. Delete the old terms before replacing the body,
+		// including a stem row only if its backfill reached this output.
+		var oldText, oldSession string
+		if err := ws.tx.QueryRow(`SELECT mnemo_text(text, text_z), session_id FROM tool_outputs WHERE id = ?`, id).Scan(&oldText, &oldSession); err != nil {
+			return err
+		}
+		for _, index := range []string{"tool_outputs_fts", "tool_outputs_fts_stem"} {
+			if source == ToolOutputSourceNone {
+				continue
+			}
+			query := fmt.Sprintf(`INSERT INTO %[1]s(%[1]s, rowid, text, session_id)
+				SELECT 'delete', ?, ?, ? WHERE 1
+				AND EXISTS (SELECT 1 FROM %[1]s_docsize WHERE id = ?)`, index)
+			if _, err := ws.tx.Exec(query, id, oldText, oldSession, id); err != nil {
+				return err
+			}
+		}
+	}
 	plain, z := ws.codec.pack(FamilyMessagesText, out.text)
 	var zLen any
 	if z != nil {
 		zLen = len(z)
 	}
-	_, err := ws.tx.Exec(`
+	if id != 0 {
+		if _, err := ws.tx.Exec(`UPDATE tool_outputs SET source = ?, text = ?, text_z = ?, plain_len = ?, z_len = ? WHERE id = ?`,
+			out.source, plain, z, len(out.text), zLen, id); err != nil {
+			return err
+		}
+		for _, index := range []string{"tool_outputs_fts", "tool_outputs_fts_stem"} {
+			if _, err := ws.tx.Exec(fmt.Sprintf(`INSERT INTO %s(rowid, text, session_id) VALUES (?, ?, ?)`, index), id, out.text, sessionID); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	_, err = ws.tx.Exec(`
 		INSERT OR IGNORE INTO tool_outputs
 			(message_id, session_id, project, tool_use_id, source, text, text_z, plain_len, z_len)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -269,8 +310,12 @@ const toolOutputBackfillBatch = 25
 // backfill does not pin the writer against live ingest.
 const toolOutputBackfillYield = 20 * time.Millisecond
 
-// toolOutputCandidatesSQL lists preview messages with no tool_outputs
-// row yet, in id order from a cursor. The FTS index is the cheap way to
+// Retrying also covers sidecars whose filesystem event preceded the
+// preview or was dropped. Tests may shorten the interval.
+var toolOutputRetryInterval = time.Minute
+
+// toolOutputCandidatesSQL lists previews without a sidecar body yet,
+// in id order from a cursor. The FTS index is the cheap way to
 // find previews among millions of rows: both phrases occur in every
 // preview Claude Code writes. They also occur in anything that quotes
 // one — on the owner's store 2,297 of 4,671 FTS matches were prompts
@@ -278,21 +323,22 @@ const toolOutputBackfillYield = 20 * time.Millisecond
 // checked here, and the resolver's full check decides after that.
 const toolOutputCandidatesSQL = `
 	SELECT m.id, COALESCE(m.entry_id, 0), m.session_id, m.project, COALESCE(m.tool_use_id, ''),
-		mnemo_text(m.text, m.text_z)
+		mnemo_text(m.text, m.text_z), COALESCE(t.source, '')
 	FROM messages m
+	LEFT JOIN tool_outputs t ON t.message_id = m.id
 	WHERE m.id IN (SELECT rowid FROM messages_fts
 			WHERE messages_fts MATCH '"persisted output" AND "full output saved to"')
 	  AND m.content_type IN ('tool_result', 'text') AND m.role = 'user' AND m.is_noise = 0 AND m.id > ?
 	  AND substr(mnemo_text(m.text, m.text_z), 1, 12) IN ('<persisted-o', '<bash-stdout', '<bash-input>')
-	  AND NOT EXISTS (SELECT 1 FROM tool_outputs t WHERE t.message_id = m.id)
+	  AND (t.source IS NULL OR t.source != 'sidecar')
 	ORDER BY m.id LIMIT ?`
 
 // ToolOutputBackfill fills tool_outputs for preview messages written
 // before the table existed, reading each entry's stored JSONL line for
 // its toolUseResult and preferring the sidecar when it is still on
 // disk. Resumable (a cursor over message id within the run, and
-// UNIQUE(message_id) across runs) and idempotent: a second pass finds
-// no candidates. Runs at startup once the schema is current.
+// UNIQUE(message_id) across runs) and idempotent: fallback rows are
+// upgraded only when their sidecar can now be read.
 func (s *Store) ToolOutputBackfill(ctx context.Context) (ToolOutputBackfillResult, error) {
 	var res ToolOutputBackfillResult
 	var cursor int64
@@ -335,6 +381,7 @@ func (s *Store) toolOutputBackfillBatch(ctx context.Context, cursor int64) (seen
 		id, entryID        int64
 		sessionID, project string
 		toolUseID, preview string
+		source             string
 	}
 	var cands []candidate
 	rows, err := s.readDB.QueryContext(ctx, toolOutputCandidatesSQL, cursor, toolOutputBackfillBatch)
@@ -343,7 +390,7 @@ func (s *Store) toolOutputBackfillBatch(ctx context.Context, cursor int64) (seen
 	}
 	for rows.Next() {
 		var c candidate
-		if err := rows.Scan(&c.id, &c.entryID, &c.sessionID, &c.project, &c.toolUseID, &c.preview); err != nil {
+		if err := rows.Scan(&c.id, &c.entryID, &c.sessionID, &c.project, &c.toolUseID, &c.preview, &c.source); err != nil {
 			rows.Close()
 			return 0, cursor, res, err
 		}
@@ -388,6 +435,9 @@ func (s *Store) toolOutputBackfillBatch(ctx context.Context, cursor int64) (seen
 			// row. The candidate filter already excludes it cheaply on
 			// the next start, so nothing is re-examined at any cost.
 			continue
+		}
+		if c.source != "" && out.source != ToolOutputSourceSidecar {
+			continue // Negative cache remains valid until the file is readable.
 		}
 		if err := ws.insertToolOutput(c.id, c.sessionID, c.project, c.toolUseID, out); err != nil {
 			return 0, cursor, res, fmt.Errorf("insert tool output for message %d: %w", c.id, err)
