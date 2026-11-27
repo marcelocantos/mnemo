@@ -34,7 +34,9 @@ func absentDest(t *testing.T) (dir string, attach func()) {
 		if err := os.Remove(volume); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Mkdir(volume, 0o755); err != nil {
+		// The worker polls EnsureDir and can create volume as soon as
+		// the blocking file is removed. Accept that concurrent creation.
+		if err := os.MkdirAll(volume, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
