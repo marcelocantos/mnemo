@@ -16,6 +16,7 @@ import (
 	"github.com/marcelocantos/mnemo/internal/boot"
 	"github.com/marcelocantos/mnemo/internal/compact"
 	"github.com/marcelocantos/mnemo/internal/diag"
+	"github.com/marcelocantos/mnemo/internal/service"
 	"github.com/marcelocantos/mnemo/internal/store"
 	"github.com/marcelocantos/mnemo/internal/throttle"
 	"github.com/marcelocantos/mnemo/internal/upgrade"
@@ -155,13 +156,13 @@ func (r *Registry) BuildDiagRegistry(defaultUser string, daemonStart time.Time) 
 			if workDir == "" {
 				return diag.Failure(
 					"no usable summariser working directory — compaction and CLAUDE.md review are disabled",
-					"ensure the OS temp dir is writable, then: brew services restart mnemo")
+					"ensure the OS temp dir is writable, then: "+service.Current().RestartCommand())
 			}
 			fi, err := os.Stat(workDir)
 			if err != nil || !fi.IsDir() {
 				return diag.Failure(
 					fmt.Sprintf("summariser workdir %q is missing", workDir),
-					"brew services restart mnemo")
+					service.Current().RestartCommand())
 			}
 			probe := filepath.Join(workDir, ".diagprobe")
 			if werr := os.WriteFile(probe, []byte("x"), 0o600); werr != nil {
@@ -396,7 +397,7 @@ func (r *Registry) BuildDiagRegistry(defaultUser string, daemonStart time.Time) 
 					return diag.Failure(detail,
 						"a reader has held the WAL open for longer than any of the daemon's own "+
 							"jobs run, so a transaction has most likely leaked. Restart the daemon "+
-							"(brew services restart mnemo, or your service manager's restart); the WAL "+
+							"("+service.Current().RestartCommand()+"); the WAL "+
 							"is checkpointed on a clean shutdown and no data is lost")
 				}
 				return diag.Warning(

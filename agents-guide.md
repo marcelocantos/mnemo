@@ -167,6 +167,15 @@ brew upgrade marcelocantos/tap/mnemo
 brew services restart mnemo          # REQUIRED — see below
 ```
 
+If mnemo runs under its own LaunchAgent rather than `brew services`
+(`launchctl print gui/$(id -u)/sh.brew.mnemo` finds nothing, but some
+other `*.mnemo.plist` in `~/Library/LaunchAgents` does — for example
+`com.marcelocantos.mnemo`, installed by `launchd/install.sh`), restart
+that job instead: `launchctl kickstart -k gui/$(id -u)/<label>`. Never
+`brew services start` or `restart` mnemo there: it loads Homebrew's job
+beside the running one, and two daemons on one database is the failure
+to avoid.
+
 On **Windows**, there is no brew path: download the installer from
 https://github.com/marcelocantos/mnemo/releases/latest and run it. It
 stops the service, replaces the binary and restarts it.

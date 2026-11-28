@@ -51,32 +51,57 @@ bin/mnemo --addr :19419           # deliberate network exposure
 ## Install as MCP server
 
 ```bash
-brew services start mnemo                                                              # start the daemon
+brew services start mnemo                                                              # start the daemon (NOT on this Mac — see below)
 claude mcp add --scope user --transport http mnemo http://localhost:19419/mcp          # register
 ```
 
 ### One daemon only — do not double-serve
 
-On this Mac, day-to-day MCP is **`brew services`** (LaunchAgent
-`sh.brew.mnemo`) running the Homebrew Cellar binary on its default
-`localhost:19419`, federation off. Logs go to
-`/opt/homebrew/var/log/mnemo.log`.
+On this Mac, day-to-day MCP is the LaunchAgent
+**`com.marcelocantos.mnemo`**, not `brew services`. It runs the
+installed release from a fixed, signed copy,
+`~/.local/libexec/pinned/mnemo/bin/mnemo` (signed
+`com.marcelocantos.mnemo`, team N29CRQ669R), on the default
+`localhost:19419`, federation off. Logs still go to
+`/opt/homebrew/var/log/mnemo.log`. `launchd/install.sh` installs it;
+the plist template is `launchd/com.marcelocantos.mnemo.plist`.
+
+Why: macOS keys a privacy grant to a program's real path plus its
+signature, and the Cellar path contains the version, so every
+`brew upgrade` made mnemo a new program and raised the removable-volume
+dialog again. An unanswered one blocks every new file open on
+`/Volumes/Storage`, where the backups go. The agent runs
+`daemon-pin exec mnemo bin/mnemo com.marcelocantos.mnemo`; `daemon-pin`
+(`~/.local/bin`, owner's tool) clones the keg there, signs it, and
+re-copies only when the installed version or the binary changes.
 
 ```bash
-brew services start mnemo     # once
-brew services list            # status (or: launchctl print gui/$(id -u)/sh.brew.mnemo)
-mnemo --version
+svc status mnemo              # state, pid (launchctl print gui/$(id -u)/com.marcelocantos.mnemo)
+svc restart mnemo             # = launchctl kickstart -k gui/$(id -u)/com.marcelocantos.mnemo
+ps -o comm= -p "$(svc pid mnemo)"   # must be the pinned path, not /opt/homebrew/...
 ```
 
-**Never** run `bin/mnemo` (or any tree-built binary) on `:19419`
-while the brew service is running.
+**Never** run `brew services start|restart mnemo` here: it loads
+`sh.brew.mnemo` beside the agent and two daemons share one database.
+**Never** run `bin/mnemo` (or any tree-built binary) on `:19419`.
 
 | Goal | Do this |
 |------|---------|
-| Normal agent / MCP work | The brew service keeps it running — leave it alone |
-| After `brew upgrade mnemo` | `brew services restart mnemo` (or `launchctl kickstart -k gui/$(id -u)/sh.brew.mnemo`) |
-| Test unreleased tree code | keep the brew service on `:19419`; `bin/mnemo --addr :19429` |
-| Sanity check | `lsof -nP -iTCP:19419 -sTCP:LISTEN` — exactly **one** mnemo, Cellar path; `brew services list` shows mnemo `started` |
+| Normal agent / MCP work | The LaunchAgent keeps it running — leave it alone |
+| After `brew upgrade mnemo` (incl. `/release`) | `svc restart mnemo`; the start re-pins the new version |
+| Re-install the agent | `launchd/install.sh` (stops brew services mnemo, waits for :19419 to free, bootstraps) |
+| Test unreleased tree code | keep the agent on `:19419`; `bin/mnemo --addr :19429` |
+| Sanity check | `lsof -nP -iTCP:19419 -sTCP:LISTEN` — exactly **one** mnemo, pinned path; `brew services list` shows mnemo `none` |
+
+Auto-upgrade (`auto_upgrade.enabled` is true here): the installed
+0.118.0 does not recognise the pinned path as a Homebrew install, so it
+logs `auto-upgrade: armed ... mode=notify_only` and never runs
+`brew upgrade` or `brew services restart`. From the release after
+0.118.0 a pinned copy counts as Homebrew, and the restart is chosen by
+`internal/service` (🎯T236): Homebrew's job → `brew services restart`;
+supervisord or the operator's own LaunchAgent → exit, and KeepAlive
+restarts it through `daemon-pin`; nothing recognised on macOS → keep
+serving and log it.
 
 After installing, add the following to your global `~/.claude/CLAUDE.md`
 so agents know when to use mnemo:

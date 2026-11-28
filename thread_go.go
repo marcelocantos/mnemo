@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/marcelocantos/mnemo/internal/service"
 	"github.com/marcelocantos/mnemo/internal/threads"
 )
 
@@ -38,7 +39,7 @@ func threadGo(m *threads.Manager, ref string, noResume bool) {
 	resp, err := client.PostForm(endpoint, form)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "thread go: cannot reach the mnemo daemon at %s: %v\n", daemonBaseURL(), err)
-		fmt.Fprintln(os.Stderr, "is it running? start it with `brew services start mnemo`.")
+		fmt.Fprintln(os.Stderr, service.StartHint())
 		os.Exit(1)
 	}
 	defer resp.Body.Close()

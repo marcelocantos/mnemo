@@ -50,6 +50,7 @@ import (
 	"time"
 
 	"github.com/marcelocantos/mnemo/internal/mcpconfig"
+	"github.com/marcelocantos/mnemo/internal/service"
 	"github.com/marcelocantos/mnemo/internal/store"
 )
 
@@ -152,7 +153,11 @@ func checkDaemon(addr string) checkResult {
 	if listener.pid == 0 {
 		r.status = statusFail
 		r.add(fmt.Sprintf("nothing listening on %s — daemon is not running", addr))
-		r.add("start with `brew services start mnemo` (macOS) or check the Windows Service")
+		if runtime.GOOS == "windows" {
+			r.add("check the Windows Service")
+		} else {
+			r.add(service.StartHint())
+		}
 		return r
 	}
 	r.add(fmt.Sprintf("PID %d listening on %s", listener.pid, addr))

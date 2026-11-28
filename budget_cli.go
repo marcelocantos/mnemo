@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/marcelocantos/mnemo/internal/api"
+	"github.com/marcelocantos/mnemo/internal/service"
 )
 
 // cmdBudget implements `mnemo budget` — read spend + throttle without MCP
@@ -47,7 +48,7 @@ primary human surfaces.
 	resp, err := client.Get(url)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "budget: cannot reach mnemo daemon at %s: %v\n", daemonBaseURL(), err)
-		fmt.Fprintln(os.Stderr, "is it running? start it with `brew services start mnemo`.")
+		fmt.Fprintln(os.Stderr, service.StartHint())
 		os.Exit(1)
 	}
 	defer resp.Body.Close()

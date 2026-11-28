@@ -168,6 +168,19 @@ installer.
 
 Logs on macOS: `$(brew --prefix)/var/log/mnemo.log`.
 
+**Under your own LaunchAgent, from a fixed path** (macOS, optional):
+macOS keys a privacy grant (removable volumes, Automation) to a
+program's real path, and Homebrew's path contains the version, so
+every upgrade asks for the grants again. `launchd/install.sh` replaces
+the Homebrew service with the LaunchAgent `com.marcelocantos.mnemo`.
+Where the `daemon-pin` tool is on `PATH`, the agent runs the installed
+release from a signed copy under `~/.local/libexec/pinned/mnemo`,
+refreshed on the first start after each `brew upgrade`; without it the
+agent runs Homebrew's binary. It stops `brew services` mnemo first and
+keeps the same log, port and environment. After that, never
+`brew services start mnemo` — it would run a second daemon on the same
+database.
+
 > **PATH note for service deployments**: mnemo's compactor shells out
 > to `claude -p`. Services (launchd, supervisord) inherit a minimal
 > `PATH` that typically excludes the `claude` binary. The Homebrew
@@ -238,6 +251,10 @@ grant), and iTerm2 on macOS.
 brew upgrade marcelocantos/tap/mnemo
 brew services restart mnemo          # or: launchctl kickstart -k gui/$(id -u)/sh.brew.mnemo
 ```
+
+Under the LaunchAgent from `launchd/install.sh` (see below), restart
+with `launchctl kickstart -k gui/$(id -u)/com.marcelocantos.mnemo`
+instead. `brew services restart mnemo` there starts a second daemon.
 
 The restart is not optional. `brew upgrade` replaces the binary on
 disk but leaves the running daemon on the old one, so skipping it

@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- launchd/install.sh renders this into ~/Library/LaunchAgents, filling in
+     the daemon-pin, Homebrew prefix and home paths. Without daemon-pin it runs
+     Homebrew's own binary instead. Everything else matches the formula's
+     service block, so the daemon sees the same environment as under
+     `brew services`. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.marcelocantos.mnemo</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>@DAEMON_PIN@</string>
+		<string>exec</string>
+		<string>mnemo</string>
+		<string>bin/mnemo</string>
+		<string>com.marcelocantos.mnemo</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>@PREFIX@</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>@PREFIX@/bin:@PREFIX@/sbin:/usr/bin:/bin:/usr/sbin:/sbin:@HOME@/.local/bin:@HOME@/.claude/local</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<!-- Auto-upgrade restarts the daemon by exiting and letting launchd
+	     start it again, which re-pins the new release. -->
+	<key>KeepAlive</key>
+	<true/>
+	<!-- Shutdown drains intake and the store for up to ~17 s; launchd's
+	     default of 5 s would SIGKILL it mid-drain. -->
+	<key>ExitTimeOut</key>
+	<integer>25</integer>
+	<key>StandardOutPath</key>
+	<string>@PREFIX@/var/log/mnemo.log</string>
+	<key>StandardErrorPath</key>
+	<string>@PREFIX@/var/log/mnemo.log</string>
+</dict>
+</plist>

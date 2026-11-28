@@ -37,6 +37,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,6 +57,7 @@ import (
 	"github.com/marcelocantos/mnemo/internal/mcpconfig"
 	"github.com/marcelocantos/mnemo/internal/plugin"
 	"github.com/marcelocantos/mnemo/internal/registry"
+	"github.com/marcelocantos/mnemo/internal/service"
 	"github.com/marcelocantos/mnemo/internal/store"
 	"github.com/marcelocantos/mnemo/internal/throttle"
 	"github.com/marcelocantos/mnemo/internal/tools"
@@ -1158,7 +1160,7 @@ func runServe(ctx context.Context, addr string, implicitDefault bool, federatedA
 	if cfg.AutoUpgrade.Enabled {
 		mode := "notify_only"
 		if homebrewInstall {
-			mode = "brew_upgrade+services_restart"
+			mode = "brew_upgrade+restart_via_" + service.Current().Kind.String()
 			if homeForLease != "" && upgrade.RouteConfigured(homeForLease) {
 				mode = "edge_affinity_drain"
 			}
@@ -1753,9 +1755,30 @@ func isHomebrewInstall() bool {
 	if err != nil {
 		return false
 	}
-	exe, _ = filepath.EvalSymlinks(exe)
-	return strings.Contains(exe, "/Cellar/mnemo/") ||
-		strings.Contains(exe, "/homebrew/")
+	return homebrewInstallAt(exe)
+}
+
+// pinStampName is the file daemon-pin writes at the root of its copy of
+// a keg: "<keg path> <sha256> <identifier>".
+const pinStampName = ".pinned-from"
+
+// homebrewInstallAt reports whether exe is Homebrew's mnemo, or a
+// daemon-pin copy of Homebrew's keg (which `brew upgrade` still updates:
+// the copy is refreshed on the next start). Without the second case a
+// pinned daemon would never auto-upgrade.
+func homebrewInstallAt(exe string) bool {
+	if real, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = real
+	}
+	if strings.Contains(exe, "/Cellar/mnemo/") || strings.Contains(exe, "/homebrew/") {
+		return true
+	}
+	stamp, err := os.ReadFile(filepath.Join(filepath.Dir(exe), "..", pinStampName))
+	if err != nil {
+		return false
+	}
+	keg, _, _ := strings.Cut(strings.TrimSpace(string(stamp)), " ")
+	return strings.Contains(keg, "/Cellar/mnemo/")
 }
 
 func runBrewUpgrade(ctx context.Context) error {
@@ -1767,18 +1790,52 @@ func runBrewUpgrade(ctx context.Context) error {
 	return nil
 }
 
-func underSupervisor() bool {
-	return os.Getenv("SUPERVISOR_ENABLED") != ""
+// restartPlan is how auto-upgrade moves the daemon onto the new binary.
+type restartPlan int
+
+const (
+	// planBrewServicesRestart: Homebrew's launchd job owns the daemon.
+	planBrewServicesRestart restartPlan = iota
+	// planExit: a supervisor that restarts on exit owns it (supervisord
+	// autorestart, a KeepAlive LaunchAgent). Under daemon-pin the
+	// restart also refreshes the pinned copy from the new keg.
+	planExit
+	// planLeaveRunning: nothing known would restart it, and
+	// `brew services restart` would start a second daemon beside this
+	// one. Keep serving the old image and say so.
+	planLeaveRunning
+)
+
+// restartPlanFor picks the restart. `brew services restart` runs only
+// when Homebrew's job is the one running this process: anywhere else it
+// loads that job beside the real one, and two daemons share one
+// database (🎯T164, 🎯T236). Off macOS there is no XPC_SERVICE_NAME to
+// recognise Homebrew's job by, so None keeps the brew services restart
+// it always had there.
+func restartPlanFor(s service.Supervisor, goos string) restartPlan {
+	switch s.Kind {
+	case service.BrewServices:
+		return planBrewServicesRestart
+	case service.Supervisord, service.Launchd:
+		return planExit
+	}
+	if goos != "darwin" {
+		return planBrewServicesRestart
+	}
+	return planLeaveRunning
 }
 
 func restartManagedDaemon(ctx context.Context) error {
-	if underSupervisor() {
-		// On a host that runs mnemo as a supervisord program,
-		// brew services restart would load Homebrew's launchd job and
-		// fight supervisord for :19419. Exit; autorestart picks up the
-		// new Cellar binary (🎯T164).
-		slog.Info("auto-upgrade: exiting so supervisord restarts onto the new binary")
+	s := service.Current()
+	switch restartPlanFor(s, runtime.GOOS) {
+	case planExit:
+		slog.Info("auto-upgrade: exiting so the supervisor restarts onto the new binary",
+			"supervisor", s.Kind.String(), "label", s.Label)
 		return signalSelfSIGTERM()
+	case planLeaveRunning:
+		slog.Warn("auto-upgrade: new binary installed, but no known supervisor runs this daemon; " +
+			"still serving the old one until it is restarted")
+		return nil
 	}
 	slog.Info("auto-upgrade: brew services restart mnemo")
 	return runBrewServicesRestart(ctx)

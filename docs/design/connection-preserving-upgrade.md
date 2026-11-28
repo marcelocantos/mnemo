@@ -98,11 +98,23 @@ work; the apply state machine enters `notify_only` and never runs brew.
    with `Mcp-Session-Id` unpins so counts can reach zero. Route-file
    read errors are `PinUnknown` (not zero) so torn JSON cannot force-reap.
    Crash-only path may set `repin_all` (FailoverRepin). Single-daemon
-   without edge → `restartManagedDaemon`: SIGTERM under
-   `SUPERVISOR_ENABLED` so supervisord autorestarts onto the new
-   binary (🎯T164); otherwise `brew services restart mnemo`.
+   without edge → `restartManagedDaemon`, which asks
+   `internal/service` what supervises the process.
+   `brew services restart mnemo` runs only when `XPC_SERVICE_NAME`
+   names Homebrew's job (`sh.brew.mnemo` / `homebrew.mxcl.mnemo`).
+   Under supervisord (`SUPERVISOR_ENABLED`, 🎯T164) or the operator's
+   own KeepAlive LaunchAgent (any other label, parent launchd, 🎯T236)
+   it SIGTERMs itself and the supervisor restarts it; under
+   `launchd/install.sh`'s agent that restart goes through `daemon-pin`,
+   which re-copies and re-signs the upgraded keg. With no recognised
+   supervisor on macOS it leaves the old daemon serving and logs it,
+   because `brew services restart` would load Homebrew's job beside it
+   and put two daemons on one database. Off macOS that case keeps the
+   brew services restart.
 
-Non-Homebrew and Windows: phase stays `notify_only`.
+Non-Homebrew and Windows: phase stays `notify_only`. A daemon-pin copy
+of the Homebrew keg (`.pinned-from` beside `bin/` names a
+`Cellar/mnemo` keg) counts as Homebrew.
 
 ## Running edge + backend (T97.3 slice)
 

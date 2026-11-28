@@ -13,6 +13,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/marcelocantos/mnemo/internal/service"
 )
 
 // cmdResume implements `mnemo resume [<ref>]` — reopen a past conversation
@@ -86,7 +88,7 @@ Examples:
 			os.Exit(1)
 		}
 		fmt.Fprintf(os.Stderr, "resume: cannot reach the mnemo daemon at %s: %v\n", daemonBaseURL(), err)
-		fmt.Fprintln(os.Stderr, "is it running? start it with `brew services start mnemo`.")
+		fmt.Fprintln(os.Stderr, service.StartHint())
 		os.Exit(1)
 	}
 	defer resp.Body.Close()
