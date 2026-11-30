@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -112,7 +113,9 @@ func TestHuntRestoreFailuresPreserveBytes(t *testing.T) {
 				t.Fatal(err)
 			}
 			info, err := os.Stat(dest)
-			if err != nil || info.Mode().Perm() != 0o640 {
+			// Windows file modes carry only the read-only bit, so 0640
+			// cannot be represented there; the byte checks above still run.
+			if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o640) {
 				t.Fatalf("restore lost permissions: %v %v", info, err)
 			}
 			temps, err := filepath.Glob(filepath.Join(dir, ".restore-*"))

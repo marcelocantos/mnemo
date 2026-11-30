@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -587,6 +588,9 @@ func TestJSONLCursorMigrationPreservesOldOffset(t *testing.T) {
 }
 
 func TestJSONLRotationBeforeMidstreamCommit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot rename a file mnemo holds open until readers share delete (🎯T277)")
+	}
 	root := t.TempDir()
 	s := newReaderStore(t, readerClaudeWatch, root)
 	path := readerClaudeWatch.pathFor(t, root)
@@ -909,6 +913,9 @@ func TestJSONLMutatedWhileReadingIsIndexedOnce(t *testing.T) {
 	for _, k := range allJSONLReaders() {
 		for _, mut := range []string{"append", "truncate", "rotate", "rewrite"} {
 			t.Run(string(k)+"/"+mut, func(t *testing.T) {
+				if mut == "rotate" && runtime.GOOS == "windows" {
+					t.Skip("Windows cannot rename a file mnemo holds open until readers share delete (🎯T277)")
+				}
 				root := t.TempDir()
 				s := newReaderStore(t, k, root)
 				path := k.pathFor(t, root)

@@ -330,9 +330,11 @@ func (s *Store) repoDiagnostic(repoFilter string) *RepoDiagnostic {
 // encodeClaudeProjectDir maps a working directory to the basename Claude
 // Code uses for its transcript folder under ~/.claude/projects/: every
 // '/' and '.' becomes '-' (e.g. /Users/m/work/github.com/squz/multimaze2
-// → -Users-m-work-github-com-squz-multimaze2). The mapping is one-way:
-// the reverse is ambiguous because literal '-' is indistinguishable from
-// an encoded '/' or '.'.
+// → -Users-m-work-github-com-squz-multimaze2). On Windows the drive
+// colon and '\' are replaced too: C:\Users\marcelo is C--Users-marcelo,
+// as seen on the Windows VM on 30 Nov 2026. The mapping is one-way: the
+// reverse is ambiguous because literal '-' is indistinguishable from an
+// encoded separator.
 func encodeClaudeProjectDir(cwd string) string {
-	return strings.NewReplacer("/", "-", ".", "-").Replace(cwd)
+	return strings.NewReplacer("/", "-", `\`, "-", ":", "-", ".", "-").Replace(cwd)
 }

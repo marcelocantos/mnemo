@@ -225,3 +225,21 @@ func TestStatusKeepsStreamsAndAddsDiagnostics(t *testing.T) {
 		t.Errorf("Status must still expose the existing streams field, got %+v", res.Streams)
 	}
 }
+
+// TestEncodeClaudeProjectDirMatchesClaudeCode pins the folder names
+// Claude Code writes under ~/.claude/projects/. The Windows cases are the
+// names seen on the Windows VM on 30 Nov 2026; before they were handled,
+// a Windows cwd kept its drive colon and backslashes, so no exclusion
+// rule or status lookup ever matched a Windows project folder.
+func TestEncodeClaudeProjectDirMatchesClaudeCode(t *testing.T) {
+	for _, tc := range []struct{ cwd, want string }{
+		{"/Users/m/work/github.com/squz/multimaze2", "-Users-m-work-github-com-squz-multimaze2"},
+		{`C:\Users\marcelo`, "C--Users-marcelo"},
+		{`c:\work\github.com\Health-Management-Systems\hms`, "c--work-github-com-Health-Management-Systems-hms"},
+		{"C:/Users/marcelo", "C--Users-marcelo"},
+	} {
+		if got := encodeClaudeProjectDir(tc.cwd); got != tc.want {
+			t.Errorf("encodeClaudeProjectDir(%q) = %q, want %q", tc.cwd, got, tc.want)
+		}
+	}
+}

@@ -5,14 +5,12 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/marcelocantos/mnemo/internal/store"
@@ -46,7 +44,7 @@ var identifyListenHolder = identifyListenHolderReal
 // returned unchanged so a missing lsof (stock Windows, or a hung probe)
 // still prints today's bind message.
 func explainListenError(addr string, err error) error {
-	if err == nil || !errors.Is(err, syscall.EADDRINUSE) {
+	if err == nil || !addrInUse(err) {
 		return err
 	}
 	port := listenPort(addr)

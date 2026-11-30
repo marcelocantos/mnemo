@@ -216,7 +216,7 @@ func TestRefusedListenNamesHoldingPID(t *testing.T) {
 		if !strings.Contains(msg, "unrelated") {
 			t.Errorf("listen %s holder is this test, not another mnemo: %s", tc.addr, msg)
 		}
-		if !strings.Contains(msg, "address already in use") {
+		if !addrInUse(err) {
 			t.Errorf("listen %s should keep the bind error, got: %s", tc.addr, msg)
 		}
 	}
