@@ -93,11 +93,11 @@ ps -o comm= -p "$(svc pid mnemo)"   # must be the pinned path, not /opt/homebrew
 | Test unreleased tree code | keep the agent on `:19419`; `bin/mnemo --addr :19429` |
 | Sanity check | `lsof -nP -iTCP:19419 -sTCP:LISTEN` — exactly **one** mnemo, pinned path; `brew services list` shows mnemo `none` |
 
-Auto-upgrade (`auto_upgrade.enabled` is true here): the installed
-0.118.0 does not recognise the pinned path as a Homebrew install, so it
-logs `auto-upgrade: armed ... mode=notify_only` and never runs
-`brew upgrade` or `brew services restart`. From the release after
-0.118.0 a pinned copy counts as Homebrew, and the restart is chosen by
+Auto-upgrade (`auto_upgrade.enabled` is true here): 0.118.0 did not
+recognise the pinned path as a Homebrew install, so it logged
+`auto-upgrade: armed ... mode=notify_only` and never ran
+`brew upgrade` or `brew services restart`. From 0.119.0 a pinned copy
+counts as Homebrew, and the restart is chosen by
 `internal/service` (🎯T236): Homebrew's job → `brew services restart`;
 supervisord or the operator's own LaunchAgent → exit, and KeepAlive
 restarts it through `daemon-pin`; nothing recognised on macOS → keep
