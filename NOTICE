@@ -28,6 +28,7 @@ BSD and MIT notice-retention terms attach to.
   github.com/yosida95/uritemplate — BSD 3-Clause License
   github.com/yuin/goldmark — MIT License
   golang.org/x/image — BSD 3-Clause License (The Go Authors)
+  golang.org/x/sync — BSD 3-Clause License (The Go Authors)
   golang.org/x/sys — BSD 3-Clause License (The Go Authors)
   golang.org/x/text — BSD 3-Clause License (The Go Authors)
   gopkg.in/yaml.v3 — MIT License and Apache License 2.0
