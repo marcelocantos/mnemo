@@ -1,4 +1,6 @@
 bin/
+/mnemo
+/mnemo.exe
 *.db
 *.db-wal
 *.db-shm
