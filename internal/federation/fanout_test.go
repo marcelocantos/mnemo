@@ -11,6 +11,7 @@ import (
 
 	"github.com/marcelocantos/mnemo/internal/endpoint"
 	"github.com/marcelocantos/mnemo/internal/store"
+	"github.com/marcelocantos/mnemo/internal/tools"
 )
 
 func TestFanoutMergesAttributedResults(t *testing.T) {
@@ -213,6 +214,30 @@ func TestAsJSONOrStringRoundTrip(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestFanoutToolsAreServedOnFederatedEndpoint enforces 🎯T280: every tool
+// in FanoutToolNames must be exposed by tools.FederatedToolNames (and
+// exist in tools.Definitions), so fanning out to peers never fails with
+// an unknown-tool warning on every peer.
+func TestFanoutToolsAreServedOnFederatedEndpoint(t *testing.T) {
+	defined := map[string]struct{}{}
+	for _, d := range tools.Definitions() {
+		defined[d.Name] = struct{}{}
+	}
+	for name := range FanoutToolNames {
+		if _, ok := tools.FederatedToolNames[name]; !ok {
+			t.Errorf("FanoutToolNames includes %q, which is not served in tools.FederatedToolNames", name)
+		}
+		if _, ok := defined[name]; !ok {
+			t.Errorf("FanoutToolNames includes %q, which is not in tools.Definitions()", name)
+		}
+	}
+	for name := range tools.FederatedToolNames {
+		if _, ok := defined[name]; !ok {
+			t.Errorf("tools.FederatedToolNames includes %q, which is not in tools.Definitions()", name)
+		}
 	}
 }
 

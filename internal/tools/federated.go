@@ -21,6 +21,10 @@ import (
 // The set is closed by enumeration rather than computed by category,
 // so adding a new tool is a deliberate decision: a new mnemo_X tool
 // does NOT appear on the federated endpoint until it is added here.
+//
+// mnemo_rework_history is included here (🎯T280): it is a pure read-only
+// query over compaction spans, and federation.FanoutToolNames fans it out
+// across peers (documented in agents-guide.md and STABILITY.md).
 var FederatedToolNames = map[string]struct{}{
 	"mnemo_search":          {},
 	"mnemo_sessions":        {},
@@ -29,6 +33,7 @@ var FederatedToolNames = map[string]struct{}{
 	"mnemo_repos":           {},
 	"mnemo_stats":           {},
 	"mnemo_recent_activity": {},
+	"mnemo_rework_history":  {},
 	"mnemo_status":          {},
 	"mnemo_usage":           {},
 }
