@@ -85,6 +85,7 @@ const (
 	HoursT3Unreadable  = "unreadable"
 	HoursT3Unexpected  = "unexpected_shape"
 	HoursT3NotScanned  = "not_scanned"
+	HoursT3Scanning    = "scanning"
 	hoursStreamMessage = "messages"
 	hoursStreamT3      = "t3"
 )
@@ -460,7 +461,7 @@ type t3ProviderThread struct {
 // store's status and the number of inputs stored. A store that cannot
 // be read is a status, not an error: the report says so.
 func (s *Store) hoursT3Pass(ctx context.Context, path string) (string, int64, error) {
-	cursor, _, err := s.hoursCursor(ctx, hoursStreamT3)
+	cursor, prevStatus, err := s.hoursCursor(ctx, hoursStreamT3)
 	if err != nil {
 		return "", 0, err
 	}
@@ -592,8 +593,17 @@ func (s *Store) hoursT3Pass(ctx context.Context, path string) (string, int64, er
 	if err := db.QueryRowContext(ctx, `SELECT COALESCE(MAX(rowid), 0) FROM orchestration_v2_projection_messages`).Scan(&maxRow); err != nil {
 		return record(HoursT3Unreadable, err.Error(), cursor)
 	}
+	firstScanDone := prevStatus == HoursT3OK
 	if maxRow < cursor {
 		cursor = 0
+		firstScanDone = false
+	}
+	// Do not report ok on intermediate batches until the first full scan
+	// has reached the store's newest user-message row and populated
+	// hours_t3_sessions (🎯T279).
+	batchStatus := HoursT3OK
+	if !firstScanDone {
+		batchStatus = HoursT3Scanning + ": initial T3 scan incomplete"
 	}
 
 	var stored int64
@@ -639,18 +649,22 @@ func (s *Store) hoursT3Pass(ctx context.Context, path string) (string, int64, er
 		if n == 0 {
 			break
 		}
-		k, err := s.storeT3Batch(ctx, ins, last, nil, nil)
+		k, err := s.storeT3Batch(ctx, ins, last, nil, nil, batchStatus)
 		if err != nil {
 			return "", stored, err
 		}
 		stored += k
 		cursor = last
+		if s.hoursT3AfterBatch != nil {
+			s.hoursT3AfterBatch(cursor)
+		}
 		if n < t3Batch {
 			break
 		}
 	}
-	// Even with no new messages, refresh the session map and the status.
-	if _, err := s.storeT3Batch(ctx, nil, cursor, providers, threadRepo); err != nil {
+	// Even with no new messages, refresh the session map and mark the
+	// scan ok once it has reached the store's newest user-message row.
+	if _, err := s.storeT3Batch(ctx, nil, cursor, providers, threadRepo, HoursT3OK); err != nil {
 		return "", stored, err
 	}
 	return HoursT3OK, stored, nil
@@ -685,7 +699,7 @@ func t3SessionFor(ps []t3ProviderThread, run string) string {
 
 // storeT3Batch stores T3 inputs and advances the cursor; with providers
 // set it also refreshes the map of sessions T3 drove.
-func (s *Store) storeT3Batch(ctx context.Context, ins []hoursInputRow, cursor int64, providers map[string][]t3ProviderThread, threadRepo map[string]string) (stored int64, err error) {
+func (s *Store) storeT3Batch(ctx context.Context, ins []hoursInputRow, cursor int64, providers map[string][]t3ProviderThread, threadRepo map[string]string, status string) (stored int64, err error) {
 	s.schemaMu.Lock()
 	s.schemaMu.Unlock()
 	tx, err := s.writeDB.BeginTx(ctx, nil)
@@ -719,7 +733,7 @@ func (s *Store) storeT3Batch(ctx context.Context, ins []hoursInputRow, cursor in
 			}
 		}
 	}
-	if err = setHoursCursor(ctx, tx, hoursStreamT3, cursor, HoursT3OK); err != nil {
+	if err = setHoursCursor(ctx, tx, hoursStreamT3, cursor, status); err != nil {
 		return 0, err
 	}
 	return stored, tx.Commit()
@@ -965,7 +979,7 @@ func (s *Store) Hours(p HoursParams) (*HoursReport, error) {
 		return nil, err
 	}
 	if status == "" {
-		status = HoursT3NotScanned
+		status = HoursT3NotScanned + ": initial T3 scan incomplete"
 	}
 	rep.T3.Status, rep.T3.Note, _ = strings.Cut(status, ": ")
 	if rep.T3.Status != HoursT3OK && rep.T3.TranscriptPrompts > 0 {

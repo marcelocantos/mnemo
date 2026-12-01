@@ -108,8 +108,11 @@ Every report carries:
 
 - **The parameters it used.**
 - **`inputs_by_source` and `inputs_by_kind`.**
-- **The T3 store's status:** `ok`, `absent`, `unreadable` or
-  `unexpected_shape`, with the cause. When the store cannot be read but
+- **The T3 store's status:** `ok`, `not_scanned`, `scanning`, `absent`, `unreadable` or
+  `unexpected_shape`, with the cause. Until the first scan has reached
+  the store's newest user-message row, the status stays `not_scanned` or
+  `scanning` (never `ok`) and `degraded` notes that the T3 scan is
+  incomplete. When the store cannot be read but
   transcripts show T3-driven prompts in range, `degraded` says how many
   went uncounted. A broken T3 store never reads as an owner who stopped
   typing.

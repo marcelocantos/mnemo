@@ -453,3 +453,141 @@ func TestHoursReportIsFastOverAYear(t *testing.T) {
 		t.Errorf("a week took %v, want well under a second", week)
 	}
 }
+
+// TestHoursT3FirstScanIncompleteDisclosed enforces 🎯T279: until the T3
+// scan has reached the store's newest user-message row at least once,
+// t3.status is not ok and degraded names the T3 scan as incomplete.
+// Starts RunHoursWorker against a T3 fixture whose first scan is held
+// mid-way (after batch 1 of 2); fails against v0.119.0 where batch 1
+// wrote status = "ok".
+func TestHoursT3FirstScanIncompleteDisclosed(t *testing.T) {
+	projectDir := t.TempDir()
+	writeJSONL(t, projectDir, "-alpha", "sess-cli", []map[string]any{
+		withCwd(hoursUser("u1", "cli prompt", 0, map[string]any{"entrypoint": "cli", "promptSource": "typed", "origin": map[string]any{"kind": "human"}}), "alpha"),
+		withCwd(hoursAssistant("a1", 0.5, nil), "alpha"),
+	})
+	s := newTestStore(t, projectDir)
+	if err := s.IngestAll(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a T3 fixture with more than one batch (t3Batch + 5 rows):
+	// the first batch holds older messages outside the report window,
+	// and the newest 5 rows are inside the report window — matching
+	// the 30 Nov scenario where batch 1 contributed 0 recent inputs.
+	t3 := newT3Fixture(t)
+	t3.thread("th-beta", "p-beta", "/Users/someone/work/github.com/acme/beta", "", "")
+	tx, err := t3.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := tx.Prepare(`INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, role, created_at, payload_json)
+		VALUES (?, 'th-beta', 'user', ?, '{"createdBy":"user","creationSource":"web","text":"hi"}')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldTS := hoursFixtureTime.AddDate(0, 0, -30).Format("2006-01-02T15:04:05.000Z")
+	for i := 0; i < t3Batch; i++ {
+		if _, err := stmt.Exec(fmt.Sprintf("m-old-%d", i), oldTS); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := stmt.Exec(fmt.Sprintf("m-new-%d", i), hts(float64(10+i*5))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Before the worker runs, T3 is not yet scanned.
+	pre := hoursReport(t, s, HoursParams{})
+	if pre.T3.Status == HoursT3OK {
+		t.Fatalf("pre-scan t3.status = %q, want non-ok", pre.T3.Status)
+	}
+	if !strings.Contains(strings.Join(pre.Degraded, "; "), "incomplete") {
+		t.Fatalf("pre-scan degraded = %v, want T3 scan named as incomplete", pre.Degraded)
+	}
+
+	// Start the worker and hold it mid-way after batch 1 commits.
+	midScan := make(chan struct{})
+	release := make(chan struct{})
+	held := false
+	s.hoursT3AfterBatch = func(cursor int64) {
+		if !held {
+			held = true
+			close(midScan)
+			<-release
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.RunHoursWorker(ctx, time.Hour, func() string { return t3.path })
+	}()
+
+	select {
+	case <-midScan:
+	case <-time.After(15 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for first T3 batch")
+	}
+
+	mid := hoursReport(t, s, HoursParams{})
+	if mid.T3.Status == HoursT3OK {
+		close(release)
+		cancel()
+		<-done
+		t.Fatalf("mid-scan t3.status = %q, want non-ok (e.g. %q)", mid.T3.Status, HoursT3Scanning)
+	}
+	if mid.T3.Status != HoursT3Scanning {
+		close(release)
+		cancel()
+		<-done
+		t.Fatalf("mid-scan t3.status = %q, want %q", mid.T3.Status, HoursT3Scanning)
+	}
+	degradedJoined := strings.Join(mid.Degraded, "; ")
+	if !strings.Contains(degradedJoined, "T3") || !strings.Contains(degradedJoined, "incomplete") {
+		close(release)
+		cancel()
+		<-done
+		t.Fatalf("mid-scan degraded = %v, want T3 scan named as incomplete", mid.Degraded)
+	}
+
+	// Interrupt mid-scan (simulating restart) and verify status stays
+	// incomplete until a resumed pass finishes.
+	cancel()
+	close(release)
+	<-done
+
+	interrupted := hoursReport(t, s, HoursParams{})
+	if interrupted.T3.Status == HoursT3OK {
+		t.Fatalf("interrupted first-scan t3.status = %q, want non-ok", interrupted.T3.Status)
+	}
+
+	// Resume without the hold: once the first scan reaches the newest
+	// row, t3.status becomes ok, degraded clears, and the 5 recent T3
+	// inputs appear.
+	s.hoursT3AfterBatch = nil
+	res, err := s.HoursPass(context.Background(), &HoursPassArgs{T3Store: t3.path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.T3Status != HoursT3OK {
+		t.Fatalf("completed pass t3 status = %q, want %q", res.T3Status, HoursT3OK)
+	}
+	post := hoursReport(t, s, HoursParams{})
+	if post.T3.Status != HoursT3OK {
+		t.Fatalf("post-scan t3.status = %q, want %q", post.T3.Status, HoursT3OK)
+	}
+	if len(post.Degraded) != 0 {
+		t.Fatalf("post-scan degraded = %v, want none", post.Degraded)
+	}
+	if post.InputsBySource[HoursSourceT3] != 5 {
+		t.Fatalf("post-scan t3 inputs = %d, want 5", post.InputsBySource[HoursSourceT3])
+	}
+}

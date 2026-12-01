@@ -291,6 +291,11 @@ type Store struct {
 	// indistinguishable from a fresh boot and the fault is invisible.
 	walCkptAttemptUnix    atomic.Int64
 	walCkptStuckSinceUnix atomic.Int64
+
+	// hoursT3AfterBatch is an optional test hook invoked after each
+	// intermediate T3 hours batch commits, before the next batch runs
+	// (🎯T279). Nil in production.
+	hoursT3AfterBatch func(cursor int64)
 }
 
 // ReconcilerTracker returns the store's stream-pass tracker for the
