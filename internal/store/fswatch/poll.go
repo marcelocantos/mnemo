@@ -5,7 +5,7 @@ package fswatch
 
 import (
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -32,7 +32,10 @@ type PollTracker struct {
 	incomplete  map[string]struct{}
 	recentFor   time.Duration
 	maxPerTick  int
-	samplePos   int // cursor into sorted offset keys
+	samplePos   int // cursor into cached sorted offset ring
+	ring        []string
+	ringMapLen  int
+	ringBuilt   time.Time
 	statCalls   int
 	pathsStated map[string]int
 }
@@ -138,26 +141,43 @@ func (t *PollTracker) Candidates(args CandidatesArgs) []string {
 	}
 	max := t.maxPerTick
 	samplePos := t.samplePos
+	ring := t.ring
+	needRebuild := len(ring) == 0 ||
+		len(args.Offsets) != t.ringMapLen ||
+		samplePos >= len(ring) ||
+		now.Sub(t.ringBuilt) >= 5*time.Minute
 	t.mu.Unlock()
 
-	// Round-robin keys from Offsets (prefer .jsonl — transcript append recovery).
-	var keys []string
-	for p := range args.Offsets {
-		if _, ok := seen[p]; ok {
-			continue
+	if needRebuild && len(args.Offsets) > 0 {
+		// Rebuild the sorted rotation ring only when the offset map size
+		// changes, a full cycle finishes, or every 5 minutes — never
+		// O(N log N) sorting ~100k+ keys on every 5-second tick.
+		ring = make([]string, 0, len(args.Offsets))
+		for p := range args.Offsets {
+			ring = append(ring, p)
 		}
-		keys = append(keys, p)
+		// Single sort: prefer .jsonl first so non-jsonl entries do not
+		// starve transcript recovery, then lexicographical order.
+		slices.SortFunc(ring, func(a, b string) int {
+			aJ := strings.HasSuffix(a, ".jsonl")
+			bJ := strings.HasSuffix(b, ".jsonl")
+			if aJ != bJ {
+				if aJ {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a, b)
+		})
+		if samplePos >= len(ring) {
+			samplePos = 0
+		}
+		t.mu.Lock()
+		t.ring = ring
+		t.ringMapLen = len(args.Offsets)
+		t.ringBuilt = now
+		t.mu.Unlock()
 	}
-	sort.Strings(keys)
-	// Prefer jsonl first so non-jsonl md offsets do not starve transcript recovery.
-	sort.SliceStable(keys, func(i, j int) bool {
-		iJ := strings.HasSuffix(keys[i], ".jsonl")
-		jJ := strings.HasSuffix(keys[j], ".jsonl")
-		if iJ != jJ {
-			return iJ
-		}
-		return keys[i] < keys[j]
-	})
 
 	toStat := make([]string, 0, max)
 	for _, p := range priority {
@@ -166,20 +186,25 @@ func (t *PollTracker) Candidates(args CandidatesArgs) []string {
 		}
 		toStat = append(toStat, p)
 	}
-	if len(keys) > 0 && len(toStat) < max {
-		if samplePos >= len(keys) {
+	if len(ring) > 0 && len(toStat) < max {
+		if samplePos >= len(ring) {
 			samplePos = 0
 		}
-		start := samplePos
-		for len(toStat) < max {
-			toStat = append(toStat, keys[samplePos])
+		checked := 0
+		for len(toStat) < max && checked < len(ring) {
+			p := ring[samplePos]
 			samplePos++
-			if samplePos >= len(keys) {
+			checked++
+			if samplePos >= len(ring) {
 				samplePos = 0
 			}
-			if samplePos == start {
-				break // full cycle of remaining keys
+			if _, ok := seen[p]; ok {
+				continue
 			}
+			if _, ok := args.Offsets[p]; !ok {
+				continue
+			}
+			toStat = append(toStat, p)
 		}
 	}
 	t.mu.Lock()

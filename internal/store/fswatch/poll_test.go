@@ -116,3 +116,35 @@ func TestPollTrackerRecentAndIncomplete(t *testing.T) {
 		t.Fatalf("after catch-up got %v", got2)
 	}
 }
+
+func TestPollTrackerCachesRotationRing(t *testing.T) {
+	tr := NewPollTracker(time.Minute, 25)
+	offsets := make(map[string]int64, 500)
+	for i := 0; i < 500; i++ {
+		offsets[fmt.Sprintf("/cold/session-%04d.jsonl", i)] = 100
+	}
+	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	noop := func(string, int64) (bool, error) { return false, nil }
+
+	tr.Candidates(CandidatesArgs{Offsets: offsets, Now: now, NeedsIngest: noop})
+	built1 := tr.ringBuilt
+	if len(tr.ring) != 500 {
+		t.Fatalf("ring len = %d, want 500", len(tr.ring))
+	}
+
+	// Next tick 5s later with same map size must reuse the cached ring.
+	tr.Candidates(CandidatesArgs{Offsets: offsets, Now: now.Add(5 * time.Second), NeedsIngest: noop})
+	if !tr.ringBuilt.Equal(built1) {
+		t.Fatalf("ring rebuilt on consecutive tick: %v -> %v", built1, tr.ringBuilt)
+	}
+	if tr.StatCallCount() != 50 {
+		t.Fatalf("stat calls = %d, want 50 across 2 ticks", tr.StatCallCount())
+	}
+
+	// Growing Offsets triggers a rebuild.
+	offsets["/cold/new.jsonl"] = 10
+	tr.Candidates(CandidatesArgs{Offsets: offsets, Now: now.Add(10 * time.Second), NeedsIngest: noop})
+	if tr.ringBuilt.Equal(built1) || len(tr.ring) != 501 {
+		t.Fatalf("expected ring rebuild on map growth: len=%d built=%v", len(tr.ring), tr.ringBuilt)
+	}
+}

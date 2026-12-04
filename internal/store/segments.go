@@ -101,24 +101,39 @@ func (s *Store) SegmentSession(sessionID string) error {
 		return nil
 	}
 
+	// Start past the highest already-sealed coarse (level 1) span: every
+	// coarse cut (>= 0.85) is also a fine cut (>= 0.60), and a sealed span
+	// already has >= SealLookahead (>= MinSpanMsgs) substantive messages
+	// after it, so nothing <= sealedCoarseTo can change.
+	var sealedCoarseTo int
+	_ = s.readDB.QueryRow(
+		`SELECT COALESCE(MAX(to_msg_id), 0) FROM topic_segments WHERE session_id = ? AND level = 1 AND sealed = 1`,
+		sessionID,
+	).Scan(&sealedCoarseTo)
+
+	// Load metadata only — never zstd-decompress message bodies for the
+	// whole session on every append. Structural cuts depend on role and
+	// timestamp; text is loaded lazily below only for the first few rows
+	// of unsealed/new spans that need a heuristic label and summary.
 	rows, err := s.readDB.Query(`
-		SELECT id, role, mnemo_text(text, text_z), timestamp, COALESCE(is_noise, 0)
+		SELECT id, role, timestamp
 		FROM messages
 		WHERE session_id = ?
+		  AND id > ?
+		  AND COALESCE(is_noise, 0) = 0
+		  AND (role IN ('user', 'assistant', '') OR (text != '' OR text_z IS NOT NULL))
 		ORDER BY id
-	`, sessionID)
+	`, sessionID, sealedCoarseTo)
 	if err != nil {
 		return fmt.Errorf("segment load messages: %w", err)
 	}
 	var msgs []segment.Message
 	for rows.Next() {
 		var m segment.Message
-		var noise int
-		if err := rows.Scan(&m.ID, &m.Role, &m.Text, &m.Timestamp, &noise); err != nil {
+		if err := rows.Scan(&m.ID, &m.Role, &m.Timestamp); err != nil {
 			rows.Close()
 			return err
 		}
-		m.IsNoise = noise != 0
 		msgs = append(msgs, m)
 	}
 	rows.Close()
@@ -129,6 +144,50 @@ func (s *Store) SegmentSession(sessionID string) error {
 	spans := segment.Structural(msgs, segment.DefaultConfig())
 	if len(spans) == 0 {
 		return nil
+	}
+	if sealedCoarseTo > 0 && len(msgs) > 0 {
+		firstID := msgs[0].ID
+		for i := range spans {
+			if spans[i].FromMsgID == firstID && spans[i].Confidence < 1 {
+				// Preceded by a sealed coarse boundary before our slice.
+				spans[i].Confidence += 0.1
+				if spans[i].Confidence > 1 {
+					spans[i].Confidence = 1
+				}
+			}
+		}
+	}
+
+	// Pre-load already-sealed span IDs past sealedCoarseTo so we skip both
+	// text decompression and write-tx lookups for sealed spans.
+	sealedIDs := map[string]bool{}
+	if sr, err := s.readDB.Query(
+		`SELECT id FROM topic_segments WHERE session_id = ? AND sealed = 1 AND to_msg_id > ?`,
+		sessionID, sealedCoarseTo,
+	); err == nil {
+		for sr.Next() {
+			var sid string
+			if sr.Scan(&sid) == nil {
+				sealedIDs[sid] = true
+			}
+		}
+		sr.Close()
+	}
+
+	ids := make([]string, len(spans))
+	for i := range spans {
+		sp := &spans[i]
+		id := segment.SegmentID(sessionID, sp.FromMsgID, sp.ToMsgID, sp.Level, sp.Method)
+		ids[i] = id
+		if sp.Sealed && sealedIDs[id] {
+			continue
+		}
+		label, summary, err := s.spanLabelSummary(sessionID, sp.FromMsgID, sp.ToMsgID)
+		if err != nil {
+			return fmt.Errorf("segment label %s: %w", id, err)
+		}
+		sp.Label = label
+		sp.Summary = summary
 	}
 
 	var repo string
@@ -152,22 +211,14 @@ func (s *Store) SegmentSession(sessionID string) error {
 		return err
 	}
 
-	ids := make([]string, len(spans))
 	maxSealed := through
 	for i, sp := range spans {
-		id := segment.SegmentID(sessionID, sp.FromMsgID, sp.ToMsgID, sp.Level, sp.Method)
-		ids[i] = id
-		if sp.Sealed {
-			var existing int
-			_ = tx.QueryRow(
-				`SELECT sealed FROM topic_segments WHERE id = ?`, id,
-			).Scan(&existing)
-			if existing == 1 {
-				if sp.ToMsgID > maxSealed {
-					maxSealed = sp.ToMsgID
-				}
-				continue
+		id := ids[i]
+		if sp.Sealed && sealedIDs[id] {
+			if sp.ToMsgID > maxSealed {
+				maxSealed = sp.ToMsgID
 			}
+			continue
 		}
 		parentID := sql.NullString{}
 		if sp.ParentIdx >= 0 && sp.ParentIdx < len(ids) && ids[sp.ParentIdx] != "" {
@@ -213,6 +264,75 @@ func (s *Store) SegmentSession(sessionID string) error {
 	}
 
 	return tx.Commit()
+}
+
+// spanLabelSummary loads only the first few non-empty message bodies needed
+// to build a span's <=120-byte heuristic label and summary, avoiding full-
+// session zstd decompression on every append.
+func (s *Store) spanLabelSummary(sessionID string, fromID, toID int) (string, string, error) {
+	rows, err := s.readDB.Query(`
+		SELECT id, role, mnemo_text(text, text_z)
+		FROM messages
+		WHERE session_id = ?
+		  AND id >= ? AND id <= ?
+		  AND COALESCE(is_noise, 0) = 0
+		  AND (text != '' OR text_z IS NOT NULL)
+		ORDER BY id
+		LIMIT 16
+	`, sessionID, fromID, toID)
+	if err != nil {
+		return "", "", err
+	}
+	var sample []segment.Message
+	hasUser := false
+	totalBytes := 0
+	for rows.Next() {
+		var m segment.Message
+		if err := rows.Scan(&m.ID, &m.Role, &m.Text); err != nil {
+			rows.Close()
+			return "", "", err
+		}
+		trimmed := strings.TrimSpace(m.Text)
+		if trimmed == "" {
+			continue
+		}
+		sample = append(sample, m)
+		if m.Role == "user" {
+			hasUser = true
+		}
+		totalBytes += len(trimmed)
+		// Once we have a user message for the label and well over 120 bytes
+		// of text for the summary, stop decompressing additional rows.
+		if hasUser && totalBytes >= 256 {
+			break
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return "", "", err
+	}
+	// If the first 16 rows had no non-empty user message, check whether a
+	// later user message exists in the span for the preferred label.
+	if !hasUser {
+		var u segment.Message
+		u.Role = "user"
+		err := s.readDB.QueryRow(`
+			SELECT id, mnemo_text(text, text_z)
+			FROM messages
+			WHERE session_id = ?
+			  AND id >= ? AND id <= ?
+			  AND role = 'user'
+			  AND COALESCE(is_noise, 0) = 0
+			  AND (text != '' OR text_z IS NOT NULL)
+			ORDER BY id
+			LIMIT 1
+		`, sessionID, fromID, toID).Scan(&u.ID, &u.Text)
+		if err == nil && strings.TrimSpace(u.Text) != "" {
+			sample = append(sample, u)
+		}
+	}
+	label, summary := segment.HeuristicLabel(sample)
+	return label, summary, nil
 }
 
 // dirtySegmentSessionIDs returns sessions with messages past their seal

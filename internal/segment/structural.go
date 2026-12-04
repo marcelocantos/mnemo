@@ -173,10 +173,16 @@ func boundaryScore(a, b Message, idleGap time.Duration) float64 {
 }
 
 func looksLikeNewTopic(text string) bool {
-	t := strings.TrimSpace(strings.ToLower(text))
+	t := strings.TrimLeftFunc(text, unicode.IsSpace)
 	if t == "" {
 		return false
 	}
+	// Longest prefix below is "implement " (10 ASCII bytes); avoid
+	// lowercasing megabytes of message text just to check a short prefix.
+	if len(t) > 16 {
+		t = t[:16]
+	}
+	t = strings.ToLower(t)
 	prefixes := []string{
 		"now ", "next ", "also ", "another ", "switch ", "instead ",
 		"let's ", "lets ", "ok ", "okay ", "new ", "implement ", "fix ",
@@ -261,44 +267,117 @@ func spansFromCuts(sub []Message, cuts []int, level int, cfg Config) []Span {
 	return out
 }
 
+// HeuristicLabel builds a short label (up to 8 words, <=120 bytes, preferring
+// the first non-empty user message) and summary (up to 40 words, <=120 bytes)
+// from a span's messages without joining or tokenizing entire message bodies.
+func HeuristicLabel(msgs []Message) (label, summary string) {
+	return heuristicLabel(msgs)
+}
+
 func heuristicLabel(msgs []Message) (label, summary string) {
-	// Prefer first user message text.
-	var texts []string
+	var (
+		firstNonEmpty string
+		summaryBuf    strings.Builder
+		summaryWords  int
+	)
+	const (
+		maxLabelWords   = 8
+		maxSummaryWords = 40
+		maxOutputBytes  = 120
+	)
 	for _, m := range msgs {
-		t := strings.TrimSpace(m.Text)
-		if t == "" {
+		if label != "" && (summaryWords >= maxSummaryWords || summaryBuf.Len() > maxOutputBytes) {
+			break
+		}
+		trimmed := strings.TrimLeftFunc(m.Text, unicode.IsSpace)
+		if trimmed == "" {
 			continue
 		}
-		if m.Role == "user" && label == "" {
-			label = firstWords(t, 8)
+		if label == "" && m.Role == "user" {
+			label = firstWords(trimmed, maxLabelWords)
 		}
-		texts = append(texts, t)
+		if firstNonEmpty == "" {
+			firstNonEmpty = trimmed
+		}
+		if summaryWords < maxSummaryWords && summaryBuf.Len() <= maxOutputBytes {
+			appendFirstWords(&summaryBuf, &summaryWords, trimmed, maxSummaryWords, maxOutputBytes)
+		}
 	}
-	if label == "" && len(texts) > 0 {
-		label = firstWords(texts[0], 8)
+	if label == "" && firstNonEmpty != "" {
+		label = firstWords(firstNonEmpty, maxLabelWords)
 	}
 	if label == "" {
 		label = "topic"
 	}
-	// Summary: first ~200 runes of concatenated text.
-	joined := strings.Join(texts, " ")
-	summary = firstWords(joined, 40)
+	summary = finalizeFirstWords(summaryBuf.String(), maxOutputBytes)
 	return label, summary
 }
 
 func firstWords(s string, n int) string {
-	fields := strings.FieldsFunc(s, func(r rune) bool {
-		return unicode.IsSpace(r)
-	})
-	if len(fields) == 0 {
-		return ""
+	var b strings.Builder
+	var words int
+	appendFirstWords(&b, &words, s, n, 120)
+	return finalizeFirstWords(b.String(), 120)
+}
+
+// appendFirstWords appends whitespace-separated words from s into b until
+// *words reaches maxWords or b.Len() exceeds maxBytes. It never scans or
+// allocates beyond the short prefix needed.
+func appendFirstWords(b *strings.Builder, words *int, s string, maxWords, maxBytes int) {
+	inWord := false
+	wordStart := 0
+	for i, r := range s {
+		if unicode.IsSpace(r) {
+			if inWord {
+				if *words > 0 {
+					b.WriteByte(' ')
+				}
+				writeCapped(b, s[wordStart:i], maxBytes+1)
+				*words++
+				inWord = false
+				if *words >= maxWords || b.Len() > maxBytes {
+					return
+				}
+			}
+			continue
+		}
+		if !inWord {
+			wordStart = i
+			inWord = true
+		} else if i-wordStart > maxBytes+1 {
+			// Single huge non-whitespace token (e.g. base64/blob): stop
+			// scanning once we already have enough bytes to trigger truncation.
+			if *words > 0 {
+				b.WriteByte(' ')
+			}
+			writeCapped(b, s[wordStart:i], maxBytes+1)
+			*words++
+			return
+		}
 	}
-	if len(fields) > n {
-		fields = fields[:n]
+	if inWord && *words < maxWords && b.Len() <= maxBytes {
+		if *words > 0 {
+			b.WriteByte(' ')
+		}
+		writeCapped(b, s[wordStart:], maxBytes+1)
+		*words++
 	}
-	out := strings.Join(fields, " ")
-	if len(out) > 120 {
-		out = out[:117] + "..."
+}
+
+func writeCapped(b *strings.Builder, s string, limit int) {
+	rem := limit - b.Len()
+	if rem <= 0 {
+		return
+	}
+	if len(s) > rem {
+		s = s[:rem]
+	}
+	b.WriteString(s)
+}
+
+func finalizeFirstWords(out string, maxBytes int) string {
+	if len(out) > maxBytes {
+		return out[:maxBytes-3] + "..."
 	}
 	return out
 }

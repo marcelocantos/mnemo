@@ -170,11 +170,17 @@ func (m mirrorReconcilerStream) Reconcile(ctx context.Context, now time.Time) (i
 
 type sourceStateReconcilerStream struct{ s *Store }
 
-func (s sourceStateReconcilerStream) Name() string            { return "source_state" }
-func (s sourceStateReconcilerStream) Interval() time.Duration { return time.Minute }
+func (s sourceStateReconcilerStream) Name() string { return "source_state" }
+func (s sourceStateReconcilerStream) Interval() time.Duration {
+	// Source pruning/truncation is an informational bitemporal tag (Claude
+	// prunes transcripts on a 30-day cadence). Running every 15 minutes
+	// instead of every minute cuts steady-state stat load 15x while still
+	// converging promptly.
+	return 15 * time.Minute
+}
 func (s sourceStateReconcilerStream) PassTimeout() time.Duration {
 	return 45 * time.Second
 }
-func (s sourceStateReconcilerStream) Reconcile(_ context.Context, now time.Time) (int, error) {
-	return s.s.ReconcileSourceState(now)
+func (s sourceStateReconcilerStream) Reconcile(ctx context.Context, now time.Time) (int, error) {
+	return s.s.ReconcileSourceStateContext(ctx, now)
 }

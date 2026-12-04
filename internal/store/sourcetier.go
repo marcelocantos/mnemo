@@ -4,6 +4,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"os"
@@ -165,44 +166,75 @@ func (s *Store) SourceDrift() SourceDriftReport {
 // Returns the number of sessions whose tag was newly written or
 // transitioned class.
 func (s *Store) ReconcileSourceState(now time.Time) (int, error) {
-	cursors := s.readIngestCursors()
+	return s.ReconcileSourceStateContext(context.Background(), now)
+}
 
-	nowStr := now.UTC().Format(time.RFC3339)
+// ReconcileSourceStateContext is the context-aware form of
+// ReconcileSourceState used by the periodic stream reconciler.
+//
+// Performance invariants:
+//   - Non-transcript ingest_state paths (docs, configs, skills) are filtered
+//     out via sessionIDFromPath BEFORE calling os.Stat.
+//   - Sessions already tagged "deleted_at=..." are terminal (re-livening is
+//     not modelled) and are skipped BEFORE calling os.Stat or querying
+//     session_meta per row.
+//   - Existing non-live status classes are loaded in one query so already-
+//     tagged truncated/rewritten sessions do not trigger per-row lookups.
+func (s *Store) ReconcileSourceStateContext(ctx context.Context, now time.Time) (int, error) {
+	cursors := s.readIngestCursors()
+	if len(cursors) == 0 {
+		return 0, nil
+	}
+	existing := s.readNonLiveSourceStatusClasses()
+
 	type tagUpdate struct {
 		sessionID string
-		status    string
+		class     string
 	}
 	var candidates []tagUpdate
+	statFn := s.sourceStateStat
+	if statFn == nil {
+		statFn = os.Stat
+	}
+	checked := 0
 	for path, c := range cursors {
-		var newStatus string
-		info, err := os.Stat(path)
-		switch {
-		case os.IsNotExist(err):
-			newStatus = "deleted_at=" + nowStr
-		case err != nil:
-			continue
-		case info.Size() < c.offset:
-			newStatus = "truncated_at=" + nowStr
-		case c.rewritten(info):
-			newStatus = "rewritten_at=" + nowStr
-		default:
-			continue // live; no tag change
+		checked++
+		if checked&0xff == 0 {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
 		}
-		// Derive the id the way the file's OWN parser does (🎯T127).
-		// Taking the filename stem is right only for Claude transcripts:
-		// a Codex rollout is rollout-<ts>-<uuid>.jsonl and a Grok
-		// transcript is <id>/updates.jsonl, so the stem is a name no
-		// session has. Because the upsert below will happily CREATE a row
-		// ("a tag may be the first row for a session"), getting this wrong
-		// does not merely mis-tag — it invents a phantom session, keyed by
-		// a filename, holding no messages, tagged claude by schema
-		// default. Four such rows existed in the wild, and they came back
-		// after every repair until this was fixed.
+		// Derive the id the way the file's OWN parser does (🎯T127) BEFORE
+		// stat'ing, so non-transcript entries (docs, plans, skills) never
+		// pay a syscall or invent phantom sessions.
 		sessionID, ok := sessionIDFromPath(path)
 		if !ok {
 			continue
 		}
-		candidates = append(candidates, tagUpdate{sessionID, newStatus})
+		curClass := existing[sessionID]
+		// deleted_at is terminal — never re-stat pruned transcripts on every
+		// reconcile pass.
+		if curClass == "deleted_at" {
+			continue
+		}
+		var newClass string
+		info, err := statFn(path)
+		switch {
+		case os.IsNotExist(err):
+			newClass = "deleted_at"
+		case err != nil:
+			continue
+		case info.Size() < c.offset:
+			newClass = "truncated_at"
+		case c.rewritten(info):
+			newClass = "rewritten_at"
+		default:
+			continue // live; no tag change
+		}
+		if curClass == newClass {
+			continue
+		}
+		candidates = append(candidates, tagUpdate{sessionID, newClass})
 	}
 	if len(candidates) == 0 {
 		return 0, nil
@@ -210,15 +242,46 @@ func (s *Store) ReconcileSourceState(now time.Time) (int, error) {
 
 	tagged := 0
 	for _, c := range candidates {
-		wrote, err := tagSourceStatus(s.writeDB, c.sessionID, sourceStatusClass(c.status), now)
+		if err := ctx.Err(); err != nil {
+			return tagged, err
+		}
+		if existing[c.sessionID] == c.class {
+			continue
+		}
+		wrote, err := tagSourceStatus(s.writeDB, c.sessionID, c.class, now)
 		if err != nil {
 			return tagged, err
 		}
+		existing[c.sessionID] = c.class
 		if wrote {
 			tagged++
 		}
 	}
 	return tagged, nil
+}
+
+// readNonLiveSourceStatusClasses loads session_id → status class for every
+// session_meta row whose source_status is not "live" / empty. One indexed/table
+// scan replaces tens of thousands of per-row SELECTs in ReconcileSourceState.
+func (s *Store) readNonLiveSourceStatusClasses() map[string]string {
+	rows, err := s.readDB.Query(
+		`SELECT session_id, source_status FROM session_meta
+		 WHERE source_status IS NOT NULL AND source_status != '' AND source_status != 'live'`)
+	if err != nil {
+		return map[string]string{}
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var id, st string
+		if err := rows.Scan(&id, &st); err != nil {
+			continue
+		}
+		if cls := sourceStatusClass(st); cls != "" {
+			out[id] = cls
+		}
+	}
+	return out
 }
 
 // statusWriter is the subset of *sql.DB and *sql.Tx that records a tag.

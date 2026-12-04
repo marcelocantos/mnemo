@@ -4,6 +4,7 @@
 package segment
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -93,5 +94,41 @@ func TestPkAndWindowDiffPerfect(t *testing.T) {
 	// Divergent hyp should score > 0.
 	if Pk(10, cuts, []int{5}, 2) <= 0 {
 		t.Error("expected Pk > 0 for mismatch")
+	}
+}
+
+func TestHeuristicLabelHugeSpanIsBounded(t *testing.T) {
+	// 1,000 large messages (~10 MB total) must label/summarize in milliseconds
+	// without joining or tokenizing the entire span.
+	big := strings.Repeat("word ", 2048) // ~10 KB per message
+	msgs := make([]Message, 1000)
+	msgs[0] = Message{ID: 1, Role: "user", Text: "fix high cpu usage in mnemo structural segmenter now please"}
+	for i := 1; i < len(msgs); i++ {
+		msgs[i] = Message{ID: i + 1, Role: "assistant", Text: big}
+	}
+
+	start := time.Now()
+	label, summary := HeuristicLabel(msgs)
+	elapsed := time.Since(start)
+
+	if label != "fix high cpu usage in mnemo structural segmenter" {
+		t.Fatalf("label = %q", label)
+	}
+	if len(summary) != 120 || !strings.HasSuffix(summary, "...") {
+		t.Fatalf("summary len=%d val=%q, want 120 bytes ending in '...'", len(summary), summary)
+	}
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("HeuristicLabel on 10 MB span took %v, want <100ms", elapsed)
+	}
+
+	// Single huge non-whitespace blob (base64-like) must also bound quickly.
+	blob := strings.Repeat("A", 2<<20)
+	t0 := time.Now()
+	_, blobSum := HeuristicLabel([]Message{{ID: 1, Role: "user", Text: blob}})
+	if len(blobSum) != 120 || !strings.HasSuffix(blobSum, "...") {
+		t.Fatalf("blob summary len=%d val=%q", len(blobSum), blobSum)
+	}
+	if time.Since(t0) > 50*time.Millisecond {
+		t.Fatalf("HeuristicLabel on 2 MB blob took %v, want <50ms", time.Since(t0))
 	}
 }

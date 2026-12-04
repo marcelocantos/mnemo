@@ -296,6 +296,10 @@ type Store struct {
 	// intermediate T3 hours batch commits, before the next batch runs
 	// (🎯T279). Nil in production.
 	hoursT3AfterBatch func(cursor int64)
+
+	// sourceStateStat overrides os.Stat in ReconcileSourceStateContext
+	// (tests only; nil uses os.Stat).
+	sourceStateStat func(string) (os.FileInfo, error)
 }
 
 // ReconcilerTracker returns the store's stream-pass tracker for the
@@ -669,11 +673,17 @@ func (s *Store) rescanTranscripts(dir string, transcriptRoots []string, nominate
 			if !strings.HasSuffix(path, ".jsonl") && !isCursorStore(path) {
 				return nil
 			}
-			s.mu.Lock()
-			off, known := s.offsets[path]
-			s.mu.Unlock()
-			if known && off == info.Size() && !isCursorStore(path) {
-				return nil
+			if isCursorStore(path) {
+				if s.cursorStoreCaughtUp(path, info.Size()) {
+					return nil
+				}
+			} else {
+				s.mu.Lock()
+				off, known := s.offsets[path]
+				s.mu.Unlock()
+				if known && off == info.Size() {
+					return nil
+				}
 			}
 			nominate(path)
 			n++
@@ -5276,6 +5286,12 @@ func (s *Store) safetyPoll(poller *fswatch.PollTracker, onNeed func(path string)
 	s.mu.Lock()
 	offsets := make(map[string]int64, len(s.offsets))
 	for p, off := range s.offsets {
+		// safetyPoll's NeedsIngest only inspects .jsonl transcripts and
+		// Cursor store.db files; skip docs/plans/skills/etc. so they never
+		// inflate the rotation ring or consume poll stat budget.
+		if !strings.HasSuffix(p, ".jsonl") && !isCursorStore(p) {
+			continue
+		}
 		offsets[p] = off
 	}
 	// Failed files may have no cursor at all, or a new generation

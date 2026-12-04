@@ -336,3 +336,53 @@ func TestReconcileSourceState(t *testing.T) {
 		t.Errorf("deleted session's content rows must be retained (Law 1: content is durable)")
 	}
 }
+
+// TestReconcileSourceStateSkipsDeletedAndNonTranscripts verifies that once a
+// transcript session is tagged deleted_at, subsequent passes do not re-stat
+// its missing path, and non-transcript cursors (docs/skills) are never stat'd.
+func TestReconcileSourceStateSkipsDeletedAndNonTranscripts(t *testing.T) {
+	proj := t.TempDir()
+	livePath := writeJSONL(t, proj, "p", "sess-live", []map[string]any{
+		msg("user", "alive", "2026-06-01T10:00:00Z"),
+	})
+	delPath := writeJSONL(t, proj, "p", "sess-gone", []map[string]any{
+		msg("user", "will be pruned", "2026-06-01T10:01:00Z"),
+	})
+	s := newTestStore(t, proj)
+	if err := s.IngestAll(); err != nil {
+		t.Fatal(err)
+	}
+	// Seed a non-transcript cursor (e.g. a doc file) directly into ingest_state.
+	docPath := filepath.Join(proj, "README.md")
+	if _, err := s.writeDB.Exec(`INSERT INTO ingest_state (path, offset) VALUES (?, 100)`, docPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(delPath); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 6, 2, 12, 0, 0, 0, time.UTC)
+	if tagged, err := s.ReconcileSourceState(now); err != nil || tagged != 1 {
+		t.Fatalf("first pass: tagged=%d err=%v, want 1", tagged, err)
+	}
+
+	stated := map[string]int{}
+	s.sourceStateStat = func(p string) (os.FileInfo, error) {
+		stated[p]++
+		return os.Stat(p)
+	}
+	t.Cleanup(func() { s.sourceStateStat = nil })
+
+	if tagged, err := s.ReconcileSourceState(now.Add(15 * time.Minute)); err != nil || tagged != 0 {
+		t.Fatalf("second pass: tagged=%d err=%v, want 0", tagged, err)
+	}
+	if stated[docPath] != 0 {
+		t.Errorf("non-transcript doc path was stat'd %d times, want 0", stated[docPath])
+	}
+	if stated[delPath] != 0 {
+		t.Errorf("already-deleted transcript was re-stat'd %d times, want 0", stated[delPath])
+	}
+	if stated[livePath] != 1 {
+		t.Errorf("live transcript stat'd %d times, want 1", stated[livePath])
+	}
+}
