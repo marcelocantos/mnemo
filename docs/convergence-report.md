@@ -1,5 +1,7 @@
 # Convergence Report
 
+Snapshot of 2026-04-07. Not a description of the current tree.
+
 Standing invariants: all green. Tests pass (3 packages), CI green (v0.10.0 release succeeded).
 
 ## Movement

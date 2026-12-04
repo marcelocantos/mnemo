@@ -34,6 +34,11 @@ func TestVoyageEmbed(t *testing.T) {
 		for i := range req.Input {
 			data[i] = item{Embedding: []float32{float32(i + 1), 0.5}, Index: i}
 		}
+		// Voyage may return data out of input order. A client that copies
+		// the array instead of placing by Index swaps these vectors (🎯T260).
+		if len(data) >= 2 {
+			data[0], data[1] = data[1], data[0]
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
 	}))
 	defer srv.Close()

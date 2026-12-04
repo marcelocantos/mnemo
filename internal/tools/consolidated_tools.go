@@ -89,10 +89,9 @@ func (h *callHandler) threadDispatch(args map[string]any) (string, bool, error) 
 // actually reach for and hide it behind an op — precisely what the
 // convention in opdispatch.go says not to do.
 //
-// restore is the one destructive op in the group. Consolidation
-// generally shortens the path to an operation, which for a destructive
-// one is a downside, so it keeps its required session_id and its
-// existing guard rails rather than becoming easier to invoke.
+// restore returns compacted summaries for a session and its chain. It
+// requires session_id and it does not write. The destructive op in the
+// group is dedupe_entries, and it changes rows only when apply=true.
 var opsOps = opTable{
 	tool: "mnemo_ops",
 	ops: []opSpec{
@@ -103,7 +102,7 @@ var opsOps = opTable{
 		{name: "backup_now", desc: "Take a backup snapshot now", params: []string{"force"}},
 		{
 			name:   "restore",
-			desc:   "DESTRUCTIVE — restore a session's context. Requires session_id",
+			desc:   "Return compacted summaries for a session and its chain. Requires session_id. Does not write",
 			params: []string{"session_id"},
 		},
 		// 🎯T140: spend/throttle after mnemo_budget was removed. Primary
@@ -125,13 +124,13 @@ func opsTool() mcp.Tool {
 	return mcp.NewTool("mnemo_ops",
 		mcp.WithDescription(`Operational surface — health, compaction, divergence, backup, and budget/throttle (🎯T140). For index freshness and content questions use mnemo_status and mnemo_stats, which are deliberately NOT folded in here.
 
-op=restore is destructive and requires an explicit session_id.
+op=restore returns compacted summaries for a session and its chain. It requires session_id and it does not write. op=dedupe_entries is the destructive one, and it changes rows only when apply=true.
 op=budget / op=agent_trees replace the removed mnemo_budget and mnemo_agent_trees tools; humans may prefer GET /api/budget or CLI "mnemo budget".
 
 Ops:`+opsOps.describe()),
 		mcp.WithString("op", mcp.Required(), mcp.Description("Operation to perform — see the list above")),
 		mcp.WithBoolean("force", mcp.Description("op=backup_now: snapshot even if a recent backup exists")),
-		mcp.WithString("session_id", mcp.Description("op=restore: the session to restore (required)")),
+		mcp.WithString("session_id", mcp.Description("op=restore: the session whose compacted summaries to return (required)")),
 		mcp.WithNumber("days", mcp.Description("op=agent_trees: lookback days (default 7)")),
 		mcp.WithNumber("limit", mcp.Description("op=agent_trees: max trees (default 20)")),
 		mcp.WithString("repo", mcp.Description("op=agent_trees: repo filter")),

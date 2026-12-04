@@ -24,7 +24,7 @@ Two consequences, and the second is worse than the first:
 1. An entire class of sessions was never compacted, so segment search
    served confident pre-correction conclusions from eras whose corrective
    sessions had no spans.
-2. `mnemo_compactor_status` reported `backlog: 0` while that class was
+2. `mnemo_ops op=compactor` reported `backlog: 0` while that class was
    invisible to the query producing the number. The metric was measuring
    its own reachable subset and reporting it as the whole — a self-owned
    gate input.

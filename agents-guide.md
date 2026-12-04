@@ -68,14 +68,15 @@ This starts mnemo on `localhost:19419` via IPv4 and IPv6 loopback listeners
 and keeps it running across reboots. Logs go to `$(brew --prefix)/var/log/mnemo.log`.
 
 The Homebrew formula's service block sets `PATH` to
-`$(brew --prefix)/bin:~/.claude/local:/usr/bin:/bin:/usr/sbin:/sbin`
-so that mnemo's compactor can find the `claude` binary. If you run
-mnemo via a different mechanism (custom launchctl plist, manual
-invocation), make sure `PATH` includes the directory containing
-`claude` — typically `/opt/homebrew/bin` (npm/bun install) or
-`~/.claude/local` (Anthropic's official installer). Without a `claude`
-binary on `PATH`, compaction fails and mnemo logs an ERROR:
-`compact: claude subprocess spawn failed — executable not found in PATH`.
+`$(brew --prefix)/bin:~/.claude/local:/usr/bin:/bin:/usr/sbin:/sbin`.
+The compactor shells out to the configured summariser CLI. With
+`summariser.provider` unset, that is `grok` when the binary resolves,
+otherwise `claude`. A machine with neither binary logs
+`compact: claude subprocess spawn failed — executable not found in PATH`
+(the log line still says "claude"). If you run mnemo via a different
+mechanism (custom launchctl plist, manual invocation), put the chosen
+binary on the service PATH: `grok`, or `claude` under
+`$(brew --prefix)/bin` or `~/.claude/local`.
 
 > **Note for service deployments**: launchd and supervisord both start
 > processes with a minimal `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`).
@@ -90,10 +91,10 @@ mnemo --addr 127.0.0.1:8080   # custom local port
 mnemo --addr :19419           # deliberate network exposure
 ```
 
-`mnemo` always runs the HTTP daemon; there is no other mode and nothing
-about the invocation changes that. If the port is already taken — most
-often because `brew services` already has the daemon up — it names the
-holding process and exits 1:
+`mnemo` with no command runs the HTTP daemon. `mnemo <command>`
+(see `mnemo --help`) does not listen. If the daemon's port is already
+taken — most often because `brew services` already has it up — it
+names the holding process and exits 1:
 
 ```
 mnemo: port 19419 held by pid 12345 (mnemo 0.118.0, lease host:12345); refusing to start: listen tcp 127.0.0.1:19419: bind: address already in use
@@ -552,7 +553,9 @@ its `-journal`/`-wal`/`-shm` siblings, plus `mnemo-*.tmp`) once over six
 hours old, and the `backup.disk` check in
 `op=doctor` warns about the rest. Every snapshot path — daily worker,
 `op=backup_now`, pre-migration — prunes to the configured retention,
-which defaults to one.
+which is one daily snapshot (`backup.keep_dailies`, default 1). Manual
+snapshots (`op=backup_now`) are a separate pool (`backup.keep_manual`,
+default 2). The nightly run does not delete a manual snapshot.
 
 `op=backup_now` starts the snapshot and returns at once; a 40 GB store
 takes about 14 minutes, longer than tool-call timeouts. Poll
@@ -574,13 +577,17 @@ uses it: the nightly worker, `op=backup_now`, the pre-migration backup,
 `op=backup_status` and both health checks (🎯T199).
 `.last-attempt.json` stays in `~/.mnemo/backups`, so the last attempt
 and the last success remain readable while that volume is away. A
-destination that is away never causes a snapshot to be written
-anywhere else. The attempt is recorded as a skip, and the nightly
-snapshot is taken at the first quiet moment after the destination
-returns, without waiting for the next window. Meanwhile
-`op=backup_status` and `backup.recent` report `backup destination not
-available`, not a missing backup, and `backup.recent` stays healthy
-until a night has been missed.
+destination that does not answer is handled in one of two ways. When
+`backup.dir` is a different directory, the snapshot is written to
+`backup.staging_dir` (default `~/.mnemo/backups/staging`) and recorded
+as a success with `staged: true`. It counts for the nightly window and
+for `last_success`. The replicator copies it to the destination once
+that volume answers. Staging is off when `backup.dir` is the default,
+and that case is still a skip (`backup destination not available`).
+The nightly snapshot is taken at the first quiet moment after the
+destination returns, without waiting for the next window. On the
+default-dir skip, `backup.recent` stays healthy until a night has been
+missed.
 
 `op=compactor` is the compaction diagnostic: tick counts include
 `deferred` vs `failed`, and the quarantined count excludes deferrals
@@ -596,7 +603,9 @@ totals understate until that finishes.
 backfill (🎯T162); leave it alone unless you have paused
 `compression.auto_backfill`.
 
-`op=restore` is destructive and requires an explicit `session_id`.
+`op=restore` returns compacted summaries for a session and its chain.
+It requires `session_id` and it does not write. `op=dedupe_entries` is
+the destructive one, and it changes rows only when `apply=true`.
 
 An unknown op answers with the valid list, and a parameter belonging to
 a different op is **rejected rather than ignored**, so a wrong guess
@@ -884,10 +893,11 @@ the ratio for "a stubborn subset keeps failing and nothing said so".
 
 ## Index freshness
 
-**Invariant: `mnemo_*` tools reflect the full on-disk corpus at the time
-of the last query.** Agents do not need to reason about whether the
-index is stale, which repos mnemo has seen, or whether a given stream
-has been kept in sync with the filesystem.
+Search answers from the index. `mnemo_status` is how you tell whether
+ingest is behind the files on disk. A transcript rewritten without a
+size or mtime change is not re-read. Agents still need not guess which
+repos mnemo has seen: on daemon startup, every repo-level stream is
+walked, as follows.
 
 On daemon startup, every repo-level stream (`targets`, `audit`, `plans`,
 `claude_configs`, CI) performs a filesystem-walk backfill rather than

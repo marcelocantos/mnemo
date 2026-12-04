@@ -161,7 +161,7 @@ ignored**, so a wrong guess fails loudly.
 
 - `mnemo_vault` — Vault operations. `op=status|sync|gc|migration_doc|bridge_list|recluster|themes_inspect|themes_pin|themes_split|themes_merge`. Requires `vault_path`. `themes_split`/`themes_merge` remain stubs that record a `theme_overrides` row without applying live, and the description says so.
 - `mnemo_thread` — Thread navigation. `op=list|show|new|archive|go`. Same data as the daemon's `/api/thread/*` endpoints, which the menubar app uses.
-- `mnemo_ops` — Operational surface. `op=doctor|compactor|divergence|backup_status|backup_now|restore|budget|agent_trees|compress_status|compress_train|compress_gc|dedupe_entries`. `op=restore` is destructive and requires an explicit `session_id`. Note that `mnemo_status` and `mnemo_stats` are deliberately **not** folded in: they carry real traffic, and for a tool agents already find, a name beats an op.
+- `mnemo_ops` — Operational surface. `op=doctor|compactor|divergence|backup_status|backup_now|restore|budget|agent_trees|compress_status|compress_train|compress_gc|dedupe_entries`. `op=restore` returns compacted summaries for a session and its chain. It requires `session_id` and it does not write. `op=dedupe_entries` is the destructive one, and it changes rows only when `apply=true`. Note that `mnemo_status` and `mnemo_stats` are deliberately **not** folded in: they carry real traffic, and for a tool agents already find, a name beats an op.
 
 **Removed in 🎯T143.1** (no consumer in four months): `mnemo_plans`,
 `mnemo_ci`, `mnemo_define`, `mnemo_evaluate`, `mnemo_list_templates`,
@@ -326,9 +326,14 @@ Do not rebuild the path from `DBPath()` (🎯T199). The status file does
 (`~/.mnemo/backups`), passed down as `BackupArgs.StatusDir` /
 `Config.StatusDir`, so it is readable and writable while a custom
 destination is away. An unreachable destination is
-`backup.ErrDestinationUnavailable`: recorded as a skip with
-`Attempt.Unavailable`, never redirected to the database's volume. The
-worker does not exit on it; a daily skip sets `owedSince`, restored
+`backup.ErrDestinationUnavailable`. When `backup.dir` is already the
+default directory beside the database, that is a skip with
+`Attempt.Unavailable` and the snapshot is not written anywhere else.
+When `backup.dir` is a different directory, `backup.Place` writes it
+to `backup.staging_dir` (default `~/.mnemo/backups/staging`, on the
+database's volume) and records a success with `Attempt.Staged`. The
+worker does not exit on an unavailable destination; a daily skip sets
+`owedSince`, restored
 from the status file on restart, and the snapshot is taken when the
 destination returns unless a snapshot of any tag has succeeded since.
 

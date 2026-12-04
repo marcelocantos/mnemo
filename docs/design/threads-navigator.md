@@ -60,7 +60,8 @@ mechanism, not preference):
 
 4. **Capabilities are a shared Go core behind two thin adapters.** Thread CRUD,
    `go`/find-or-spawn, sort, filter, and preview-render are implemented once in
-   a Go package and exposed as **both** `mnemo_thread_*` MCP tools (for agents
+   a Go package and exposed as **both** the `mnemo_thread` MCP tool
+   (`op=list|show|new|archive|go`) (for agents
    and the CLI) **and** `/api/thread/*` JSON endpoints (for the shim's
    interactive-rate hover/list path, which should not speak the MCP session
    protocol). The MCP tool-registration seam is `internal/tools/tools.go`
@@ -70,8 +71,9 @@ mechanism, not preference):
 5. **The threads root is a mnemo config field, and the feature rides existing
    ingestion.** Add `threads_root` to the config struct (`internal/store/config.go`),
    with a `ResolvedThreadsRoot()` (`~` expansion) wired into `Registry.Reload()`
-   for hot-reload, exactly like `synthesis_roots` — so it is editable live via
-   `mnemo_config`, no restart, no private config file. Default `~/think/threads/`.
+   for hot-reload, exactly like `synthesis_roots`. Edit `threads_root` in
+   `~/.mnemo/config.json`; the daemon adopts it live. There is no
+   `mnemo_config` tool. Default `~/think/threads/`.
    Because `~/think` is mnemo's canonical **synthesis root**, adding the threads
    root to `synthesis_roots` means the proposal's **"deep search" (§6) is already
    satisfied**: thread `CLAUDE.md`s, TODO files, *and* transcripts are in the
@@ -94,8 +96,8 @@ mechanism, not preference):
    append-only schema policy. The render cache stays shim-side, keyed on
    `(path, theme)` and invalidated by file mtime.
 
-8. **Renderer: `goldmark`.** No markdown dependency exists in `go.mod` today and
-   §5 leaves the choice open. `github.com/yuin/goldmark` with the GFM extension
+8. **Renderer: `goldmark`.** `github.com/yuin/goldmark` is in `go.mod`.
+   The GFM extension
    covers tables, strikethrough, autolinks, and task lists; it is pure Go (no
    new CGO, keeps the single-binary story); and it satisfies the proposal's
    "tag-filtering" requirement *for free* by leaving `WithUnsafe()` off, so raw
@@ -177,7 +179,7 @@ Draw the line so the Swift shim owns *only* what AppKit forces into its process:
 window/popover/table/text-view construction, event handling, and forwarding user
 intent. Everything else lives in mnemo (Go):
 
-- **All capabilities are tools** (`mnemo_thread_*`) plus mirrored `/api/thread/*`
+- **All capabilities are tools** (`mnemo_thread` with `op=list|show|new|archive|go`) plus mirrored `/api/thread/*`
   endpoints (Integration §0.4). Thread CRUD, `go`/find-or-spawn, sort, and filter
   are server calls; the shim invokes them and does not reimplement their logic.
 - **iTerm2 driving belongs in Go** (Integration §0.2–0.3, §4). Centralizing the
@@ -191,8 +193,8 @@ intent. Everything else lives in mnemo (Go):
 
 One `mnemo` sub-command, `thread`, with sub-sub-commands; default is `list`.
 The CLI attaches at the existing `os.Args[1]` switch in `main.go` (the same
-dispatch that handles `diagnose`, `register-mcp`, …) as `case "thread"`. Tools
-follow suit: `mnemo_thread_*`. MCP tools return structured JSON; the CLI may
+dispatch that handles `diagnose`, `register-mcp`, …) as `case "thread"`. Agents
+call `mnemo_thread` with `op=list|show|new|archive|go`. MCP tools return structured JSON; the CLI may
 offer an optional `--json`. Commands that touch iTerm2 (`go`, and `new` when it
 opens a tab) delegate to the running daemon (Integration §0.3).
 

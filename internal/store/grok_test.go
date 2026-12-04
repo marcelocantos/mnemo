@@ -381,8 +381,13 @@ func TestGrokIngestEndToEnd(t *testing.T) {
 
 	// Idempotency
 	entryCount := func() int {
+		t.Helper()
 		var n int
-		_ = s.readDB.QueryRow(`SELECT count(*) FROM entries_v WHERE session_id = ?`, grokSessUUID).Scan(&n)
+		if err := s.readDB.QueryRow(
+			`SELECT count(*) FROM entries_v WHERE session_id = ?`, grokSessUUID,
+		).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
 		return n
 	}
 	before := entryCount()

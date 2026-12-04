@@ -36,6 +36,20 @@ func isolateProviderEnv(t *testing.T, dir string) {
 	t.Setenv("PATH", dir)
 	t.Setenv("GROK_BIN", "")
 	t.Setenv("CLAUDE_BIN", "")
+	origGrok := grokInstallDirs
+	origClaude := claudeInstallDirs
+	t.Cleanup(func() {
+		grokInstallDirs = origGrok
+		claudeInstallDirs = origClaude
+	})
+	// Home-relative only. The production lists also stat /opt/homebrew
+	// and /usr/local, which this process can see.
+	grokInstallDirs = func() []string {
+		return []string{filepath.Join(dir, "Library", "Application Support", "grok", "grok")}
+	}
+	claudeInstallDirs = func() []string {
+		return []string{filepath.Join(dir, "Library", "Application Support", "claude", "claude")}
+	}
 }
 
 func writeFakeCLI(t *testing.T, dir, name string) string {
@@ -70,6 +84,38 @@ func TestResolveSummariserProviderAutoFallsBackToClaude(t *testing.T) {
 	p, src := ResolveSummariserProvider("auto")
 	if p != "claude" || src != "auto:claude" {
 		t.Fatalf("want auto claude, got %q %q", p, src)
+	}
+}
+
+func TestResolveSummariserProviderInstallCandidateWhenPathMisses(t *testing.T) {
+	dir := t.TempDir()
+	isolateProviderEnv(t, dir)
+	for _, tc := range []struct {
+		name string
+		want string
+		src  string
+		set  *func() []string
+	}{
+		{name: "grok", want: "grok", src: "auto:grok", set: &grokInstallDirs},
+		{name: "claude", want: "claude", src: "auto:claude", set: &claudeInstallDirs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			off := filepath.Join(dir, "install-"+tc.name, tc.name)
+			if err := os.MkdirAll(filepath.Dir(off), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(off, []byte("fake"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			missing := filepath.Join(dir, "missing-"+tc.name)
+			grokInstallDirs = func() []string { return []string{missing} }
+			claudeInstallDirs = func() []string { return []string{missing} }
+			*tc.set = func() []string { return []string{off} }
+			p, src := ResolveSummariserProvider("")
+			if p != tc.want || src != tc.src {
+				t.Fatalf("want %s %s from install candidate, got %q %q", tc.want, tc.src, p, src)
+			}
+		})
 	}
 }
 

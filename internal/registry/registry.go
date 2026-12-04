@@ -539,6 +539,86 @@ func (r *Registry) CompactWatcherFor(username string) *compact.Watcher {
 	return nil
 }
 
+// summariserWorkersEnabled is the decision startWorkers uses for the
+// compactor and the CLAUDE.md reviewer. A disabled summariser is an
+// owner opt-out. An empty workdir means startup could not create one.
+// Either one leaves those workers off.
+func summariserWorkersEnabled(disabled bool, workDir string) bool {
+	return !disabled && workDir != ""
+}
+
+// startSummariserWorkers starts the compactor and the CLAUDE.md reviewer
+// unless summariserWorkersEnabled says no, and reports whether it did.
+//
+// Summariser-backed workers only start when there is a usable working
+// directory for the claudia Task (default ProviderGrok). An empty
+// summariserWorkDir means even the temp dir couldn't be created at
+// startup (🎯T82); rather than spawn into a missing cwd and fail every
+// tick, we skip these workers entirely and log once.
+func (r *Registry) startSummariserWorkers(logger *slog.Logger, e *userEntry) bool {
+	if !summariserWorkersEnabled(r.cfg.Summariser.Disabled, r.summariserWorkDir) {
+		if r.cfg.Summariser.Disabled {
+			// Owner opt-out (🎯T185). Distinct from the workdir failure
+			// below: this is a deliberate choice, so it logs at info and
+			// names the config key that reverses it.
+			logger.Info("compaction and CLAUDE.md review disabled by config",
+				"key", "summariser.disabled")
+		} else {
+			logger.Warn("compaction and CLAUDE.md review disabled: no usable summariser workdir")
+		}
+		return false
+	}
+	// Capture under the caller's lock (ForUser/EnsureBackgroundWorkers
+	// hold r.mu). Do NOT re-lock inside the goroutine — that deadlocks
+	// if startWorkers is still on the stack holding r.mu.
+	sumModel, sumProv := r.compactorModel, r.summariserProvider
+
+	// Compaction watcher. The scan is a reader, but the watcher
+	// also writes, and on the upgrade that wedged the store it was
+	// in flight while CREATE INDEX needed the write lock. It waits
+	// the upgrade out, and the deferred-quarantine delete moves
+	// with it so that write does too.
+	e.workers.Add(1)
+	go func() {
+		defer e.workers.Done()
+		e.store.AwaitSchemaUpgrade()
+		if r.baseCtx.Err() != nil {
+			return
+		}
+		if n, err := e.store.ClearDeferredQuarantine(); err != nil {
+			logger.Warn("clear deferred quarantine failed", "err", err)
+		} else if n > 0 {
+			logger.Info("cleared leftover deferred quarantine rows", "rows", n)
+		}
+		caller := compact.NewClaudiaCaller(compact.ClaudiaCallerOpts{
+			WorkDir: r.summariserWorkDir, Model: sumModel, Provider: sumProv,
+		})
+		compactor := compact.New(e.store, caller, compact.Config{})
+		watcher := compact.NewWatcher(e.store, compactor, compact.WatcherConfig{})
+		// Budget throttle (🎯T136).
+		watcher.Allow = func() (bool, time.Duration) {
+			return r.governor.Allow(throttle.Compaction)
+		}
+		e.compactWatcher = watcher
+		logger.Info("compact: watcher starting", "provider", sumProv, "model", sumModel)
+		watcher.Run(r.baseCtx)
+	}()
+
+	// CLAUDE.md summary review worker (🎯T41). Same claudia.Task
+	// path as the compactor but a different cadence and trigger
+	// (cheap-signal entry-count gate, see store.ShouldReview).
+	e.workers.Add(1)
+	go func() {
+		defer e.workers.Done()
+		caller := compact.NewClaudiaCaller(compact.ClaudiaCallerOpts{
+			WorkDir: r.summariserWorkDir, Model: sumModel, Provider: sumProv,
+		})
+		rev := reviewer.New(e.store, llmAdapter{caller})
+		reviewer.Run(r.baseCtx, rev)
+	}()
+	return true
+}
+
 // startWorkers kicks off the per-user ingest / watcher / compactor /
 // CI-poll goroutines. Each goroutine runs until r.baseCtx is
 // cancelled (Registry.Close) or until it hits a terminal error.
@@ -694,71 +774,9 @@ func (r *Registry) startWorkers(username, projectDir string, e *userEntry) {
 
 	r.startVaultWorkers(username, e)
 
-	// Summariser-backed workers (compactor, CLAUDE.md reviewer) only
-	// start when there is a usable working directory for the claudia
-	// Task (default ProviderGrok). An empty summariserWorkDir means even
-	// the temp dir couldn't be created at startup (🎯T82); rather than
-	// spawn into a missing cwd and fail every tick, we skip these workers
-	// entirely and log once. Ingest and the other workers below run
-	// regardless.
-	if r.cfg.Summariser.Disabled {
-		// Owner opt-out (🎯T185). Distinct from the workdir failure
-		// below: this is a deliberate choice, so it logs at info and
-		// names the config key that reverses it.
-		logger.Info("compaction and CLAUDE.md review disabled by config",
-			"key", "summariser.disabled")
-	} else if r.summariserWorkDir == "" {
-		logger.Warn("compaction and CLAUDE.md review disabled: no usable summariser workdir")
-	} else {
-		// Capture under the caller's lock (ForUser/EnsureBackgroundWorkers
-		// hold r.mu). Do NOT re-lock inside the goroutine — that deadlocks
-		// if startWorkers is still on the stack holding r.mu.
-		sumModel, sumProv := r.compactorModel, r.summariserProvider
-
-		// Compaction watcher. The scan is a reader, but the watcher
-		// also writes, and on the upgrade that wedged the store it was
-		// in flight while CREATE INDEX needed the write lock. It waits
-		// the upgrade out, and the deferred-quarantine delete moves
-		// with it so that write does too.
-		e.workers.Add(1)
-		go func() {
-			defer e.workers.Done()
-			e.store.AwaitSchemaUpgrade()
-			if r.baseCtx.Err() != nil {
-				return
-			}
-			if n, err := e.store.ClearDeferredQuarantine(); err != nil {
-				logger.Warn("clear deferred quarantine failed", "err", err)
-			} else if n > 0 {
-				logger.Info("cleared leftover deferred quarantine rows", "rows", n)
-			}
-			caller := compact.NewClaudiaCaller(compact.ClaudiaCallerOpts{
-				WorkDir: r.summariserWorkDir, Model: sumModel, Provider: sumProv,
-			})
-			compactor := compact.New(e.store, caller, compact.Config{})
-			watcher := compact.NewWatcher(e.store, compactor, compact.WatcherConfig{})
-			// Budget throttle (🎯T136).
-			watcher.Allow = func() (bool, time.Duration) {
-				return r.governor.Allow(throttle.Compaction)
-			}
-			e.compactWatcher = watcher
-			logger.Info("compact: watcher starting", "provider", sumProv, "model", sumModel)
-			watcher.Run(r.baseCtx)
-		}()
-
-		// CLAUDE.md summary review worker (🎯T41). Same claudia.Task
-		// path as the compactor but a different cadence and trigger
-		// (cheap-signal entry-count gate, see store.ShouldReview).
-		e.workers.Add(1)
-		go func() {
-			defer e.workers.Done()
-			caller := compact.NewClaudiaCaller(compact.ClaudiaCallerOpts{
-				WorkDir: r.summariserWorkDir, Model: sumModel, Provider: sumProv,
-			})
-			rev := reviewer.New(e.store, llmAdapter{caller})
-			reviewer.Run(r.baseCtx, rev)
-		}()
-	}
+	// Compactor and CLAUDE.md reviewer. Ingest and the other workers
+	// below run regardless.
+	r.startSummariserWorkers(logger, e)
 
 	// Planner-statistics maintenance (🎯T93): periodically run
 	// `PRAGMA optimize` so the query planner keeps choosing the right

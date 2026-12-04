@@ -111,7 +111,7 @@ all fixed:
   un-summarisable session backs off per-session with capped exponential
   delay.
 
-`mnemo_compactor_status` surfaces the `rate_limited` outcome and the
+`mnemo_ops op=compactor` surfaces the `rate_limited` outcome and the
 failed/compacted ratio (healthy ≤ 0.20).
 
 ## Open questions (intentionally not pinned)

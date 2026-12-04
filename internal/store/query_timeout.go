@@ -40,12 +40,11 @@ func mapQueryTimeout(err error, ctx context.Context, budget time.Duration) error
 		return nil
 	}
 	if isQueryTimeoutErr(err, ctx) {
-		secs := int(budget / time.Second)
-		if secs < 1 {
-			secs = 1
-		}
-		return fmt.Errorf("%w: query exceeded the %d-second budget — narrow the query or add a filter",
-			ErrQueryTimeout, secs)
+		// Report the budget that was applied. A sub-second override used to
+		// round up to "1-second", so a 200ms test budget and a 1s budget
+		// were indistinguishable (🎯T265).
+		return fmt.Errorf("%w: query exceeded the %s budget — narrow the query or add a filter",
+			ErrQueryTimeout, budget)
 	}
 	return err
 }

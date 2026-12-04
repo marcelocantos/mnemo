@@ -20,8 +20,9 @@ browser dashboard is served on the same port at `http://localhost:19419`
   (tagged `session_meta.source`); all content block types (text, tool use,
   tool results, thinking), with full-text search and surrounding context
 - **Images** — inline and file-path images from transcripts, with AI
-  descriptions, Apple Vision OCR, and CLIP embeddings for semantic and
-  visual-similarity search
+  descriptions and Apple Vision OCR. CLIP embeddings for semantic and
+  visual-similarity search run only when `image_embeddings.enabled`
+  is true, and the embedder ships in the source tree only.
 - **Git commits** — full history from all tracked repos, searchable by
   message, author, date
 - **GitHub PRs and issues** — backfilled via `gh` CLI across all repos
@@ -52,8 +53,6 @@ browser dashboard is served on the same port at `http://localhost:19419`
   cost estimates, grouped by day, model, or repo
 - **Pattern discovery** — analyses transcript history to find workaround
   patterns suggesting missing features
-- **Permission analysis** — suggests `allowedTools` rules from actual
-  tool usage patterns
 - **Raw SQL access** — read-only queries against the full database,
   including sqldeep nested syntax for hierarchical JSON output. This is
   the entry point for the indexes above that have no dedicated tool.
@@ -181,14 +180,17 @@ keeps the same log, port and environment. After that, never
 `brew services start mnemo` — it would run a second daemon on the same
 database.
 
-> **PATH note for service deployments**: mnemo's compactor shells out
-> to `claude -p`. Services (launchd, supervisord) inherit a minimal
-> `PATH` that typically excludes the `claude` binary. The Homebrew
-> formula's service block sets `PATH` to include
-> `$(brew --prefix)/bin` and `~/.claude/local` automatically. If you
-> run mnemo via a custom plist or supervisord program, set `PATH` explicitly
-> to include the directory where `claude` is installed. Without it,
-> compaction will fail with a logged ERROR.
+> **PATH note for service deployments**: the compactor shells out to
+> the configured summariser CLI. With `summariser.provider` unset, that
+> is `grok` when the binary resolves, otherwise `claude`. A machine with
+> neither binary logs
+> `compact: claude subprocess spawn failed — executable not found in PATH`
+> (the log line still says "claude"). Services (launchd, supervisord)
+> inherit a minimal `PATH`. The Homebrew formula's service block sets
+> `PATH` to include `$(brew --prefix)/bin` and `~/.claude/local`
+> automatically. If you run mnemo via a custom plist or supervisord
+> program, put the chosen binary on `PATH`: `grok`, or `claude` under
+> `$(brew --prefix)/bin` or `~/.claude/local`.
 
 **Manually**:
 
@@ -198,10 +200,10 @@ mnemo --addr 127.0.0.1:8080   # custom local port
 mnemo --addr :19419           # deliberate network exposure
 ```
 
-`mnemo` always runs the HTTP daemon; there is no other mode and nothing
-about the invocation changes that. If the port is already taken — most
-often because `brew services` already has the daemon up — it names the
-holding process and exits 1:
+`mnemo` with no command runs the HTTP daemon. `mnemo <command>`
+(see `mnemo --help`) does not listen. If the daemon's port is already
+taken — most often because `brew services` already has it up — it
+names the holding process and exits 1:
 
 ```
 mnemo: port 19419 held by pid 12345 (mnemo 0.118.0, lease host:12345); refusing to start: listen tcp 127.0.0.1:19419: bind: address already in use
@@ -232,9 +234,11 @@ conversation is about a working tree, and resuming it somewhere else
 hands the agent context that contradicts its own transcript. A directory
 that has since been deleted is reported rather than silently substituted.
 
-Claude Code, Grok CLI, Cursor Agent (`agent --resume`), and Oh My Pi
-(`omp --resume`) sessions resume. Codex/ChatGPT sessions are indexed
-but refused by name — they have no verified terminal resume.
+Claude Code (`claude --resume`), Grok CLI (`grok --resume`), Cursor
+Agent (`agent --resume`), Oh My Pi (`omp --resume`), and Codex
+(`codex resume`) sessions resume. Codex and ChatGPT tags both use
+`codex resume`, and only a UUID session id is accepted; a non-UUID
+is refused by name so it cannot be taken as a session title.
 
 The same resolution is available over HTTP at `POST /api/session/go`, which is
 usually the better route: ask mnemo to find the conversation, then ask it
@@ -287,8 +291,11 @@ snapshot, so an upgrade can never be the thing that loses data. On a
 that produces the consistent snapshot.
 
 Snapshots are multithreaded-zstd `.db.zst`, decompressed and checked
-before the previous one is retired, and **one** snapshot is kept
-(🎯T158, 🎯T159). Older `.db.gz` snapshots stay restorable. Backups are
+before the previous one is retired. The daily pool keeps one snapshot
+(`backup.keep_dailies`, default 1). Manual snapshots (`op=backup_now`)
+are a separate pool (`backup.keep_manual`, default 2). The nightly run
+does not delete a manual snapshot (🎯T158, 🎯T159). Older `.db.gz`
+snapshots stay restorable. Backups are
 reachable through `mnemo_ops` (`op=backup_status`, `op=backup_now`).
 
 `op=backup_now` starts the snapshot and returns at once; a 40 GB store
@@ -311,13 +318,17 @@ uses it: the nightly worker, `op=backup_now`, the pre-migration backup,
 `op=backup_status` and both health checks (🎯T199).
 `.last-attempt.json` stays in `~/.mnemo/backups`, so the last attempt
 and the last success remain readable while that volume is away. A
-destination that is away never causes a snapshot to be written
-anywhere else. The attempt is recorded as a skip, and the nightly
-snapshot is taken at the first quiet moment after the destination
-returns, without waiting for the next window. Meanwhile
-`op=backup_status` and `backup.recent` report `backup destination not
-available`, not a missing backup, and `backup.recent` stays healthy
-until a night has been missed.
+destination that does not answer is handled in one of two ways. When
+`backup.dir` is a different directory, the snapshot is written to
+`backup.staging_dir` (default `~/.mnemo/backups/staging`) and recorded
+as a success with `staged: true`. It counts for the nightly window and
+for `last_success`. The replicator copies it to the destination once
+that volume answers. Staging is off when `backup.dir` is the default,
+and that case is still a skip (`backup destination not available`).
+The nightly snapshot is taken at the first quiet moment after the
+destination returns, without waiting for the next window. On the
+default-dir skip, `backup.recent` stays healthy until a night has been
+missed.
 
 Every path that takes a snapshot applies retention — the daily worker,
 `op=backup_now`, and the pre-migration backup — and retention also runs
@@ -572,9 +583,13 @@ mnemo ops doctor
 ```
 
 `mnemo --help` lists the commands; `mnemo <command> -h` shows one
-command's flags. The commands run against the **running daemon**, so
-they need no MCP client and never open the database themselves — if
-mnemo is not running they say so. `--json` returns the daemon's
+command's flags. Generated tool commands run against the running daemon
+and do not open the database. Three commands do not: `mnemo thread`
+list/show/new/archive read the thread files with the daemon stopped
+(`thread go` still uses the daemon); `mnemo dedupe-entries` opens the
+database and is meant to run with the daemon stopped; `mnemo
+replay-files` opens it read-only. If the daemon is not running, a
+generated tool command says so. `--json` returns the daemon's
 `{"ok": …, "text": …}` envelope, and a tool that reports an error exits
 non-zero.
 

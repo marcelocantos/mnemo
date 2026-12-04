@@ -21,6 +21,16 @@ func TestOmpTailBatchKeepsHeader(t *testing.T) {
 	readerOmp.prepare(t, s, root, path)
 	readerOmp.ingest(t, s, path)
 
+	var off int64
+	if err := s.readDB.QueryRow(
+		`SELECT offset FROM ingest_state WHERE path = ?`, path).Scan(&off); err != nil {
+		t.Fatal(err)
+	}
+	headerEnd := int64(len(session + model))
+	if off <= headerEnd {
+		t.Fatalf("offset %d has not passed the header (%d)", off, headerEnd)
+	}
+
 	var firstModel, firstProject string
 	if err := s.readDB.QueryRow(`
 		SELECT e.model, e.project FROM entries_v e
@@ -31,6 +41,16 @@ func TestOmpTailBatchKeepsHeader(t *testing.T) {
 
 	tail := readerOmp.line("synthetic omp tail")
 	writeLines(t, path, session+model+first+tail)
+	// Parse the tail at the cursor from the first batch. A parser that
+	// never looks before that offset loses the session cwd and the model
+	// (🎯T259). Re-ingesting the whole file would still see both lines.
+	pf, err := parseOmpFile(path, off)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pf.model != "synthetic-model" || pf.project != "acme/webapp" {
+		t.Fatalf("tail parse model=%q project=%q, want synthetic-model and acme/webapp", pf.model, pf.project)
+	}
 	readerOmp.ingest(t, s, path)
 
 	var gotModel, gotProject string

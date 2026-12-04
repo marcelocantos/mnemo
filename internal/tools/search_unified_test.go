@@ -134,12 +134,10 @@ func TestSegmentsAndDecisionsAreSubsumed(t *testing.T) {
 // TestSearchDefaultsToTheUnifiedSet is the criterion 🎯T144's
 // acceptance actually asks for and that the first implementation did
 // NOT meet: omitting `kinds` must search the default corpus set, not
-// fall back to messages alone.
-//
-// The original routed to unified search only when `kinds` was passed —
-// so the feature was off unless requested, while the target claimed it
-// was the default. Measurement (16ms for 12 corpora vs 15ms for one)
-// removed the performance argument that motivated the caution.
+// fall back to messages alone. The description and the optional schema
+// are pinned here. The handler call is TestSearchHandlerOmitsKinds
+// (🎯T262): reading the description stays green if the old message-only
+// branch comes back.
 func TestSearchDefaultsToTheUnifiedSet(t *testing.T) {
 	var desc string
 	for _, tool := range Definitions() {
@@ -162,5 +160,36 @@ func TestSearchDefaultsToTheUnifiedSet(t *testing.T) {
 				t.Error("kinds is required; the unified set must be the default, not a request")
 			}
 		}
+	}
+}
+
+// recordingSearch is a store.Backend whose only reached method is
+// UnifiedSearchOpts. An empty hit list skips AttachSegmentExpand.
+type recordingSearch struct {
+	store.Backend
+	called bool
+	kinds  []string
+}
+
+func (r *recordingSearch) UnifiedSearchOpts(_ string, opts store.UnifiedOpts, _ time.Time) (*store.UnifiedSearchResult, error) {
+	r.called = true
+	r.kinds = append([]string(nil), opts.Kinds...)
+	return &store.UnifiedSearchResult{}, nil
+}
+
+func TestSearchHandlerOmitsKinds(t *testing.T) {
+	rec := &recordingSearch{}
+	h := &callHandler{mem: rec}
+	_, isErr, err := h.search(map[string]any{"query": "watcher"})
+	if err != nil || isErr {
+		t.Fatal(err)
+	}
+	// An empty kinds slice is also what a handler that never searched
+	// leaves behind.
+	if !rec.called {
+		t.Fatal("omitted kinds never reached UnifiedSearchOpts")
+	}
+	if len(rec.kinds) != 0 {
+		t.Fatalf("omitted kinds reached UnifiedSearchOpts as %v", rec.kinds)
 	}
 }

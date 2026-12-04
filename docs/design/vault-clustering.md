@@ -813,7 +813,7 @@ The clustering worker follows the **T61 backup worker pattern**
   daemon boot for the default user, not lazily on first MCP call.
   A passive daemon with no Claude session attached still re-clusters
   on schedule.
-- Hot-reload via `mnemo_config`: **any** change to a
+- Edit `~/.mnemo/config.json`; the daemon adopts it live. **Any** change to a
   `vault_clustering.*` key stops the existing goroutine and
   restarts with the new settings. The restart is cheap (no
   re-embedding unless `embedding_provider` / `embedding_model` /
@@ -1339,7 +1339,7 @@ Roughly in this order. Each is reviewable independently.
    `startClusterWorker` modelled on `startBackupWorker` (T61, PR #87).
    Wired through `Registry.ForUser` so it benefits from T62's
    eager-start (PR #89). `clusterCancel` tracked per-user for
-   hot-reload via `mnemo_config`.
+   hot-reload by editing `~/.mnemo/config.json` (the daemon adopts it live).
 5. **Embeddings engine (opt-in)** — `internal/cluster/embeddings.go`
    + `internal/cluster/embedding_provider.go` (interface) +
    `internal/cluster/voyage.go` (first concrete provider). The

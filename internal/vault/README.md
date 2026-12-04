@@ -28,25 +28,33 @@ Concrete gains:
 
 ## What gets exported
 
-New vaults use the `_mnemo/` namespace (v2 layout — default since v0.49.0):
+New vaults use the v2 layout (default since v0.49.0; an empty
+`vault_layout` resolves to v2). Decisions, memories, patterns, and
+themes land under `_mnemo/`, beside the wing's `index.md` and
+`README.md`. The root `index.md`, plans, targets, skills, and configs
+are written at the vault root on every layout. Session, CI, PR, and
+repo notes are written only when `vault_layout` is `v1` or `both`, also
+at the vault root (`internal/vault/names.go`, `vault.go`, `wing.go`).
 
 ```
 <vault_path>/
+├── index.md                   — root index (repos + total sessions)
+├── plans/                     — implementation plans (vault root)
+├── targets/                   — convergence targets (vault root)
+├── skills/                    — skill procedures (vault root)
+├── configs/                   — CLAUDE.md notes (vault root)
 └── _mnemo/
-    ├── index.md               — root index (repos + total sessions)
-    ├── repos/<repo>.md        — per-repo index: recent sessions + decisions
-    ├── sessions/<repo>/       — one note per session (full conversation)
+    ├── index.md               — wing index
+    ├── README.md              — what the wing holds
     ├── decisions/<repo>/      — detected proposal + outcome pairs
-    ├── memories/              — project memory files (globally unique names)
+    ├── memories/              — project memory files
     ├── patterns/              — recurring workarounds + _index.md hub
     │                            (≥ 3 occurrences across ≥ 2 sessions)
-    ├── skills/                — skill procedures from ~/.claude/skills/
-    ├── configs/               — CLAUDE.md project instruction notes
-    ├── plans/<repo>/          — implementation plans
-    ├── targets/<repo>/        — convergence targets
-    ├── ci/<repo>/             — CI run summaries
-    └── prs/<repo>/            — pull requests and issues
+    └── themes/                — document-level clusters
 ```
+
+`v1` and `both` also write `sessions/`, `repos/`, `ci/`, and `prs/`
+at the vault root. They are not under `_mnemo/`.
 
 The `_mnemo/` prefix keeps generated content in one fenced subtree so your
 own vault notes coexist cleanly without namespace collisions.
@@ -114,7 +122,7 @@ brew services restart mnemo
 startup — you don't need to create it manually.
 
 **Verify it's working** — in any Claude Code session, ask Claude to
-call `mnemo_vault_status`. It will report the vault path and the number
+call `mnemo_vault` with `op=status`. It will report the vault path and the number
 of Markdown files written. A freshly populated vault of 200 sessions
 takes under 10 seconds; 5,000 sessions under 2 minutes. Subsequent
 daemon restarts are near-instant because mnemo embeds the entity
@@ -157,9 +165,9 @@ vault) removes its index entry on the next sync.
 
 In any Claude Code session, ask Claude to call the vault tools:
 
-- `mnemo_vault_sync` — triggers an immediate full sync (writes all
+- `mnemo_vault` `op=sync` — triggers an immediate full sync (writes all
   changed notes; skips unchanged files)
-- `mnemo_vault_status` — shows vault path and current file count
+- `mnemo_vault` `op=status` — shows vault path and current file count
 
 ## Performance
 
@@ -173,5 +181,6 @@ When enabled, the cost is:
   restarts near-instant by skipping unchanged files
 - **Periodic sync**: one `Sync()` call every 5 minutes, writing only
   changed files
-- **File watcher**: OS-native kqueue/inotify — CPU overhead is ~zero
-  when the vault is idle; fires only on file changes
+- **File watcher**: FSEvents on macOS and fsnotify on other systems
+  (`internal/store/fswatch`). CPU overhead is ~zero when the vault is
+  idle; fires only on file changes

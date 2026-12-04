@@ -106,15 +106,15 @@ Two distinct cases, two costs:
 
 - **Pruned (file gone) or truncated (current size < ingested offset)**
   — detectable read-only from the existing cursor (`SourceDrift`,
-  **shipped**). The state reconciler reads this and updates
-  `source_status` on the affected rows: `deleted_at = now()` (gone) or
-  `truncated_at = now()` (shrunk).
-- **Rewritten in place at the same size** — only detectable with a
-  stored content fingerprint (a hash of the first N bytes).
-  `ingest_state` gains `recorded_size`, `recorded_mtime`,
-  `recorded_prefix_hash` (additive, nullable; old rows fall back to the
-  size-only check until next ingest re-stamps them). A fingerprint
-  mismatch triggers the same state-reconciler path.
+  **shipped**). `ReconcileSourceState` writes the tag on `session_meta`:
+  `deleted_at=…` (gone) or `truncated_at=…` (shrunk).
+- **Rewritten in place at the same size** — `SourceDrift`'s rewritten
+  arm compares `recorded_size` and `recorded_mtime`
+  (`internal/store/sourcetier.go`). It does not read a content hash.
+  A same-size, same-mtime rewrite stays invisible.
+  `ingest_state.prefix_sha256` decides whether ingest resumes or
+  restarts at byte 0 (`internal/store/jsonl_lines.go`). It is not the
+  drift predicate.
 
 Crucially, detection **does not stop ingest** and **does not remove
 rows**. It tags. The append-grow path is unchanged for live sources.
@@ -125,13 +125,16 @@ Source state lives at file/repo granularity, but consumers care at row
 granularity. The state-reconciler propagates a tag onto each affected
 row:
 
-- `entries`, `messages` rows derived from a `source_path` get
-  `source_status` and `source_state_at` columns.
-- Mirror rows (`git_commits`, `github_prs`, `ci_runs`) get the same,
-  scoped per-repo.
+- The tag lives on `session_meta` (`source_status`, `source_state_at`
+  in `schema.sql`), not on `entries` or `messages`.
+  `ReconcileSourceState` writes `deleted_at=…`, `truncated_at=…` or
+  `rewritten_at=…` (`internal/store/sourcetier.go`).
+- Mirror rows (`git_commits`, `github_prs`, `ci_runs`) carry no source
+  tag.
 
-These columns are additive and nullable (default `live`). Old rows
-behave identically until a drift event tags them.
+Both columns were added with defaults (`source_status` `NOT NULL
+DEFAULT 'live'`, `source_state_at` `NOT NULL DEFAULT ''`). Old sessions
+read as `live` until a drift event tags them.
 
 ### C. Derived orphans (policy-driven, narrowed)
 
@@ -202,11 +205,11 @@ notes must:
 ## Acceptance gates (for 🎯T68.6)
 
 1. Pruned/truncated sources are detected (`SourceDrift`, **shipped**).
-   Same-size in-place rewrite detection adds size+mtime+prefix-hash to
-   `ingest_state` (additive, nullable).
-2. Affected rows are *tagged* (`source_status`, `source_state_at`),
-   not removed. The append-grow ingest path is unchanged for live
-   sources.
+   Same-size rewrite detection compares `recorded_mtime` (and size).
+   `prefix_sha256` is the ingest resume check, not the drift predicate.
+2. Affected sessions are *tagged* on `session_meta`
+   (`source_status`, `source_state_at`), not removed. The append-grow
+   ingest path is unchanged for live sources.
 3. The state-reconciler runs as a drift sweep, propagating source
    state onto rows; its gap (rows whose tag is stale relative to
    current source state) is a stream in the 🎯T68.4 divergence

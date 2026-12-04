@@ -73,9 +73,11 @@ Every line:
 }
 ```
 
-`method` may also be `_x.ai/session/update` for Grok extensions
-(hooks, goals, subagent lifecycle, compact markers). Those are skipped
-in the MVP.
+`method` may also be `_x.ai/session/update`. `parseGrokFile` indexes
+both `session/update` and `_x.ai/session/update`. The fidelity table
+later in this file is the current map. Of the bookkeeping types below,
+`hook_execution` is still skipped (`grok.go`), along with
+`turn_completed`, `task_backgrounded`, and the other UI updates.
 
 | `sessionUpdate` | → mnemo | MVP |
 |---|---|---|
@@ -85,7 +87,8 @@ in the MVP.
 | `tool_call` | tool_use (`toolCallId`, name, `rawInput`) | ✅ |
 | `tool_call_update` + `status: completed` | tool_result | ✅ |
 | other `tool_call_update` | intermediate UI | ❌ skip |
-| `subagent_*`, `goal_*`, `auto_compact_*`, `session_recap`, `plan`, hooks | bookkeeping | ❌ skip |
+| `session_recap`, `plan`, `goal_updated`, `subagent_spawned`, `subagent_finished`, `task_completed`, `auto_compact_*` | indexed text (see the fidelity table) | ✅ |
+| `hook_execution` | still skipped | ❌ skip |
 
 Observed chunk sizes are whole messages (median ~100 chars), not token
 streams — each chunk is one entry.

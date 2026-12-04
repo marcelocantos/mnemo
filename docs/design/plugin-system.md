@@ -181,7 +181,7 @@ scheduler or notifier loop**.
 |---|---|---|---|
 | **signal** | `GET …/signal` | declarative signal-source feed / reconciler input | Current observation (e.g. last progress timestamp, raw readings). Idempotent read. |
 | **reconcile** | `POST …/reconcile` | `StreamReconciler.Reconcile` (🎯T68.7) | Drive the plugin one tick toward its fixed point. Body may carry a small context envelope (time, cursors). |
-| **check** | `GET …/check` | `diag.Check` (🎯T83) | Health snapshot: `{severity, detail, remediation?}`. Flows to `mnemo_doctor`, OS notification, `/health`. |
+| **check** | `GET …/check` | `diag.Check` (🎯T83) | Health snapshot: `{severity, detail, remediation?}`. Flows to `mnemo_ops op=doctor`, OS notification, `/health`. |
 | **notify** | `POST …/notify` | notifier sink | Deliver a notification the core has already decided to fire (title/body/url). Plugin may no-op if it only *produces* checks. |
 | **mcp** | per manifest | T15 federation bridge | Tools appear on mnemo's MCP list, namespaced to the plugin. |
 

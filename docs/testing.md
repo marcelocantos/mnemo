@@ -152,9 +152,9 @@ JSON-RPC responses any real MCP client (Claude Code, etc.) sees.
 
 ## What `make bullseye` runs
 
-The repo's "standing invariants" check (run on every PR / referenced
-by the `bullseye_convergence` tool). It gates Tier 1 + Tier 2 only —
-`make test`, not `make test-scale`. Tier 3 is local-only.
+The local gate before a push to `master` (there is no pull-request CI).
+It runs Tier 1 and Tier 2 only: `make test`, not `make test-scale`.
+Tier 3 stays on `make test-scale` after `make snapshot`.
 
 ## File map
 

@@ -195,12 +195,7 @@ URLs + per-peer pinned certs. New CLI subcommands: `print-endpoint`
 (emit local cert.pem for paste-distribution), `print-federated-addr`
 (emit URL peers paste into their config), `ping-peer <name>`
 (invoke `mnemo_stats` on a configured peer). New flag
-`--federated-addr` (originally default `:19420`; now opt-in, empty disables). When
-`linked_instances` is non-empty, the read-shaped tools (mnemo_search,
-mnemo_sessions, mnemo_recent_activity, mnemo_read_session, mnemo_repos,
-mnemo_query, mnemo_stats, mnemo_status, mnemo_usage) wrap their response in a `FanoutEnvelope`
-(`{local, peers[], warnings[]}`) attributing results per instance;
-write- and control-shaped tools bypass federation. Slow or offline
+`--federated-addr` (originally default `:19420`; now opt-in, empty disables). The v0.29 set that wrapped a response in a `FanoutEnvelope` was nine tools: mnemo_search, mnemo_sessions, mnemo_recent_activity, mnemo_read_session, mnemo_repos, mnemo_query, mnemo_stats, mnemo_status, and mnemo_usage. The current set is the four names in `FanoutToolNames` (`internal/federation/fanout.go`): mnemo_search, mnemo_sessions, mnemo_recent_activity, and mnemo_rework_history. Slow or offline
 peers are dropped with a typed warning rather than blocking the
 response.
 
@@ -365,7 +360,7 @@ helpful error pointing at brew services / systemd instead.
 
 | Parameter | Type | Required | Description | Stability |
 |---|---|---|---|---|
-| `query` | string | yes | Search query — plain words are ORed over exact tokens (no stemming); explicit AND/NOT/NEAR/quotes for precise control; a quoted phrase matches inflections of its last word | Stable |
+| `query` | string | yes | Search query — plain words are ORed. On a corpus whose stem backfill has finished they match the porter index; until then they match the unicode61 index, and a quoted phrase's last word keeps its trailing star. Explicit AND/NOT/NEAR/quotes still pass through | Stable |
 | `limit` | number | no | Max results (default 20) | Stable |
 | `session_type` | string | no | Filter: interactive, subagent, worktree, ephemeral, all (default interactive) | Stable |
 | `repo` | string | no | Repo filter (bare name, org/repo, or path fragment) | Stable |
@@ -382,7 +377,7 @@ shrinkage toward neutral, so a corpus with few samples cannot dominate on
 the strength of a thin empirical distribution. Message hits keep their
 full existing shape — context windows, session and repo filters — so the
 message-only contract above is unchanged for callers that ignore `kinds`.
-Cost scales with corpora in scope: one FTS query each, eight by default.
+Cost scales with corpora in scope: one FTS query each, nine by default.
 `expand` stays default-off pending the boundary-quality gate in 🎯T138.
 
 When any corpus in scope has too little sampled evidence to place on the
@@ -610,9 +605,9 @@ dependency and cache TTL are implementation details and may change.
 
 | Table/View | Columns | Stability |
 |---|---|---|
-| `entries` | id, session_id, project, type, timestamp, raw (JSONB) | Needs review |
+| `entries` / `entries_v` | id, session_id, project, type, timestamp. Packed rows keep the line in `raw_z` (`raw` NULL). Read the decoded line through `entries_v`, not the bare `raw` column | Needs review |
 | `entries` (virtual) | model, stop_reason, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, agent_id, version, slug, is_sidechain, data_type, data_command, data_hook_event, top_tool_use_id, parent_tool_use_id | Needs review |
-| `messages` | id, entry_id, session_id, project, role, text, timestamp, type, is_noise, content_type, tool_name, tool_use_id, tool_input (JSONB), is_error | Needs review |
+| `messages` / `messages_v` | id, entry_id, session_id, project, role, timestamp, type, is_noise, content_type, tool_name, tool_use_id, tool_input (JSONB), is_error. Packed rows keep the body in `text_z` (legacy `text` is `''`). Read it through `messages_v` or `mnemo_text(text, text_z)` | Needs review |
 | `messages` (virtual) | tool_file_path, tool_command, tool_pattern, tool_description, tool_skill, tool_old_string, tool_new_string, tool_content, tool_query, tool_url, tool_name_param, tool_prompt, tool_subject, tool_status, tool_task_id | Needs review |
 | `messages_fts` | FTS5 virtual table matching `messages` (excludes noise) | Stable |
 | `snapshot_files` | id, entry_id, session_id, file_path, backup_time — auto-extracted via trigger from file-history-snapshot entries | Needs review |
@@ -660,7 +655,7 @@ dependency and cache TTL are implementation details and may change.
 | `image_ocr_fts` | FTS5 on text | Fluid |
 | `image_embeddings` | image_id (PK FK), model, dim, vector (float32 BLOB), error, created_at — `error` is no longer written (🎯T121); failures live in `image_embedding_attempts` | Fluid |
 | `image_embedding_attempts` | image_id (PK FK), status (`ok`\|`failed`), attempts, error, last_attempt_at — terminal outcome per image; `vector NOT NULL` makes `image_embeddings` unable to hold a failure, and the attempt counter is what stops permanent failures being retried on every startup (🎯T121) | Fluid |
-| `reconciled_costs` | date (PK), cost_usd, fetched_at — authoritative per-day USD from Anthropic Cost Admin API; populated only when `ANTHROPIC_ADMIN_API_KEY` is set (🎯T45, v0.33.0) | Needs review |
+| `reconciled_costs` | date (PK), cost_usd, fetched_at — authoritative per-day USD from Anthropic Cost Admin API; the reconciler starts only when `ANTHROPIC_ADMIN_API_KEY` is set and `cost_reconciliation.enabled` is true (the v0.33 note above is the older key-only behaviour) | Needs review |
 
 **Notes**: v0.9.0 added the `entries` table which stores every JSONL line
 as JSONB with 15 virtual columns for high-query fields. All entry types
@@ -755,8 +750,11 @@ Optional config file at `~/.mnemo/config.json` (since v0.15.0):
   disables federation entirely. Validation fails loud at startup
   on duplicate names, non-https URLs, or unresolvable certs.
 
-All other configuration is via CLI flags. **Stability**: Fluid — the
-config schema may still grow. The level may remain after 1.0.
+The file is the configuration; `mnemo --help-config` prints it. CLI flags
+choose the listen address and the home directory (`--addr`,
+`--federated-addr`, `--home`, plus the help and version switches).
+**Stability**: Fluid — the config schema may still grow. The level may
+remain after 1.0.
 
 ### Data storage
 
@@ -773,9 +771,11 @@ config schema may still grow. The level may remain after 1.0.
   containing a single CERTIFICATE PEM block. Malformed entries are
   skipped with a warning at startup; the daemon continues.
 
-Database and transcript paths are hardcoded. **Stability**: Needs
-review. Federation paths (endpoint, peers) are also hardcoded under
-`~/.mnemo/`; **Stability**: Needs review. Neither level is a gate.
+`--home` overrides `$MNEMO_HOME` and moves `~/.mnemo`. Transcript roots
+also follow `GROK_HOME`, `CURSOR_HOME`, and `OMP_HOME`; the directories
+above are the defaults. **Stability**: Needs review. Federation paths
+(endpoint, peers) stay under that home; **Stability**: Needs review.
+Neither level is a gate.
 
 ### Federation response shape (FanoutEnvelope)
 
@@ -804,8 +804,9 @@ local-only deployments.
 `server_error`, `malformed_response`, `connect_failed`,
 `unknown_instance`, `unknown`. Peers are sorted by instance name for
 deterministic ordering. Only four tools fan out: `mnemo_search`,
-`mnemo_sessions`, `mnemo_recent_activity`, `mnemo_rework_history`. The
-remaining twelve bypass federation — `mnemo_compacted_session`,
+`mnemo_sessions`, `mnemo_recent_activity`, `mnemo_rework_history`.
+Thirteen tools do not fan out. The thirteenth is `mnemo_hours`. The
+other twelve are `mnemo_compacted_session`,
 `mnemo_locate_uuid`, `mnemo_ops`,
 `mnemo_query`, `mnemo_read_session`, `mnemo_repos`,
 `mnemo_session_structure`, `mnemo_stats`, `mnemo_status`,
@@ -823,8 +824,7 @@ These are inputs to the agent's `## 1.0 judgment`, and they do not authorize the
   and `mnemo_status` return structured JSON; `mnemo_query` with sqldeep
   syntax returns hierarchical JSON. Remaining text-output tools can
   migrate to structured output later without revising a Stable promise.
-- **Configurable paths** (**Additive**). Database and transcript paths are hardcoded.
-  They can become configurable via flags or env vars later without revising a Stable promise.
+- **Configurable paths** (**Additive**). `--home` and the per-source home variables move the database and the transcript roots. Further path keys can still grow without revising a Stable promise.
 - **Session metadata completeness** (**Additive**). repo, work_type, and topic are
   extracted heuristically and may be missing or inaccurate. Extraction
   quality can be audited and improved later without revising a Stable promise.
@@ -836,7 +836,7 @@ Scope notes, not a gate. They do not authorize or block the cut.
 - Multi-user / remote database support
 - Authentication / access control on the HTTP endpoint
 - Transcript modification or deletion tools
-- Integration with non-Claude-Code transcript formats
+
 **Delivered in v0.20.0** (🎯T27):
 
 - Single HTTP MCP daemon — no more stdio proxy, no more UDS

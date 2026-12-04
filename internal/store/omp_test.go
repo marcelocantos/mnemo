@@ -362,8 +362,13 @@ func TestOmpIngestEndToEnd(t *testing.T) {
 	}
 
 	entryCount := func() int {
+		t.Helper()
 		var n int
-		_ = s.readDB.QueryRow(`SELECT count(*) FROM entries_v WHERE session_id = ?`, ompSessID).Scan(&n)
+		if err := s.readDB.QueryRow(
+			`SELECT count(*) FROM entries_v WHERE session_id = ?`, ompSessID,
+		).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
 		return n
 	}
 	before := entryCount()

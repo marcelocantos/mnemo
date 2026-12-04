@@ -40,7 +40,14 @@ SELECT count(*) AS n FROM r
 	if !strings.Contains(err.Error(), "narrow the query") {
 		t.Errorf("timeout error should guide agent to refine: %v", err)
 	}
-	// Must return well under a hang; allow generous margin for CI load.
+	// The budget in the message is the one this test set. Rounding a
+	// sub-second override up to "1-second" (🎯T265) is the wrong budget.
+	if !strings.Contains(err.Error(), "200ms") {
+		t.Fatalf("timeout named the wrong budget: %v", err)
+	}
+	// Must return well under a hang; allow generous margin for machine load.
+	// A tighter wall-clock bound flakes when the suite shares a saturated host
+	// and is not the defect this check exists to catch.
 	if elapsed > 3*time.Second {
 		t.Fatalf("query took %v, want cancel near 200ms budget", elapsed)
 	}
@@ -62,5 +69,8 @@ func TestQueryFastPathUnaffected(t *testing.T) {
 	}
 	if len(rows) != 1 {
 		t.Fatalf("rows=%d", len(rows))
+	}
+	if rows[0]["n"] != int64(42) {
+		t.Fatalf("n = %#v", rows[0]["n"])
 	}
 }

@@ -109,7 +109,7 @@ is far below file count (not ≥ half the files) and under 5k.
 |---------|----------------|
 | `mnemo_status` → `diagnostics.watch` | `WatchTelemetry` JSON (backend, roots, dir_watches, cap_hit, process_open_fds, events, poll_*) |
 | `mnemo_stats` → `watch` | same snapshot |
-| `mnemo_doctor` / `GET /health` | check **`watch.fds`** (fast): ok / warn (≥3k FDs or cap hit / not running) / fail (≥8k FDs) |
+| `mnemo_ops op=doctor` / `GET /health` | check **`watch.fds`** (fast): ok / warn (≥3k FDs or cap hit / not running) / fail (≥8k FDs) |
 | daemon log | `watching for changes` includes `backend`, `open_fds`, `cap_hit` |
 
 `Store.WatchTelemetrySnapshot()` is the single source; poll ticks refresh

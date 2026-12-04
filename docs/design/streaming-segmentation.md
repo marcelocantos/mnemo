@@ -104,7 +104,7 @@ hard thinking. The sweep exists to falsify that, not to confirm it.
 
 ## Why this is expressible today
 
-mnemo pins `claudia v0.12.0`, which already ships **Session mode** —
+mnemo pins `claudia v0.22.0` (`go.mod`), which already ships **Session mode** —
 `Start`, `Agent.Send`, `Agent.SubscribeEvents`, `Agent.WaitForResponse`,
 backed by a persistent process in a tmux window that survives the consumer
 dying. mnemo has never used it: `internal/compact/claudia.go` drives

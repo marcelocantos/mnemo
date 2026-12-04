@@ -333,7 +333,7 @@ Claude Code copies touched files to:
 ~/.claude/file-history/<session-id>/<hash>/<filename>
 ```
 
-When `--file-history` is enabled (CLI flag, default **off**):
+Claude file-history is a default forensics rung. `SeedConfig.UseFileHist == nil` means enabled (`internal/replay/seed.go`). `--no-seed` turns it off with the other seed sources. There is no `--file-history` flag. When the rung is on:
 
 1. For each `Write` whose transcript body is empty or truncated, look up
    the sidecar by matching basename and session id.
@@ -385,9 +385,8 @@ mnemo replay-files --session <id>
 mnemo replay-files --since 2026-08-01T00:00:00Z --until 2026-08-26T00:00:00Z \
   --source cursor --dry-run
 
-# Explicit output + file-history enrichment
-mnemo replay-files --session <id> --out ~/.mnemo/replay/manual-run \
-  --file-history
+# Explicit output. File-history is on unless --no-seed.
+mnemo replay-files --session <id> --out ~/.mnemo/replay/manual-run
 ```
 
 MCP exposure is optional and secondary; filesystem mutation prefers CLI.

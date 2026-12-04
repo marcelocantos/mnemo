@@ -200,10 +200,12 @@ the append-only policy cannot redefine or drop them. So:
 - Their indexes are duplicated (`idx_entries_*_m`), including the
   UNIQUE `(session_id, uuid_m)` that `INSERT OR IGNORE` deduplicates on.
 - **`entries_v`** exposes the base columns, `mnemo_raw(raw, raw_z)` as
-  `raw`, and the sixteen fields under their *original* names from the
-  `_m` columns. It is a plain projection, so SQLite flattens queries
-  onto the `_m` indexes. Readers changed one token — `entries` →
-  `entries_v` — and the ratchet flags any `FROM|JOIN entries` literal
+  `raw`, and the sixteen fields under their *original* names via
+  `COALESCE(x_m, x)` (`schema.sql`). That expression is not sargable, so
+  a filter or aggregate on a materialised field must read
+  `entries.<field>_m` on the base table to reach `idx_entries_*_m`.
+  Use `entries_v` for a row fetch that does not filter or aggregate on
+  one of those fields. The ratchet flags any `FROM|JOIN entries` literal
   that touches `raw` or a generated column.
 - The sentinel for a compressed row is **`raw = NULL`**, not `''`: a
   NULL makes every generated column NULL, whereas `''` makes them raise

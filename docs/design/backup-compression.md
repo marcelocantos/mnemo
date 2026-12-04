@@ -16,8 +16,10 @@ assertion.
 4. Verify the compressed artefact reads back.
 5. Atomic rename to `mnemo-{tag}-{YYYYMMDDTHHMMSSZ}.db.zst`.
 
-Retention keeps **one** snapshot (🎯T158), plus a second momentarily while
-a new one is being written.
+The daily pool keeps one snapshot (`backup.keep_dailies`, default 1),
+plus a second momentarily while a new one is being written. Manual
+snapshots (`op=backup_now`) are a separate pool (`backup.keep_manual`,
+default 2). The nightly run does not delete a manual snapshot.
 
 ## Settings
 
@@ -81,7 +83,7 @@ proves the **file** can be read back: it decompresses the whole artefact,
 which validates the frame's embedded XXH64 over the original content, and
 checks the byte count against the snapshot.
 
-This matters because retention is one snapshot. Retention runs inside
+This matters because the daily pool keeps one snapshot. Retention runs inside
 CreateAndRetain, deleting the previous backup once this one returns
 successfully, so an unreadable output is not a degraded backup — it is
 no backup. Verification costs
@@ -124,8 +126,10 @@ Windows/arm64.
 
 ## Retention, and why it is part of taking a backup (🎯T158)
 
-Retention keeps **one** snapshot by default. That number is only safe if
-every path that creates a snapshot also prunes, and originally none of
+The daily pool keeps one snapshot by default (`backup.keep_dailies`,
+default 1). Manual snapshots are a separate pool (`backup.keep_manual`,
+default 2), and the nightly run does not delete one. The daily number
+is only safe if every path that creates a snapshot also prunes, and originally none of
 that was true: `GCOldest` had exactly one caller, inside the daily
 worker's run. The pre-migration backup and `mnemo_ops op=backup_now`
 both created snapshots and pruned nothing.

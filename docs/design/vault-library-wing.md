@@ -1217,7 +1217,7 @@ leaves at most one extra `.tmp` file, swept on next boot.
 
 ### `vault_path` change semantics
 
-Hot-reload of `vault_path` is permitted (via `mnemo_config`) with
+Hot-reload of `vault_path` is permitted (edit `~/.mnemo/config.json`; the daemon adopts it live) with
 explicit semantics:
 
 - The old `vault_path` is **not** auto-migrated to the new location.

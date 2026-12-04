@@ -30,15 +30,16 @@ append-only streams (text index, schema) are convergence-shaped
 because the cursor model falls out naturally. Its expensive or
 external streams — especially the LLM-derived ones — are where
 convergence was traded away for cost control, and the trade was made
-by **filtering the work set** (recency windows, boot-only backfill)
-rather than by **prioritising a reconciler over the full desired
-set.** That filtering is what leaves old state permanently divergent.
+by **filtering the work set** (boot-only backfill, and, before
+🎯T68.1, a compaction recency window) rather than by **prioritising a
+reconciler over the full desired set.** Compaction no longer has a
+recency floor: recency is the `ORDER BY` only
+(`internal/store/compactions.go`).
 
 This note assesses the current state stream-by-stream, names the
 gaps, and proposes the unifying abstraction. The highest-leverage
 single fix — making compaction predicate-driven rather than
-recency-windowed — is carved out as 🎯T68.1 and is independently
-shippable.
+recency-windowed — shipped as 🎯T68.1.
 
 ---
 
@@ -64,7 +65,7 @@ derived artifact:
 The litmus test for any mnemo worker: *if it has not run for a month
 and the daemon restarts, does the system reach the same state it
 would have reached had it run continuously?* For ingest and schema,
-yes. For compaction, no.
+yes. For compaction, yes after 🎯T68.1: there is no recency floor.
 
 ---
 
@@ -79,7 +80,7 @@ yes. For compaction, no.
 | Git commits | each `IngestAll` (boot) | upsert by sha | Boot-only |
 | GitHub PRs/issues | boot (goroutine) | upsert by id, `lastUpdated` | Boot-only |
 | CI runs | 5-min poll | upsert by run id | Poll-only |
-| **Compaction** | 1-min scan | **recency window (24h)** | **No** |
+| **Compaction** | 1-min scan | owed addenda volume; recency is `ORDER BY` only | **Yes**, after 🎯T68.1 |
 | CLAUDE.md review | scan | entry-count gate | Poll-only |
 | Image descriptions | background worker post-ingest | per-image presence | Partial |
 
@@ -118,13 +119,16 @@ These are driven by **time** (poll interval, recency window) or by
 
 ## The gaps
 
-### Gap 1 — Compaction is poll-windowed, not predicate-driven → 🎯T68.1
+### Gap 1 — Compaction was poll-windowed (pre-🎯T68.1)
 
-The headline gap. The watcher selects candidates with
-`WHERE ss.last_msg > now − RecencyWindow`
-(`internal/store/compactions.go:279`, default 24h). The doc comment
-at `internal/compact/watcher.go:48` is explicit that the window
-exists so "long-dead sessions don't keep flowing through the SQL."
+The headline gap, as it stood before 🎯T68.1. The watcher selected
+candidates with `WHERE ss.last_msg > now − RecencyWindow` (default
+24h). That filter is gone: `SelectCompactionCandidates` says there is
+no recency floor, and recency is the `ORDER BY` only
+(`internal/store/compactions.go`). The paragraph below is the
+pre-T68.1 problem statement. The doc comment at
+`internal/compact/watcher.go` used to say the window existed so
+"long-dead sessions don't keep flowing through the SQL."
 
 That promotes a **scheduling concern (recency)** into a
 **correctness boundary (a permanent filter).** The desired state
@@ -143,7 +147,7 @@ to an `ORDER BY` priority. The only legitimate bounds on convergence
 are the per-session token budget (already enforced) and scan
 throughput (needs a per-scan cap so a cold corpus does not flood the
 LLM in one pass). The backlog — owed-but-uncompacted sessions —
-becomes observable via `mnemo_compactor_status` rather than silently
+becomes observable via `mnemo_ops op=compactor` rather than silently
 abandoned. Full acceptance in 🎯T68.1.
 
 ### Gap 2 — External mirrors reconcile on boot or fixed poll, not on divergence
@@ -232,7 +236,7 @@ uniform reconciler is exactly such a facility.
    probe that surfaced this note. **Achieved 2026-05-29.** Recency
    floor removed from the candidate predicate (`recency` is now
    `ORDER BY` only); per-scan compaction cap bounds backlog drain;
-   `mnemo_compactor_status` surfaces the owed-but-uncompacted backlog.
+   `mnemo_ops op=compactor` surfaces the owed-but-uncompacted backlog.
 1a. **🎯T68.2 — compaction advances by a cursor.** **Achieved
    2026-05-29.** `Compact` now reads `Store.ReadSessionAfter` (messages
    past the prior span's `messages.id` cursor) instead of
@@ -249,7 +253,7 @@ stream a complete, self-healing reconciler — a coherent shippable
 increment of T68 (analogous to an MVP boundary). Slices 2–5 below are
 independent follow-ups, each its own subsystem and PR.
 2. **🎯T68.4 — divergence-detection surface.** **Achieved 2026-05-29.**
-   `Store.StreamDivergences()` + the `mnemo_divergence` tool: a uniform
+   `Store.StreamDivergences()` + `mnemo_ops op=divergence`: a uniform
    per-stream actual-vs-desired gap report via a gatherer registry.
    Compaction / transcript-index / doc streams report real gaps;
    not-yet-instrumented streams report `unknown` honestly.
@@ -264,11 +268,12 @@ independent follow-ups, each its own subsystem and PR.
 4. **🎯T68.6 — source-loss + orphan GC.** **Achieved 2026-05-30.**
    Per the subordinate note `convergence-source-tier-gc.md`, refactored
    to the **bitemporal two-law model** (content append-only + state
-   tagged, never deleted): `SourceDrift` detection (incl. fingerprint
-   cursor for same-size rewrites), `ReconcileSourceState` tagging
-   sessions `live`/`deleted_at=…`/`truncated_at=…`/`rewritten_at=…`,
-   `vault_outputs` manifest written by every `syncX`, `mnemo_vault_gc`
-   tool (dry-run default; cleans manifest_path_missing only, never
+   tagged, never deleted): `SourceDrift` detection (a same-size rewrite
+   compares `recorded_size` and `recorded_mtime`; `prefix_sha256` is the
+   ingest resume check, not the drift predicate), `ReconcileSourceState`
+   tagging `session_meta` `live`/`deleted_at=…`/`truncated_at=…`/`rewritten_at=…`,
+   `vault_outputs` manifest written by every `syncX`, `mnemo_vault op=gc`
+   (dry-run default; cleans manifest_path_missing only, never
    touches the filesystem), `source_state` + `vault` divergence streams.
    Tests pin: source-deleted entity is tagged, not removed; user
    content on disk survives every GC pass; below-fence annotations
@@ -295,7 +300,7 @@ it up front.
 the `t68-…` branch stack. The data plane now satisfies T68's umbrella
 acceptance: every covered derived stream declares its inputs +
 freshness predicate + cursor; one `StreamReconciler` abstraction drives
-the periodic ones; gaps are queryable via `mnemo_divergence`; the
+the periodic ones; gaps are queryable via `mnemo_ops op=divergence`; the
 index is the canonical durable tier with a bitemporal source-state tag
 (content monotone, state convergent); GC is verify-before-delete and
 never touches index rows or below-fence annotations. Pending stack

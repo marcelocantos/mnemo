@@ -54,7 +54,7 @@ in mnemo core here. It is re-raised later as a separate target that
 }
 ```
 
-Hot-reload via `mnemo_config` starts/stops the plugin and re-evaluates
+Editing `~/.mnemo/config.json` starts/stops the plugin and re-evaluates
 signals — **zero** mnemo source changes, **zero** Claude reconnect.
 
 ## Proof-of-surface today
@@ -77,7 +77,7 @@ Observations that match core behaviour:
 
 - `GET /plugins/echo-check/check` → `{severity:"ok", detail:…}` (same shape as diag)
 - `GET /api/plugins` lists the UI contribution
-- `plugin.echo-check.ready` appears on `mnemo_doctor` / `/health`
+- `plugin.echo-check.ready` appears on `mnemo_ops op=doctor` / `/health`
 - Disable clears proxy route, UI list entry, and facets
 
 The bespoke core path for this trivial check is **shown redundant**:

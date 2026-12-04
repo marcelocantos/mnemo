@@ -199,9 +199,11 @@ func TestCursorStoreIngestEndToEnd(t *testing.T) {
 	}
 
 	var model string
-	_ = s.readDB.QueryRow(
+	if err := s.readDB.QueryRow(
 		`SELECT model FROM entries_v WHERE session_id = ? AND model != '' LIMIT 1`, sess,
-	).Scan(&model)
+	).Scan(&model); err != nil {
+		t.Fatal(err)
+	}
 	if model != "default" {
 		t.Errorf("entries.model = %q, want default from lastUsedModel", model)
 	}
@@ -228,9 +230,11 @@ func TestCursorStoreIngestEndToEnd(t *testing.T) {
 	}
 
 	var claudeN int
-	_ = s.readDB.QueryRow(
+	if err := s.readDB.QueryRow(
 		`SELECT count(*) FROM session_meta WHERE session_id = ? AND source = 'claude'`, sess,
-	).Scan(&claudeN)
+	).Scan(&claudeN); err != nil {
+		t.Fatal(err)
+	}
 	if claudeN != 0 {
 		t.Errorf("phantom claude rows: %d", claudeN)
 	}

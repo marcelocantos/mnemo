@@ -63,16 +63,22 @@ func (c SummariserConfig) EffectiveProvider() string {
 	return "grok"
 }
 
+// grokInstallDirs and claudeInstallDirs are the known-install lists
+// providerBinaryAvailable stats after PATH. Tests replace them so a
+// host binary outside the temp home cannot decide the result.
+var grokInstallDirs = grokBinCandidates
+var claudeInstallDirs = claudeBinCandidates
+
 // providerBinaryAvailable reports whether the named provider CLI can be
 // resolved the same way claudia would at Task spawn (env override, PATH,
 // then known install dirs).
 func providerBinaryAvailable(provider string) bool {
 	switch provider {
 	case "grok":
-		_, err := resolveProviderBin("GROK_BIN", "grok", grokBinCandidates())
+		_, err := resolveProviderBin("GROK_BIN", "grok", grokInstallDirs())
 		return err == nil
 	case "claude":
-		_, err := resolveProviderBin("CLAUDE_BIN", "claude", claudeBinCandidates())
+		_, err := resolveProviderBin("CLAUDE_BIN", "claude", claudeInstallDirs())
 		return err == nil
 	default:
 		return false

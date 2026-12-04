@@ -27,7 +27,32 @@ func TestCodexTailBatchKeepsModel(t *testing.T) {
 	filler := strings.Repeat(readerCodex.line(strings.Repeat("x", 4000)), 40)
 	writeLines(t, path, first+filler)
 	readerCodex.ingest(t, s, path)
+
+	var off int64
+	if err := s.readDB.QueryRow(
+		`SELECT offset FROM ingest_state WHERE path = ?`, path).Scan(&off); err != nil {
+		t.Fatal(err)
+	}
+	headerEnd := int64(len(first))
+	if off <= headerEnd {
+		t.Fatalf("offset %d has not passed the header (%d)", off, headerEnd)
+	}
 	writeLines(t, path, first+filler+readerCodex.line("synthetic model tail"))
+	// The tail batch starts at the stored cursor, past turn_context.
+	// Recovery has to read the header that is no longer in this slice (🎯T259).
+	pf, err := parseCodexFile(path, off)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tailRaw string
+	for _, e := range pf.entries {
+		if strings.Contains(string(e.raw), "synthetic model tail") {
+			tailRaw = string(e.raw)
+		}
+	}
+	if !strings.Contains(tailRaw, "synthetic-model") {
+		t.Fatalf("tail parse lost the header model: %s", tailRaw)
+	}
 	readerCodex.ingest(t, s, path)
 
 	rows, err := s.readDB.Query(`SELECT model FROM entries_v WHERE session_id = ?`, codexSessionID(path))

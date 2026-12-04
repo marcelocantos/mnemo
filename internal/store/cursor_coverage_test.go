@@ -135,8 +135,11 @@ func TestCursorIncrementalIngest(t *testing.T) {
 		t.Fatal(err)
 	}
 	count := func() int {
+		t.Helper()
 		var n int
-		_ = s.readDB.QueryRow(`SELECT count(*) FROM entries WHERE session_id = ?`, id).Scan(&n)
+		if err := s.readDB.QueryRow(`SELECT count(*) FROM entries WHERE session_id = ?`, id).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
 		return n
 	}
 	before := count()
@@ -164,6 +167,12 @@ func TestCursorIncrementalIngest(t *testing.T) {
 	after := count()
 	if after <= before {
 		t.Errorf("entries did not grow after append: %d → %d", before, after)
+	}
+	var nText int
+	if err := s.readDB.QueryRow(
+		`SELECT count(*) FROM messages_v WHERE text LIKE ?`, "%cursorIncSecond%",
+	).Scan(&nText); err != nil || nText != 1 {
+		t.Fatalf("appended line count = %d, err = %v", nText, err)
 	}
 	if err := s.ingestCursorFile(path); err != nil {
 		t.Fatal(err)

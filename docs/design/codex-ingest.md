@@ -69,18 +69,15 @@ conversation stream**; `event_msg` is UI echo plus token usage.
 
 1. **New watched root, defensively read.** Discover/watch
    `~/.codex/sessions/**` + `~/.codex/archived_sessions/` recursively.
-   The reader must handle:
-   - **Compressed rollouts** — newer codex-rs compresses some files
-     (`compression.rs`); detect by extension/magic, decompress.
-   - **Legacy TypeScript era** — pre-Rust Codex wrote a *single
-     pretty-printed `.json`* per session (`{session, items[]}`), not
-     JSONL. Detect and skip-with-log (or read `items[]`); **never crash
-     the watcher.**
+   `codex.go` and the JSONL scanner have no gzip or zstd branch.
+   Compressed rollouts and the legacy single-file `.json` sessions
+   are still out of scope (below).
    `~/.codex/session_index.jsonl` (`{id, thread_name, updated_at}`) is a
    cheap discovery shortcut and gives a free session **title**.
 2. **Synthetic record id.** Codex has no per-record `uuid` but `entries`
-   keys on `(session_id, uuid)`. Synthesize a deterministic id =
-   `(session_id, line-ordinal)`. Append-only files make it stable →
+   keys on `(session_id, uuid)`. Synthesize a deterministic id from
+   the line's starting byte offset (`codex-<session-id>-<offset>`,
+   `internal/store/codex.go`). Append-only files make it stable →
    re-ingest dedups via the existing `INSERT OR IGNORE`; resume from the
    `ingest_state` byte offset.
 3. **A `source` discriminator** — one additive **nullable** column
@@ -121,6 +118,10 @@ columns/tables Claude already uses where the format allows.
 | tool `cmd` / `command` array | `normalizeAgentToolInput` → Claude `command` string for `tool_command` |
 
 ### Still out of scope
+
+Compressed rollouts (`compression.rs`) and the legacy TypeScript-era
+single pretty-printed `.json` session (`{session, items[]}`). `codex.go`
+does not decompress or parse those.
 
 The four `~/.codex/*.sqlite` DBs (logs/memories/state/goals — the state
 DB is itself backfilled from the JSONL, which stays canonical);
