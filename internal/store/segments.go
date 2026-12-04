@@ -121,7 +121,6 @@ func (s *Store) SegmentSession(sessionID string) error {
 		WHERE session_id = ?
 		  AND id > ?
 		  AND COALESCE(is_noise, 0) = 0
-		  AND (role IN ('user', 'assistant', '') OR (text != '' OR text_z IS NOT NULL))
 		ORDER BY id
 	`, sessionID, sealedCoarseTo)
 	if err != nil {
@@ -276,7 +275,6 @@ func (s *Store) spanLabelSummary(sessionID string, fromID, toID int) (string, st
 		WHERE session_id = ?
 		  AND id >= ? AND id <= ?
 		  AND COALESCE(is_noise, 0) = 0
-		  AND (text != '' OR text_z IS NOT NULL)
 		ORDER BY id
 		LIMIT 16
 	`, sessionID, fromID, toID)
@@ -314,21 +312,26 @@ func (s *Store) spanLabelSummary(sessionID string, fromID, toID int) (string, st
 	// If the first 16 rows had no non-empty user message, check whether a
 	// later user message exists in the span for the preferred label.
 	if !hasUser {
-		var u segment.Message
-		u.Role = "user"
-		err := s.readDB.QueryRow(`
+		uRows, uErr := s.readDB.Query(`
 			SELECT id, mnemo_text(text, text_z)
 			FROM messages
 			WHERE session_id = ?
 			  AND id >= ? AND id <= ?
 			  AND role = 'user'
 			  AND COALESCE(is_noise, 0) = 0
-			  AND (text != '' OR text_z IS NOT NULL)
 			ORDER BY id
-			LIMIT 1
-		`, sessionID, fromID, toID).Scan(&u.ID, &u.Text)
-		if err == nil && strings.TrimSpace(u.Text) != "" {
-			sample = append(sample, u)
+			LIMIT 16
+		`, sessionID, fromID, toID)
+		if uErr == nil {
+			for uRows.Next() {
+				var u segment.Message
+				u.Role = "user"
+				if uRows.Scan(&u.ID, &u.Text) == nil && strings.TrimSpace(u.Text) != "" {
+					sample = append(sample, u)
+					break
+				}
+			}
+			uRows.Close()
 		}
 	}
 	label, summary := segment.HeuristicLabel(sample)
