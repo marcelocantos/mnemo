@@ -17,11 +17,10 @@ import (
 )
 
 // TestCharacteriseCompressionPhases is the 🎯T281 ratchet for the
-// compression backfill phase string. It drives compressBackfillCycle
-// and records the published snapshot, including the two combinations
-// the record calls representable but wrong: phase complete while a
-// family is still active, and forceDisabled during running leaving the
-// published phase at running until the next cycle.
+// compression backfill phase. It drives compressBackfillCycle and
+// records the published snapshot. 🎯T284 moved two cells: "cell complete
+// while active" no longer publishes complete, and "cell forceDisabled
+// during running" publishes disabled on the next snapshot.
 func TestCharacteriseCompressionPhases(t *testing.T) {
 	isolateConfig(t)
 	s := newTestStore(t, t.TempDir())
@@ -69,21 +68,21 @@ func TestCharacteriseCompressionPhases(t *testing.T) {
 		t.Fatalf("cell running: phase=%q reason=%q active=%v", snap.Phase, snap.Reason, s.backfill.running(FamilyMessagesText))
 	}
 
-	// setPhase(complete) does not look at active. The health snapshot
-	// says complete while the family is still held.
+	// setPhase(complete) does not look at active. The published snapshot
+	// must not say complete while the family is still held (🎯T284).
 	s.backfill.setPhase(CompressPhaseComplete, "no compressible plain rows")
 	snap = s.CompressWorkerStatus()
-	if snap.Phase != CompressPhaseComplete || snap.Reason != "no compressible plain rows" || !s.backfill.running(FamilyMessagesText) {
-		t.Fatalf("cell complete while active: phase=%q reason=%q active=%v", snap.Phase, snap.Reason, s.backfill.running(FamilyMessagesText))
+	if snap.Phase != CompressPhaseRunning || snap.Reason != "no compressible plain rows" || !s.backfill.running(FamilyMessagesText) {
+		t.Fatalf("cell complete while active: phase=%q reason=%q active=%v, want running while the family is held", snap.Phase, snap.Reason, s.backfill.running(FamilyMessagesText))
 	}
 
-	// disableAutoBackfillForTest sets forceDisabled and does not publish
-	// a new phase. The snapshot stays running until the next cycle.
+	// disableAutoBackfillForTest sets forceDisabled. The next published
+	// snapshot is disabled, without waiting for the next cycle (🎯T284).
 	s.backfill.setPhase(CompressPhaseRunning, "packing historical rows")
 	s.disableAutoBackfillForTest()
 	snap = s.CompressWorkerStatus()
-	if snap.Phase != CompressPhaseRunning || snap.Reason != "packing historical rows" {
-		t.Fatalf("cell forceDisabled during running: phase=%q reason=%q, want running until the next cycle", snap.Phase, snap.Reason)
+	if snap.Phase != CompressPhaseDisabled || snap.Reason != "compression.auto_backfill=false" {
+		t.Fatalf("cell forceDisabled during running: phase=%q reason=%q, want disabled on the next published snapshot", snap.Phase, snap.Reason)
 	}
 	s.compressBackfillCycle(context.Background())
 	snap = s.CompressWorkerStatus()

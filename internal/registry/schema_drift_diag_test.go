@@ -128,7 +128,7 @@ func TestWedgedSchemaIsAFailureAndThrottledCompressIsNotOK(t *testing.T) {
 
 	s.StartCompressBackfill()
 	deadline := time.Now().Add(2 * time.Second)
-	var phase string
+	var phase store.CompressPhase
 	for {
 		phase = s.CompressWorkerStatus().Phase
 		if phase == store.CompressPhaseThrottled {

@@ -440,14 +440,19 @@ type FamilyStatus struct {
 	LastError      string
 }
 
+// CompressPhase is one of the five phases the auto-backfill worker
+// publishes (🎯T162, 🎯T284). The health check reads this type, not a
+// free string.
+type CompressPhase string
+
 // Compress worker phases (🎯T162). Reported by the health check and
 // CompressWorkerStatus so an unfinished migration cannot hide.
 const (
-	CompressPhaseDisabled  = "disabled"
-	CompressPhaseThrottled = "throttled"
-	CompressPhaseRunning   = "running"
-	CompressPhaseComplete  = "complete"
-	CompressPhaseIdle      = "idle"
+	CompressPhaseDisabled  CompressPhase = "disabled"
+	CompressPhaseThrottled CompressPhase = "throttled"
+	CompressPhaseRunning   CompressPhase = "running"
+	CompressPhaseComplete  CompressPhase = "complete"
+	CompressPhaseIdle      CompressPhase = "idle"
 )
 
 // CompressWorkerSnapshot is the auto-backfill worker's last decision.
@@ -461,7 +466,7 @@ const (
 // worker publishes that count here, and the byte figures stay where a
 // person who asked for them is prepared to wait: compress_status.
 type CompressWorkerSnapshot struct {
-	Phase  string
+	Phase  CompressPhase
 	Reason string
 	// LeftoverRows is the actionable leftover the worker counted at the
 	// end of its most recent completed cycle. LeftoverKnown is false
@@ -925,7 +930,7 @@ type backfillState struct {
 	active        map[string]bool
 	lastErr       map[string]string
 	yield         time.Duration
-	phase         string
+	phase         CompressPhase
 	reason        string
 	started       bool
 	forceDisabled bool
@@ -946,24 +951,45 @@ func (b *backfillState) setLeftover(n int64, at time.Time) {
 	b.leftoverAt = at
 }
 
-func (b *backfillState) setPhase(phase, reason string) {
+func (b *backfillState) setPhase(phase CompressPhase, reason string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.phase = phase
 	b.reason = reason
 }
 
+// snapshot is what the health check publishes. Two combinations the
+// stored fields allow are not published (🎯T284): complete while a
+// family is still in active, and forceDisabled left on top of whatever
+// phase the last cycle stored. The empty phase is idle, as before.
 func (b *backfillState) snapshot() CompressWorkerSnapshot {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	phase := b.phase
+	reason := b.reason
 	if phase == "" {
 		phase = CompressPhaseIdle
 	}
+	switch {
+	case b.forceDisabled:
+		phase = CompressPhaseDisabled
+		reason = "compression.auto_backfill=false"
+	case phase == CompressPhaseComplete && familyActive(b.active):
+		phase = CompressPhaseRunning
+	}
 	return CompressWorkerSnapshot{
-		Phase: phase, Reason: b.reason,
+		Phase: phase, Reason: reason,
 		LeftoverRows: b.leftover, LeftoverKnown: b.leftoverKnown, LeftoverAt: b.leftoverAt,
 	}
+}
+
+func familyActive(active map[string]bool) bool {
+	for _, on := range active {
+		if on {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *backfillState) setYield(d time.Duration) {

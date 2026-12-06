@@ -587,7 +587,7 @@ func (r *Registry) BuildDiagRegistry(defaultUser string, daemonStart time.Time) 
 				return diag.Healthy("store not started yet")
 			}
 			snap := s.CompressWorkerStatus()
-			detail := snap.Phase
+			detail := string(snap.Phase)
 			if snap.Reason != "" {
 				detail += " (" + snap.Reason + ")"
 			}

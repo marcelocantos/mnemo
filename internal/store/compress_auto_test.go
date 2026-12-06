@@ -145,6 +145,70 @@ func TestErrBackfillRunningIsSentinel(t *testing.T) {
 	}
 }
 
+// TestAutoBackfillPublishesThrottled is the throttled assertion
+// compress.backfill had none of (🎯T284).
+func TestAutoBackfillPublishesThrottled(t *testing.T) {
+	isolateConfig(t)
+	s := newTestStore(t, t.TempDir())
+	s.codec.ready.Store(false)
+	t.Cleanup(func() { s.codec.ready.Store(true) })
+	s.compressBackfillCycle(context.Background())
+	if snap := s.CompressWorkerStatus(); snap.Phase != CompressPhaseThrottled {
+		t.Fatalf("phase=%s reason=%s, want throttled", snap.Phase, snap.Reason)
+	}
+}
+
+// TestAutoBackfillPublishesRunning is the running assertion
+// compress.backfill had none of (🎯T284). A held family makes
+// CompressBackfill return ErrBackfillRunning; the cycle still publishes
+// running because leftover remains.
+func TestAutoBackfillPublishesRunning(t *testing.T) {
+	isolateConfig(t)
+	s := newTestStore(t, t.TempDir())
+	seedLegacyMessages(t, s, 8)
+	measureAllFamilies(t, s)
+	if !s.backfill.start(FamilyMessagesText) {
+		t.Fatal("could not hold the messages backfill")
+	}
+	s.compressBackfillCycle(context.Background())
+	snap := s.CompressWorkerStatus()
+	if snap.Phase != CompressPhaseRunning || !s.backfill.running(FamilyMessagesText) {
+		t.Fatalf("phase=%s reason=%s active=%v, want running while the family is held", snap.Phase, snap.Reason, s.backfill.running(FamilyMessagesText))
+	}
+}
+
+// TestPublishedSnapshotNotCompleteWhileFamilyActive is the health-check
+// invariant (🎯T284): setPhase(complete) does not look at active, and the
+// snapshot the health check reads must not say complete anyway.
+func TestPublishedSnapshotNotCompleteWhileFamilyActive(t *testing.T) {
+	isolateConfig(t)
+	s := newTestStore(t, t.TempDir())
+	seedLegacyMessages(t, s, 8)
+	measureAllFamilies(t, s)
+	if !s.backfill.start(FamilyMessagesText) {
+		t.Fatal("could not hold the messages backfill")
+	}
+	s.backfill.setPhase(CompressPhaseComplete, "no compressible plain rows")
+	snap := s.CompressWorkerStatus()
+	if !s.backfill.running(FamilyMessagesText) || snap.Phase != CompressPhaseRunning {
+		t.Fatalf("phase=%s reason=%s active=%v, want running, not complete, while a family is active", snap.Phase, snap.Reason, s.backfill.running(FamilyMessagesText))
+	}
+}
+
+// TestForceDisabledDuringRunningPublishesDisabled sets forceDisabled
+// while the phase is running. The next published snapshot is disabled
+// (🎯T284).
+func TestForceDisabledDuringRunningPublishesDisabled(t *testing.T) {
+	isolateConfig(t)
+	s := newTestStore(t, t.TempDir())
+	s.backfill.setPhase(CompressPhaseRunning, "packing historical rows")
+	s.disableAutoBackfillForTest()
+	snap := s.CompressWorkerStatus()
+	if snap.Phase != CompressPhaseDisabled {
+		t.Fatalf("phase=%s reason=%s, want disabled on the next published snapshot", snap.Phase, snap.Reason)
+	}
+}
+
 func seedLegacyMessages(t *testing.T, s *Store, n int) {
 	t.Helper()
 	tx, err := s.writeDB.Begin()
