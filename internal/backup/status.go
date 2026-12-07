@@ -60,6 +60,80 @@ type Attempt struct {
 	LastSuccess time.Time `json:"last_success,omitzero"`
 }
 
+// Outcome names the flag tuple (OK, Skipped, Unavailable, Staged) of an
+// Attempt. The four bools stay the on-disk form; Outcome is derived from
+// them. The production writers leave exactly seven tuples (🎯T282,
+// docs/lenses/state-machines.md "Backup attempt"); the other nine of the
+// sixteen representable combinations are OutcomeIllegal, and
+// RecordAttempt refuses to write one.
+type Outcome int
+
+const (
+	// OutcomeIllegal is any tuple no writer produces, e.g. OK && Skipped,
+	// OK && Unavailable, or Unavailable && !Skipped.
+	OutcomeIllegal Outcome = iota
+	// OutcomeSuccess: snapshot written to the destination.
+	// (true, false, false, false)
+	OutcomeSuccess
+	// OutcomeSuccessStaged: snapshot written to the staging directory
+	// because the destination did not answer. (true, false, false, true)
+	OutcomeSuccessStaged
+	// OutcomeInsufficientSpace: the space precheck refused to start.
+	// (false, true, false, false)
+	OutcomeInsufficientSpace
+	// OutcomeInsufficientSpaceStaged: the destination was away and the
+	// staging volume could not hold the snapshot either, so the
+	// destination is still owed one. (false, true, true, true)
+	OutcomeInsufficientSpaceStaged
+	// OutcomeFailed: the snapshot or its size check failed.
+	// (false, false, false, false)
+	OutcomeFailed
+	// OutcomeFailedStaged: a staged snapshot failed.
+	// (false, false, false, true)
+	OutcomeFailedStaged
+	// OutcomeDestinationAway: not started because the destination was
+	// away and nothing was staged. (false, true, true, false)
+	OutcomeDestinationAway
+)
+
+// outcomeFlags is the one table from Outcome to its flag tuple.
+var outcomeFlags = [...]struct {
+	name                             string
+	ok, skipped, unavailable, staged bool
+}{
+	OutcomeIllegal:                 {name: "illegal"},
+	OutcomeSuccess:                 {name: "success", ok: true},
+	OutcomeSuccessStaged:           {name: "success_staged", ok: true, staged: true},
+	OutcomeInsufficientSpace:       {name: "insufficient_space", skipped: true},
+	OutcomeInsufficientSpaceStaged: {name: "insufficient_space_staged", skipped: true, unavailable: true, staged: true},
+	OutcomeFailed:                  {name: "failed"},
+	OutcomeFailedStaged:            {name: "failed_staged", staged: true},
+	OutcomeDestinationAway:         {name: "destination_away", skipped: true, unavailable: true},
+}
+
+func (o Outcome) String() string {
+	if o < 0 || int(o) >= len(outcomeFlags) {
+		return fmt.Sprintf("Outcome(%d)", int(o))
+	}
+	return outcomeFlags[o].name
+}
+
+// Outcome classifies a's flag tuple. A tuple outside the seven the
+// writers produce is OutcomeIllegal.
+func (a Attempt) Outcome() Outcome {
+	for o := OutcomeSuccess; int(o) < len(outcomeFlags); o++ {
+		f := outcomeFlags[o]
+		if a.OK == f.ok && a.Skipped == f.skipped && a.Unavailable == f.unavailable && a.Staged == f.staged {
+			return o
+		}
+	}
+	return OutcomeIllegal
+}
+
+// ErrIllegalAttempt is returned by RecordAttempt for a flag tuple no
+// writer produces. Nothing is written.
+var ErrIllegalAttempt = errors.New("backup: illegal attempt flag tuple")
+
 // lastDailySuccess reports when the most recent successful daily
 // snapshot started, as far as this record knows. A record written
 // before LastDailySuccess existed still answers when it is itself a
@@ -94,7 +168,13 @@ func (a Attempt) SuccessAt() time.Time { return a.lastSuccess() }
 // LastDailySuccess and LastSuccess forward from the previous record. dir
 // is created if missing: with a custom `backup.dir` the record lives in
 // the default directory beside the database, which nothing else creates.
+// A flag tuple outside the seven named Outcomes is refused with
+// ErrIllegalAttempt and nothing is written.
 func RecordAttempt(dir string, a Attempt) error {
+	if a.Outcome() == OutcomeIllegal {
+		return fmt.Errorf("%w: ok=%v skipped=%v unavailable=%v staged=%v",
+			ErrIllegalAttempt, a.OK, a.Skipped, a.Unavailable, a.Staged)
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}

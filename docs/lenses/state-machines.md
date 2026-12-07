@@ -70,6 +70,8 @@ Combinations the production writers leave, by reading them: **9**.
 
 Rows 3 and 9 are the same flag tuple. Rows 5 and the unstaged size error are the same tuple. Distinct tuples from those writers: **7** if rows that share flags are merged, **9** if each writer site is counted. The product that matters for illegal states is the distinct tuples: **7 of 16**. The other 9 include `OK && Skipped`, `OK && Unavailable`, and `Unavailable && !Skipped`. Nothing in `RecordAttempt` ([status.go](../../internal/backup/status.go) lines 97–114) rejects them. `LastDailySuccess` and `LastSuccess` are carried forward across a failed attempt (lines 101–113), so a record can say both "this attempt failed" and "a success happened". That part is deliberate.
 
+Since 🎯T282 each of the 7 tuples has a named `Outcome` (`Attempt.Outcome()` in [status.go](../../internal/backup/status.go)): success, success_staged, insufficient_space, insufficient_space_staged, failed, failed_staged, destination_away. The other 9 classify as `OutcomeIllegal` and `RecordAttempt` refuses them with `ErrIllegalAttempt`, writing nothing. The JSON keys on disk are unchanged.
+
 Worker memory beside the record ([worker.go](../../internal/backup/worker.go) lines 61–72): `lastSuccess` written at lines 340 and 435; `owedSince` written at lines 344, 399, 428, and 431, and cleared at line 251. Five sites for one debt bit.
 
 `Run` (lines 177–209) is the plan from the comment at lines 141–154: schedule, sleep, wait for quiet, snapshot, repeat. `owedSince` and `QuietDeadline` (lines 27–36) were added after lost nights rather than as states of one enum.
