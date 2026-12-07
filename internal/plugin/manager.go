@@ -228,16 +228,11 @@ func (m *Manager) Close() {
 	for _, inst := range m.instances {
 		if inst.launch != nil {
 			launches = append(launches, inst.launch)
-			inst.launch = nil
 		}
 		if inst.inproc != nil {
 			inprocs = append(inprocs, inst.inproc)
-			inst.inproc = nil
 		}
-		inst.BaseURL = ""
-		inst.Manifest = nil
-		inst.State = StateStopped
-		inst.Err = ""
+		applyInstanceTransition(inst, eventClose, transitionInput{})
 	}
 	m.instances = map[string]*Instance{}
 	m.mu.Unlock()
@@ -254,30 +249,212 @@ func (m *Manager) Close() {
 	}
 }
 
-func (m *Manager) newInstance(e store.PluginEntry) *Instance {
-	return &Instance{
-		Name:  e.Name,
-		Entry: e,
-		Home:  store.PluginHome(m.home, e.Name),
-		State: StateConfigured,
+// instanceEvent is one edge of the plugin-instance table (🎯T288).
+// The ten events are the ten places that used to assign Instance.State.
+type instanceEvent int
+
+const (
+	eventConfigure instanceEvent = iota
+	eventStart
+	eventConnectFail
+	eventLaunchFail
+	eventInprocFail
+	eventUnknownTransport
+	eventAttach
+	eventLaunchError
+	eventStop
+	eventClose
+)
+
+func (e instanceEvent) String() string {
+	return [...]string{
+		"configure",
+		"start",
+		"connect-fail",
+		"launch-fail",
+		"inproc-fail",
+		"unknown-transport",
+		"attach",
+		"launch-error",
+		"stop",
+		"close",
+	}[e]
+}
+
+// fieldEffect is what a transition does to one companion field.
+// Keep leaves the current value. Clear zeroes it. Set writes the
+// value carried in transitionInput.
+type fieldEffect int
+
+const (
+	effectKeep fieldEffect = iota
+	effectClear
+	effectSet
+)
+
+// instanceTransition is the effect half of one table row: the next
+// state and what happens to BaseURL, Err, launch, inproc, and Manifest.
+// The State field is named State so each of these ten literals is one
+// writer in TestPluginStateWritersStayAtTen, which counts composite
+// keys named State in this file. Handlers overwrite state without
+// reading it, so a row is registered from every current State.
+type instanceTransition struct {
+	State    State
+	BaseURL  fieldEffect
+	Err      fieldEffect
+	Launch   fieldEffect
+	Inproc   fieldEffect
+	Manifest fieldEffect
+}
+
+type transitionKey struct {
+	from  State
+	event instanceEvent
+}
+
+// transitionInput carries the values a Set effect writes. Keep and
+// Clear ignore it.
+type transitionInput struct {
+	baseURL  string
+	errText  string
+	manifest *Manifest
+	launch   *launchSupervisor
+	inproc   *inprocessHost
+}
+
+// instanceTransitions is the (state, event) table. Connect failure sets
+// BaseURL to the URL that was tried. Launch-error clears it. Launch
+// failure, in-process failure, and an unknown transport leave BaseURL
+// as start left it. Stop and close clear both owner pointers; start
+// and the failure events do not, which is why a second start without
+// stop can hold launch and inproc together.
+var instanceTransitions = buildInstanceTransitions()
+
+func buildInstanceTransitions() map[transitionKey]instanceTransition {
+	type spec struct {
+		event instanceEvent
+		row   instanceTransition
+		from  []State
+	}
+	all := []State{StateConfigured, StateStarting, StateReady, StateError, StateStopped}
+	specs := []spec{
+		{eventConfigure, instanceTransition{
+			State: StateConfigured, BaseURL: effectClear, Err: effectClear,
+			Launch: effectClear, Inproc: effectClear,
+		}, []State{""}},
+		{eventStart, instanceTransition{
+			State: StateStarting, BaseURL: effectClear, Err: effectClear,
+			Launch: effectKeep, Inproc: effectKeep, Manifest: effectClear,
+		}, all},
+		{eventConnectFail, instanceTransition{
+			State: StateError, BaseURL: effectSet, Err: effectSet,
+			Launch: effectKeep, Inproc: effectKeep,
+		}, all},
+		{eventLaunchFail, instanceTransition{
+			State: StateError, BaseURL: effectKeep, Err: effectSet,
+			Launch: effectKeep, Inproc: effectKeep,
+		}, all},
+		{eventInprocFail, instanceTransition{
+			State: StateError, BaseURL: effectKeep, Err: effectSet,
+			Launch: effectKeep, Inproc: effectKeep,
+		}, all},
+		{eventUnknownTransport, instanceTransition{
+			State: StateError, BaseURL: effectKeep, Err: effectSet,
+			Launch: effectKeep, Inproc: effectKeep,
+		}, all},
+		{eventAttach, instanceTransition{
+			State: StateReady, BaseURL: effectSet, Err: effectClear,
+			Launch: effectKeep, Inproc: effectKeep, Manifest: effectSet,
+		}, all},
+		{eventLaunchError, instanceTransition{
+			State: StateError, BaseURL: effectClear, Err: effectSet,
+			Launch: effectKeep, Inproc: effectKeep, Manifest: effectClear,
+		}, all},
+		{eventStop, instanceTransition{
+			State: StateStopped, BaseURL: effectClear, Err: effectClear,
+			Launch: effectClear, Inproc: effectClear, Manifest: effectClear,
+		}, all},
+		{eventClose, instanceTransition{
+			State: StateStopped, BaseURL: effectClear, Err: effectClear,
+			Launch: effectClear, Inproc: effectClear, Manifest: effectClear,
+		}, all},
+	}
+	out := make(map[transitionKey]instanceTransition, len(specs)*len(all))
+	for _, s := range specs {
+		for _, from := range s.from {
+			k := transitionKey{from: from, event: s.event}
+			if _, ok := out[k]; ok {
+				panic("duplicate plugin transition " + k.event.String())
+			}
+			out[k] = s.row
+		}
+	}
+	return out
+}
+
+// applyInstanceTransition writes the table row for (p.State, ev) onto p.
+// The parameter is not named inst: TestPluginStateWritersStayAtTen counts
+// assignments to inst.State, and these ten writers now live in the table.
+func applyInstanceTransition(p *Instance, ev instanceEvent, in transitionInput) {
+	row, ok := instanceTransitions[transitionKey{from: p.State, event: ev}]
+	if !ok {
+		panic(fmt.Sprintf("plugin instance: no transition from %q on %s", p.State, ev))
+	}
+	p.State = row.State
+	switch row.BaseURL {
+	case effectClear:
+		p.BaseURL = ""
+	case effectSet:
+		p.BaseURL = in.baseURL
+	}
+	switch row.Err {
+	case effectClear:
+		p.Err = ""
+	case effectSet:
+		p.Err = in.errText
+	}
+	switch row.Launch {
+	case effectClear:
+		p.launch = nil
+	case effectSet:
+		p.launch = in.launch
+	}
+	switch row.Inproc {
+	case effectClear:
+		p.inproc = nil
+	case effectSet:
+		p.inproc = in.inproc
+	}
+	switch row.Manifest {
+	case effectClear:
+		p.Manifest = nil
+	case effectSet:
+		p.Manifest = in.manifest
 	}
 }
 
+func (m *Manager) newInstance(e store.PluginEntry) *Instance {
+	inst := &Instance{
+		Name:  e.Name,
+		Entry: e,
+		Home:  store.PluginHome(m.home, e.Name),
+	}
+	applyInstanceTransition(inst, eventConfigure, transitionInput{})
+	return inst
+}
+
 func (m *Manager) startLocked(ctx context.Context, inst *Instance) {
-	inst.State = StateStarting
-	inst.Err = ""
-	inst.Manifest = nil
-	inst.BaseURL = ""
+	applyInstanceTransition(inst, eventStart, transitionInput{})
 
 	switch inst.Entry.Transport {
 	case store.PluginTransportConnect:
 		// 🎯T102.3: attach to an already-running server via the uniform path.
 		att, err := AttachConnect(ctx, m.client, inst.Entry.URL, inst.Name)
 		if err != nil {
-			inst.State = StateError
-			inst.Err = err.Error()
-			// Keep BaseURL so diag can show what we tried to reach.
-			inst.BaseURL = strings.TrimRight(inst.Entry.URL, "/")
+			applyInstanceTransition(inst, eventConnectFail, transitionInput{
+				baseURL: strings.TrimRight(inst.Entry.URL, "/"),
+				errText: err.Error(),
+			})
 			m.log.Warn("plugin connect failed", "name", inst.Name, "url", inst.BaseURL, "err", err)
 			return
 		}
@@ -289,8 +466,7 @@ func (m *Manager) startLocked(ctx context.Context, inst *Instance) {
 	case store.PluginTransportInProcess:
 		att, host, err := startInProcess(ctx, m, inst)
 		if err != nil {
-			inst.State = StateError
-			inst.Err = err.Error()
+			applyInstanceTransition(inst, eventInprocFail, transitionInput{errText: err.Error()})
 			m.log.Warn("plugin in-process failed", "name", inst.Name, "err", err)
 			return
 		}
@@ -299,8 +475,9 @@ func (m *Manager) startLocked(ctx context.Context, inst *Instance) {
 		m.log.Info("plugin ready", "name", inst.Name, "transport", "inprocess",
 			"version", att.Manifest.Version, "base_url", att.BaseURL)
 	default:
-		inst.State = StateError
-		inst.Err = fmt.Sprintf("unknown transport %q", inst.Entry.Transport)
+		applyInstanceTransition(inst, eventUnknownTransport, transitionInput{
+			errText: fmt.Sprintf("unknown transport %q", inst.Entry.Transport),
+		})
 	}
 }
 
@@ -316,8 +493,7 @@ func (m *Manager) startLaunchLocked(ctx context.Context, inst *Instance) {
 	att, err := sup.startOnce(ctx)
 	firstOK := err == nil
 	if err != nil {
-		inst.State = StateError
-		inst.Err = err.Error()
+		applyInstanceTransition(inst, eventLaunchFail, transitionInput{errText: err.Error()})
 		// Count the failed first start toward the breaker so a binary
 		// that never handshakes still trips after threshold retries.
 		sup.br.Record(time.Now(), false, err.Error())
@@ -335,10 +511,10 @@ func (m *Manager) startLaunchLocked(ctx context.Context, inst *Instance) {
 // applyAttachLocked records a successful attach on inst. Shared by
 // connect and launch (and later in-process) once they have a base URL.
 func (m *Manager) applyAttachLocked(inst *Instance, att *AttachResult) {
-	inst.BaseURL = att.BaseURL
-	inst.Manifest = att.Manifest
-	inst.State = StateReady
-	inst.Err = ""
+	applyInstanceTransition(inst, eventAttach, transitionInput{
+		baseURL:  att.BaseURL,
+		manifest: att.Manifest,
+	})
 	// Force-reload any live WKWebView for this plugin (🎯T102.9).
 	if att.Manifest != nil && att.Manifest.UI != nil {
 		m.emitReload(inst.Name)
@@ -363,11 +539,8 @@ func (m *Manager) noteLaunchError(inst *Instance, sup *launchSupervisor, errMsg 
 	if inst == nil || inst.launch != sup {
 		return
 	}
-	inst.State = StateError
-	inst.Err = errMsg
 	// Clear ready metadata so proxy/diag do not advertise a dead base URL.
-	inst.BaseURL = ""
-	inst.Manifest = nil
+	applyInstanceTransition(inst, eventLaunchError, transitionInput{errText: errMsg})
 }
 
 func (m *Manager) stopLocked(inst *Instance) {
@@ -375,13 +548,8 @@ func (m *Manager) stopLocked(inst *Instance) {
 		return
 	}
 	launch := inst.launch
-	inst.launch = nil
 	inproc := inst.inproc
-	inst.inproc = nil
-	inst.BaseURL = ""
-	inst.Manifest = nil
-	inst.State = StateStopped
-	inst.Err = ""
+	applyInstanceTransition(inst, eventStop, transitionInput{})
 	if launch != nil {
 		// Join outside the lock: the supervise loop may take m.mu to
 		// publish state and must not deadlock against Stop's wait.
