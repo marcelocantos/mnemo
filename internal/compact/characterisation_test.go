@@ -18,10 +18,10 @@ import (
 )
 
 // TestCharacteriseCompactionTick drives one watcher tick for each of the
-// seven outcomes and records LastTickOutcome and the counter. failed and
-// timeout are included: nothing else in this package asserts them as a
-// result that happens. A deadline inside the tick is recorded as timeout,
-// not failed.
+// seven outcomes and records LastTickOutcome and the counter. The positive
+// tests for failed and timeout live in watcher_test.go (🎯T283);
+// this table still drives every outcome, including the deadline
+// reclassification from failed to timeout.
 func TestCharacteriseCompactionTick(t *testing.T) {
 	type row struct {
 		name    string
@@ -137,12 +137,12 @@ func (blockLLM) Call(ctx context.Context, sys, user string) (LLMResult, error) {
 	return LLMResult{}, ctx.Err()
 }
 
-// TestCompactionOutcomeCoverageStaysFiveOfSeven locks the pre-ratchet
-// suite: five of the seven outcomes already have a positive test.
-// This file is excluded from that count. failed and timeout are driven
-// above, and they stay absent from the older tests until a later commit
-// changes this literal and docs/lenses/state-machines.md together.
-func TestCompactionOutcomeCoverageStaysFiveOfSeven(t *testing.T) {
+// TestCompactionOutcomeCoverageStaysSevenOfSeven locks the suite after
+// 🎯T283: all seven outcomes have a positive test outside this file.
+// This file is excluded from that count. The previous literal was 5 of 7;
+// failed and timeout moved into the count with the watcher tests, and
+// docs/lenses/state-machines.md moved with them.
+func TestCompactionOutcomeCoverageStaysSevenOfSeven(t *testing.T) {
 	consts := tickOutcomeConstants(t)
 	if len(consts) != 7 {
 		t.Fatalf("tickOutcome constants = %d (%v), want 7", len(consts), consts)
@@ -150,18 +150,15 @@ func TestCompactionOutcomeCoverageStaysFiveOfSeven(t *testing.T) {
 	positive := positiveTickOutcomes(t)
 	want := map[string]bool{
 		"compacted": true, "nothing_to_compact": true, "budget_exceeded": true,
-		"deferred": true, "rate_limited": true,
+		"deferred": true, "rate_limited": true, "failed": true, "timeout": true,
 	}
-	if len(positive) != 5 {
-		t.Fatalf("compaction outcomes with a positive test = %d (%v), want 5 of 7", len(positive), positive)
+	if len(positive) != 7 {
+		t.Fatalf("compaction outcomes with a positive test = %d (%v), want 7 of 7", len(positive), positive)
 	}
 	for name := range want {
 		if !positive[name] {
 			t.Errorf("missing positive test for %s", name)
 		}
-	}
-	if positive["failed"] || positive["timeout"] {
-		t.Fatalf("pre-ratchet suite positively tests %v; failed and timeout must stay out of that count", positive)
 	}
 }
 

@@ -153,7 +153,7 @@ Git: breaker introduced in `b586f0e`; OCR's permanent abort latch replaced by th
 
 `tickOutcome` has **7** values ([watcher.go](../../internal/compact/watcher.go) lines 522–539). Watcher fields that also decide behaviour (lines 160–184): `inFlightSession`, `globalCooldownUntil`, `breaker`, plus the durable quarantine the candidate query excludes.
 
-Positive assertions in `internal/compact/*_test.go`, by reading names and outcome strings: `compacted`, `nothing_to_compact`, `budget_exceeded`, `deferred`, and rate-limit cooldown (`TestWatcherRateLimitGlobalCooldown`). `failed` appears only as a count that must stay 0 ([watcher_test.go](../../internal/compact/watcher_test.go) lines 685–686). `timeout` has no match in those tests. **5 of 7** outcomes have a positive test; **2 of 7** do not.
+Positive assertions in `internal/compact/*_test.go`, by reading names and outcome strings: `compacted`, `nothing_to_compact`, `budget_exceeded`, `deferred`, rate-limit cooldown (`TestWatcherRateLimitGlobalCooldown`), `failed` (`TestWatcherTickFailedRecordsOutcome`), and `timeout` (`TestWatcherTickTimeoutRecordsOutcome`). **7 of 7** outcomes have a positive test. 🎯T283 added the last two; before that, `failed` appeared only as a count that must stay 0 and `timeout` had no match.
 
 The candidate query is already "what is owed", which is the reconciler shape. The extra controls each have an incident behind them (`8af0592` rate limit, `fb19b82` quarantine, `b586f0e` breaker, `eb386bc` failure ratio). Collapsing them is not proposed.
 
@@ -187,7 +187,7 @@ Acceptance: a test in `make test` records the results this pass read, and fails 
 
 - breaker: all **15** (state, event) pairs, including the **9** that no test asserts today, with today's `Allow` / `Record` / `Reset` / `ShouldAttempt` results ([breaker.go](../../internal/breaker/breaker.go) lines 65–131);
 - backup attempt: the **7** distinct flag tuples the production writers leave, and a failure if a writer emits one of the other **9**;
-- the structural counts in this file stay the before-numbers until a later commit changes them on purpose (plugin writers **10**, plugin combinations left **10** of **80**, compress phase strings **5**, compaction outcomes with a positive test **5** of **7**).
+- the structural counts in this file stay the before-numbers until a later commit changes them on purpose (plugin writers **10**, plugin combinations left **10** of **80**, compress phase strings **5**, compaction outcomes with a positive test **7** of **7**, moved by 🎯T283).
 
 Tolerance: these counts are exact, from reading, so the tolerance is zero. A new legal tuple or a new state is a deliberate commit that updates the test and this record together.
 
@@ -247,9 +247,9 @@ Trade-off: a crash during a description that actually finished inside `claude` b
 
 ### Candidate: compaction tick outcomes — mechanical
 
-Symptom: implicit coverage, not flag soup. The outcome enum already exists. Two of seven values have no positive test.
+Symptom: implicit coverage, not flag soup. The outcome enum already exists. Two of seven values had no positive test.
 
-Acceptance: a test drives `failed` and `timeout` and asserts `LastTickOutcome` and the counter, the way `compacted` is asserted at [watcher_test.go](../../internal/compact/watcher_test.go) lines 633–636. The owed-query, quarantine, cooldown, and breaker stay as they are.
+Acceptance: a test drives `failed` and `timeout` and asserts `LastTickOutcome` and the counter, the way `compacted` is asserted at [watcher_test.go](../../internal/compact/watcher_test.go) lines 633–636. Landed as `TestWatcherTickFailedRecordsOutcome` and `TestWatcherTickTimeoutRecordsOutcome` (🎯T283). The owed-query, quarantine, cooldown, and breaker stay as they are.
 
 ## Not proposed
 

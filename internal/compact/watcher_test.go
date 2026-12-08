@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -785,5 +786,66 @@ func TestTickLogNothingToCompact(t *testing.T) {
 		if strings.Contains(line, "level=INFO") || strings.Contains(line, "level=WARN") {
 			t.Errorf("nothing_to_compact tick should be DEBUG, got: %s", line)
 		}
+	}
+}
+
+// errLLM fails every call, so runTick's default arm records outcomeFailed.
+type errLLM struct{}
+
+func (errLLM) Call(context.Context, string, string) (LLMResult, error) {
+	return LLMResult{}, errors.New("boom")
+}
+
+// TestWatcherTickFailedRecordsOutcome is the positive test for outcomeFailed
+// (🎯T283). One tick whose summariser errors asserts LastTickOutcome and
+// the counter the way TestWatcherHealthSnapshot asserts outcomeCompacted.
+func TestWatcherTickFailedRecordsOutcome(t *testing.T) {
+	fs := &fakeStore{
+		session: "sess-fail",
+		msgs:    []store.SessionMessage{{ID: 1, Role: "user", Text: "hello"}},
+	}
+	w := NewWatcher(&fakeStoreSource{}, New(fs, errLLM{}, Config{}), WatcherConfig{
+		TickTimeout: time.Second,
+	})
+	got := w.tick(context.Background(), store.CompactionCandidate{
+		SessionID: "sess-fail", ConnectionID: "c",
+	})
+	if got != outcomeFailed {
+		t.Fatalf("tick returned %s, want %s", got, outcomeFailed)
+	}
+
+	hs := w.Health()
+	if hs.LastTickOutcome != string(outcomeFailed) {
+		t.Errorf("expected LastTickOutcome=%s, got %q", outcomeFailed, hs.LastTickOutcome)
+	}
+	if hs.Counts[string(outcomeFailed)] < 1 {
+		t.Errorf("expected failed count >= 1, got %d", hs.Counts[string(outcomeFailed)])
+	}
+}
+
+// TestWatcherTickTimeoutRecordsOutcome is the positive test for outcomeTimeout
+// (🎯T283). A deadline inside the tick is reclassified from failed to timeout,
+// and LastTickOutcome and the counter follow that reclassification.
+func TestWatcherTickTimeoutRecordsOutcome(t *testing.T) {
+	fs := &fakeStore{
+		session: "sess-slow",
+		msgs:    []store.SessionMessage{{ID: 1, Role: "user", Text: "hello"}},
+	}
+	w := NewWatcher(&fakeStoreSource{}, New(fs, blockLLM{}, Config{}), WatcherConfig{
+		TickTimeout: 50 * time.Millisecond,
+	})
+	got := w.tick(context.Background(), store.CompactionCandidate{
+		SessionID: "sess-slow", ConnectionID: "c",
+	})
+	if got != outcomeTimeout {
+		t.Fatalf("tick returned %s, want %s", got, outcomeTimeout)
+	}
+
+	hs := w.Health()
+	if hs.LastTickOutcome != string(outcomeTimeout) {
+		t.Errorf("expected LastTickOutcome=%s, got %q", outcomeTimeout, hs.LastTickOutcome)
+	}
+	if hs.Counts[string(outcomeTimeout)] < 1 {
+		t.Errorf("expected timeout count >= 1, got %d", hs.Counts[string(outcomeTimeout)])
 	}
 }
