@@ -25,9 +25,13 @@ directory. The store is created with `store.New` in a temporary
 directory. `MNEMO_HOME` points at that directory. Nothing in the run
 opens `~/.mnemo`.
 
-The harness is built with `-tags "sqlite_fts5,writepathlens"` and is
-darwin-only. It is not part of `make test` until the ratchet target
-wires it in. Bytes written are `proc_pid_rusage` `ri_logical_writes`.
+The measurement harness was built with `-tags "sqlite_fts5,writepathlens"`
+and is darwin-only. 🎯T289 wires a one-run gate, `TestWritePathLens`,
+into `make test` (`go test -tags sqlite_fts5`) on darwin. The rusage
+read stays `//go:build darwin`. The three-run report
+(`TestWritePathLensReport`) keeps the `writepathlens` tag. Bytes
+written are `proc_pid_rusage` `ri_logical_writes`. The gate holds
+`ingestCommitInterval` at one hour for the run. See Gate sample.
 A calibration write of 1,048,576 bytes in the same process moved that
 counter by 1,056,768 and `ri_diskio_byteswritten` by 1,048,576.
 Commits are WAL frames whose db-size field is nonzero (one such frame
@@ -140,6 +144,75 @@ WAL share is 2.6%. Inside one transaction the hot page is written once
 at commit, which is why the per-message aggregate is a small fraction
 of the WAL.
 
+## Gate sample
+
+The quiet band from the three runs above (issued bytes
+45,309,752–45,420,344, one spread of 36,864 past the min and the max)
+does not hold on a loaded machine, and neither do the WAL counts while
+the 200ms ingest commit interval is left on. A file that takes longer
+than 200ms commits mid-file, and the hot pages are written again.
+
+Ten runs with the interval left on, cv job 613, 2026-12-08, load
+average 30–41 on 16 cores:
+
+| Run | Load (1m) | Issued bytes | WAL commit frames | WAL frames |
+|---:|---:|---:|---:|---:|
+| 1 | 30.06 | 44,968,572 | 41 | 859 |
+| 2 | 30.65 | 44,698,380 | 41 | 789 |
+| 3 | 40.51 | 45,054,588 | 40 | 903 |
+| 4 | 41.11 | 45,375,288 | 37 | 742 |
+| 5 | 41.02 | 45,551,416 | 38 | 742 |
+| 6 | 38.78 | 45,387,576 | 37 | 742 |
+| 7 | 38.40 | 45,403,960 | 37 | 742 |
+| 8 | 36.84 | 45,457,208 | 37 | 742 |
+| 9 | 36.84 | 45,444,920 | 38 | 742 |
+| 10 | 35.41 | 44,796,684 | 38 | 789 |
+
+Commit frames spanned 37–41 and WAL frames 742–903. Issued bytes
+spanned 44,698,380–45,551,416, and that span mixes journal noise with
+the extra frames. Those runs are not the gate sample. They are why the
+gate holds the interval off: the recorded write set is one ingest
+transaction per file (the interval did not fire in job 575). Production
+keeps 200ms. The kill-mid-file test still uses it.
+
+Ten runs with the interval held at one hour, cv job 615, same day,
+load average 19.9–24.1 on 16 cores. WAL commit frames were 37 and WAL
+frames were 742 on every run. Stage frame counts were 32, 442, 259, 9,
+and 0. Issued bytes:
+
+| Run | Load (1m) | Issued bytes |
+|---:|---:|---:|
+| 1 | 21.95 | 45,293,368 |
+| 2 | 22.71 | 45,432,632 |
+| 3 | 21.54 | 45,440,824 |
+| 4 | 21.54 | 45,367,096 |
+| 5 | 20.13 | 45,395,768 |
+| 6 | 20.13 | 45,334,328 |
+| 7 | 20.04 | 45,346,616 |
+| 8 | 20.04 | 45,350,712 |
+| 9 | 19.88 | 45,371,192 |
+| 10 | 19.88 | 45,449,016 |
+
+Sorted, the sample is 45,293,368 to 45,449,016. The range is 155,648
+bytes (38 pages). Adjacent gaps are multiples of the 4,096-byte page,
+and the largest gap is 36,864 (45,395,768 to 45,432,632), the same
+width as the quiet three-run spread. The WAL did not move, so this
+spread is statement-journal and checkpoint logical writes.
+
+The gate asserts issued bytes in 45,256,504–45,485,880. That is the
+sample min and max plus a margin of 36,864 on each side. The margin is
+that largest observed step, not a width chosen to cover a miss: the
+ten runs already sit inside the min and the max, and the load above is
+the machine's ordinary loaded state. A later run may move by one more
+step of that size. A move larger than that is a different write cost.
+One extra 4,096-byte write on each of the 480 lines is 1,966,080 bytes,
+which is outside this band. The band is 229,376 bytes wide, 0.51% of
+the sample max. It is tight enough to keep. It is not a substitute for
+the WAL counts: those are exact.
+
+`TestWritePathLens` asserts WAL commit frames = 37 and WAL frames =
+742, both directions, and issued bytes inside the band above.
+
 ## Ranked candidates
 
 1. **Statement journals, 84.2% of issued bytes.** Every indexed insert
@@ -189,18 +262,18 @@ same rows (the backfill stage is 0.07%).
 
 Ratchet first. The others depend on it. The ids are under Filed.
 
-1. **Ratchet.** `TestWritePathLens` (or a one-run gate form of it)
-   drives this 480-line workload through `ingestFile` into a temporary
-   store and asserts `ri_logical_writes` ≤ 45,420,344 (the measured max
-   45,383,480 plus the 36,864 spread), WAL commit frames ≤ 37, and WAL
-   frames ≤ 742. Wire it into `make test`, which is `go test -tags
-   sqlite_fts5 ./...`, and so into `make bullseye`. The extra
-   `writepathlens` tag stays until that wiring; the darwin rusage read
-   needs a darwin build. A recovery half of the ratchet is still
-   unmeasured: kill the process mid-file, restart, and assert no
-   duplicate rows and no committed line missing. That half is part of
-   this target, with the loss window equal to the current commit (one
-   file, plus the segment and decision commits that follow it).
+1. **Ratchet.** `TestWritePathLens` drives this 480-line workload
+   through `ingestFile` into a temporary store. It holds
+   `ingestCommitInterval` at one hour so the 200ms interval cannot
+   split a file under load, and asserts WAL commit frames = 37 and WAL
+   frames = 742 (both directions) and `ri_logical_writes` in
+   45,256,504–45,485,880 (cv job 615 sample min and max plus one
+   36,864-byte step). Wired into `make test` (`go test -tags
+   sqlite_fts5 ./...`) and so into `make bullseye`. The darwin rusage
+   read needs a darwin build. The recovery half kills the process
+   mid-file, restarts, and asserts no duplicate rows and no committed
+   line missing. The loss window is the current commit: one file, plus
+   the segment and decision commits that follow it.
 
 2. **Statement journals.** Owner decision required. Cut the 38,211,360
    issued bytes that `temp_store = MEMORY` removed, without moving the

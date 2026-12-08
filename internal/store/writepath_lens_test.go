@@ -1,7 +1,7 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build writepathlens && darwin
+//go:build darwin
 
 package store
 
@@ -29,59 +29,92 @@ const (
 	lensToolPairs    = 20
 	lensToolBody     = 2048
 	lensRuns         = 3
+
+	// WAL counts are the write set from cv job 575 (interval did not
+	// fire): 37 commit frames, 742 frames. Exact in both directions.
+	//
+	// Issued bytes are the ten runs in cv job 615 (2026-12-08, load
+	// average 19.9–24.1 on 16 cores, interval held off). Sorted:
+	// 45,293,368 45,334,328 45,346,616 45,350,712 45,367,096
+	// 45,371,192 45,395,768 45,432,632 45,440,824 45,449,016.
+	// The margin is 36,864, the largest gap between adjacent samples
+	// (45,395,768 to 45,432,632), which is also the quiet three-run
+	// spread from job 575. The sample already includes this machine
+	// loaded, so the margin is one more step of a size already seen.
+	writePathIssuedSampleMin = 45_293_368
+	writePathIssuedSampleMax = 45_449_016
+	writePathIssuedMargin    = 36_864
+	writePathIssuedMin       = writePathIssuedSampleMin - writePathIssuedMargin
+	writePathIssuedMax       = writePathIssuedSampleMax + writePathIssuedMargin
+	writePathCommitExact     = 37
+	writePathFrameExact      = 742
+	writePathTextBytes       = 232_200
+	writePathSidecarBytes    = 81_920
+	writePathLines           = lensTextSessions*lensTextLines + lensToolSessions*lensToolPairs*2
 )
 
+// TestWritePathLens is the make test gate (🎯T289). One run of the
+// 480-line workload. WAL commit frames and WAL frames must equal the
+// recorded write set. Issued bytes must stay inside the loaded ten-run
+// sample plus one observed step. A miss above the ceiling is a
+// regression. A miss below the floor means the next edit lowers the
+// recorded sample on purpose.
 func TestWritePathLens(t *testing.T) {
-	outPath := os.Getenv("WRITEPATH_OUT")
-	if outPath == "" {
-		t.Fatal("WRITEPATH_OUT is required")
+	if writePathLines != 480 {
+		t.Fatalf("workload lines = %d, want 480", writePathLines)
+	}
+	if writePathIssuedMax != 45_485_880 || writePathIssuedMin != 45_256_504 {
+		t.Fatalf("bounds drifted: max %d min %d", writePathIssuedMax, writePathIssuedMin)
+	}
+	if writePathIssuedMargin != 36_864 {
+		t.Fatalf("issued-byte margin = %d, want 36864", writePathIssuedMargin)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		t.Fatal(err)
 	}
-	cal, err := calibrateLogicalWrites(t.TempDir())
+	run, err := measureWritePath(t, home, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	report := lensReport{
-		Unit:          "jsonl_line",
-		TextSessions:  lensTextSessions,
-		TextLines:     lensTextSessions * lensTextLines,
-		ToolSessions:  lensToolSessions,
-		ToolLines:     lensToolSessions * lensToolPairs * 2,
-		ToolBodyBytes: lensToolBody,
-		Synchronous:   "NORMAL",
-		LeftOut:       lensLeftOut,
-		Calibration:   cal,
+	got := run.Total.LogicalWrites
+	commits := run.Total.WALCommits
+	frames := run.Total.WALFrames
+	t.Logf("logical_writes=%d wal_commit_frames=%d wal_frames=%d text_bytes=%d tool_jsonl=%d sidecar=%d messages=%d",
+		got, commits, frames, run.TextJSONL, run.ToolJSONL, run.SidecarBytes, run.Messages)
+	for _, name := range []string{"open", "ingest_text", "ingest_tool", "compress", "close"} {
+		st := run.Stages[name]
+		t.Logf("stage %s logical=%d commits=%d frames=%d wal_bytes=%d",
+			name, st.LogicalWrites, st.WALCommits, st.WALFrames, st.WALBytes)
 	}
-	for i := 0; i < lensRuns; i++ {
-		run, err := measureWritePath(t, home, false, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		report.Runs = append(report.Runs, run)
-		t.Logf("run %d logical_writes=%d commits=%d wal_frames=%d",
-			i, run.Total.LogicalWrites, run.Total.Commits, run.Total.WALFrames)
+	// Tool JSONL embeds the sidecar's absolute path, so the lens record's
+	// 347,420 source-byte total moves with the temp directory. Text and
+	// sidecar sizes do not.
+	if run.TextJSONL != writePathTextBytes {
+		t.Fatalf("text jsonl bytes = %d, want %d", run.TextJSONL, writePathTextBytes)
 	}
-	attr, err := measureWritePath(t, home, true, false)
-	if err != nil {
-		t.Fatal(err)
+	if run.SidecarBytes != writePathSidecarBytes {
+		t.Fatalf("sidecar bytes = %d, want %d", run.SidecarBytes, writePathSidecarBytes)
 	}
-	report.Attribute = attr.Attribute
-	mem, err := measureWritePath(t, home, false, true)
-	if err != nil {
-		t.Fatal(err)
+	if run.Messages != writePathLines {
+		t.Fatalf("messages = %d, want %d", run.Messages, writePathLines)
 	}
-	report.TempMemory = &mem
-	buf, err := json.MarshalIndent(report, "", "  ")
-	if err != nil {
-		t.Fatal(err)
+	// WAL counts are exact and move when a line writes another page.
+	// Issued bytes move with load, so they are checked second.
+	if commits != writePathCommitExact {
+		t.Fatalf("WAL commit frames %d, want %d. The count is exact in both directions. Do not widen it.", commits, writePathCommitExact)
 	}
-	if err := os.WriteFile(outPath, buf, 0o644); err != nil {
-		t.Fatal(err)
+	if frames != writePathFrameExact {
+		t.Fatalf("WAL frames %d, want %d. The count is exact in both directions. Do not widen it.", frames, writePathFrameExact)
 	}
-	fmt.Printf("WRITEPATH_LENS_JSON\n%s\n", buf)
+	if got > writePathIssuedMax {
+		t.Fatalf("ri_logical_writes %d exceeds %d (loaded sample max %d plus the %d-byte step). Do not loosen this bound.",
+			got, writePathIssuedMax, writePathIssuedSampleMax, writePathIssuedMargin)
+	}
+	if got < writePathIssuedMin {
+		t.Fatalf("ri_logical_writes %d is below %d (loaded sample min %d minus the %d-byte step). The write path got cheaper. Lower the recorded sample in TestWritePathLens on purpose; do not widen this test to hide the drop.",
+			got, writePathIssuedMin, writePathIssuedSampleMin, writePathIssuedMargin)
+	}
 }
 
 const lensLeftOut = "daemon watch loop, hours materialiser, backup snapshots, compaction LLM, image description, docs/memory/skill ingest, and a populated multi-GB index (this is a fresh store; no trained compression dictionary below dictAutoTrainMinRow)"
@@ -168,8 +201,37 @@ type workloadFiles struct {
 	sideBytes  int64
 }
 
+// shippedCommitInterval tells measureWritePathAt to leave
+// ingestCommitInterval at the value the product ships.
+const shippedCommitInterval = time.Duration(-1)
+
 func measureWritePath(t *testing.T, realHome string, attribute, tempMemory bool) (lensRun, error) {
 	t.Helper()
+	return measureWritePathAt(t, realHome, time.Hour, attribute, tempMemory)
+}
+
+// measureWritePathAt runs the lens workload with ingestCommitInterval
+// set to interval for this process (restored on cleanup), or left as
+// shipped when interval is shippedCommitInterval.
+func measureWritePathAt(t *testing.T, realHome string, interval time.Duration, attribute, tempMemory bool) (lensRun, error) {
+	t.Helper()
+	// The production interval is 200ms. When one file's ingest takes
+	// longer, the interval commits mid-file and the same hot pages are
+	// written again, so WAL commit frames and WAL frames move with
+	// load. On 2026-12-08 at load average 30–41 (16 cores) ten runs
+	// with the interval left on spanned 37–41 commit frames and
+	// 742–903 WAL frames (cv job 613). The recorded write set is the
+	// regime the lens measured, where the interval does not fire: one
+	// ingest transaction per file, then the segment commit and, for
+	// text, the decision watermark. Hold the interval off for this
+	// process so the gate locks that write set. No store test uses
+	// t.Parallel, and this is restored before the test returns.
+	if interval != shippedCommitInterval {
+		savedInterval := ingestCommitInterval
+		ingestCommitInterval = interval
+		t.Cleanup(func() { ingestCommitInterval = savedInterval })
+	}
+
 	root := t.TempDir()
 	if err := os.Setenv("MNEMO_HOME", root); err != nil {
 		return lensRun{}, err
