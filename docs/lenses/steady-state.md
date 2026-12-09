@@ -3,19 +3,21 @@
 Date: 2026-12-09. Lens: `steady-state` version 1. Product kind: daemon
 (HTTP MCP server with background workers). The lens applies.
 
-Mode: analysis only. No product code changed. Bullseye was not written;
-the targets below are for the intake thread to file.
+Mode: analysis only. No product code changed. Intake checked the
+citations and the two CPU samplers, then filed the targets under Filed.
 
 The running daemon is the pinned binary
 `/Users/marcelo/.local/libexec/pinned/mnemo/bin/mnemo`, pid 8051,
 `mnemo --version` = 0.119.0, started Wed Dec 9 05:57:48 2026 local
 (AEDT, UTC+11). LaunchAgent `com.marcelocantos.mnemo` (`svc status
-mnemo`). This worktree is `v0.119.0-17-gabede06`. The tag `v0.119.0` is
-`e85dd260`. Commit `c2953e2` ("Cut steady-state daemon CPU across
-source_state, segmentation, poll, and rescan", 2026-12-04) is an
-ancestor of this worktree and is not an ancestor of `v0.119.0`. The
-numbers below are the installed binary. Source citations name HEAD
-unless they say the tag.
+mnemo`). Code citations are from `abede06`
+(`v0.119.0-17-gabede06`), the tree these numbers were read against.
+The record commit and the intake commit do not change that code. The
+tag `v0.119.0` is `e85dd260`. Commit `c2953e2` ("Cut steady-state
+daemon CPU across source_state, segmentation, poll, and rescan",
+2026-12-04) is an ancestor of this worktree and is not an ancestor of
+`v0.119.0`. The numbers below are the installed binary. Source
+citations name that tree unless they say the tag.
 
 The installed process was not stopped, restarted, or signalled.
 
@@ -116,6 +118,28 @@ versus 19 MB footprint, 22 idle wakeups per second versus 0. Projected
 10-minute CPU at the mean rate is 1.08 CPU-seconds. Ten minutes at the
 noisiest observed minute is 1.40 CPU-seconds.
 
+The 84× is the corpus this binary was given. Both runs used the same
+sampler, read back from the lens session that wrote them
+(`01a2599d`, the creates of `.lens/sample-installed.sh` and
+`.lens/sample-idle.sh`): 31 rows of `ps -o pid,etime,time,rss,vsz`,
+CPU as the delta of `ps` TIME, threads from `ps -M | wc -l`, fds from
+`lsof -nP -p | wc -l`, children from `pgrep -P`, and at samples 0, 15
+and 30 `footprint` plus `top -l 2 -s 30 -stats pid,idlew`. The sleep
+between samples is 60 s in both, and both spans include the two
+mid-window `top` delays. The spans are 1,904 s and 1,890 s. The
+windows overlap from 07:15:31Z to 07:39:21Z, which is the period in
+which the installed run's first `top` printed load average 51.83,
+57.08, 62.24. The empty-home process was on that machine then and
+still accumulated 3.40 CPU-seconds.
+
+The empty home also turned off backup, auto-upgrade, the upgrade
+check, pricing, image description, image embeddings and cost
+reconciliation. Those switches sit beside the empty database as
+input. The timers that home left on — the config stat, the lease, diag,
+the tool-output query, the poll — are inside the 6.5 CPU-seconds/hour.
+The installed side is the 53.9 GiB store, 139,511 `ingest_state` rows,
+529 repos, 9 FSEvents roots, hours materialising, and mirror `gh`.
+
 Side effect of `--home`: the process created
 `/Users/marcelo/.mnemo/crash/crash-20261209-181531-1843.log` (0 bytes).
 Crash logs do not follow the home flag. This pass removed that empty
@@ -185,16 +209,16 @@ Intervals below are HEAD unless marked as the tag. The share of the
 | `safetyPoll` | 5 s ([store.go](../../internal/store/store.go) line 5266) | Under `s.mu`, copies the `.jsonl` and Cursor `store.db` subset of `s.offsets` into a new map (lines 5286–5296), then stats at most 500 paths. Uses `cachedLiveSessions` (line 7213); does not run `lsof` | `ingest_state` has 139,511 rows (`sqlite3` `mode=ro`, `COUNT(*)`). The jsonl subset size was not counted. HEAD caches the sorted ring ([poll.go](../../internal/store/fswatch/poll.go) lines 144–154). `v0.119.0` has no `ringMapLen` |
 | Hours | 1 min ([registry.go](../../internal/registry/registry.go) line 1102) | A pass with nothing new is two indexed probes and one read-only open of T3's store ([hours.go](../../internal/store/hours.go) lines 250–253). During the sample it was materialising. Cost not timed | Running |
 | Config watch | 2 s ([main.go](../../main.go) line 1993) | Stat of the config file. Documented | Running. Present in the empty home, inside the 0.0018 cores |
-| Lease heartbeat | 500 ms ([lease.go](../../internal/upgrade/lease.go) lines 20–21). Reacquire loop 1 s while held ([main.go](../../main.go) line 1012) | Lock file | Held on both processes. Empty-home idle wakeups were 0, so these are not the source of the live 22/s |
+| Lease heartbeat | 500 ms ([lease.go](../../internal/upgrade/lease.go) line 21). The 1 s loop at [main.go](../../main.go) line 1012 retries acquire only while the lease is not held | Lock file under the process home ([lease.go](../../internal/upgrade/lease.go) line 84). `--home` gives the empty process its own file | Held on both processes, each on its own home. Empty-home idle wakeups were 0, so the 500 ms heartbeat is inside that floor |
 | Connection sweeper | 1 min, stale 10 min (registry.go lines 896–902) | `daemon_connections` | Default on. Cost not timed |
-| Diag scheduler | fast 3 min, full 1 h ([scheduler.go](../../internal/diag/scheduler.go) line 17) | Health SQL | Empty home logged `ingest.roots` and, from 18:27, `ingest.backfill` failed, because the empty root never completes a backfill. That cost is inside the 0.0018 cores |
-| Tool-output retry | 1 min ([tooloutputs.go](../../internal/store/tooloutputs.go) line 315) | An FTS candidate query even when idle | No "tool output backfill complete" lines in the current daemon log. Share of the 0.151 cores not measured. The empty home includes the query |
+| Diag scheduler | fast 3 min, full 1 h ([scheduler.go](../../internal/diag/scheduler.go) lines 17–18) | Health SQL | Empty home logged `ingest.roots` and, from 18:27, `ingest.backfill` failed, because the empty root never completes a backfill. That cost is inside the 0.0018 cores |
+| Tool-output retry | 1 min ([tooloutputs.go](../../internal/store/tooloutputs.go) line 315). Each tick runs `toolOutputCandidatesSQL` (lines 324–334) even when the batch is empty | An FTS candidate query even when idle | No "tool output backfill complete" lines in the current daemon log. That line is logged only when a pass stored rows (lines 367–371), so a quiet tick is silent. Share of the 0.151 cores not measured. The empty home includes the query |
 | WAL maintenance | 5 min | SQLite checkpoint | Running |
 | `PRAGMA optimize` | 6 h (registry.go line 790) | SQLite | Not in the 32-minute window |
 | Compress backfill poll | 2 min | Packer backlog | Live config `compression.auto_backfill` false |
 | Auto-apply | 1 min ([main.go](../../main.go) line 1739) | Upgrade state | Armed on the live daemon (`auto-upgrade: armed`). Default is off. Empty home set `enabled` false |
-| Upgrade detector | 1 h tick, minimum 6 h between checks (line 1715) | `gh` | Empty home set `disable_upgrade_check` |
-| Menu-bar shim | 30 s `pgrep -x Mnemo` ([threads_shim.go](../../threads_shim.go) lines 18 and 60) | Process table | `Mnemo.app` is not installed. The supervisor finds nothing |
+| Upgrade detector | 1 h tick ([main.go](../../main.go) line 1715). The 6 h minimum between checks is `MinInterval` at line 1042 | `gh` | Empty home set `disable_upgrade_check` |
+| Menu-bar shim | 30 s ticker ([threads_shim.go](../../threads_shim.go) lines 18 and 60). `pgrep -x Mnemo` is line 124, and only after an app path resolves | Process table | `Mnemo.app` is not installed. `run` returns at line 53 and the ticker never starts |
 | Edge route | 500 ms (main.go line 618) | Edge mode only | This process is the main daemon |
 | Compactor, reviewer, streaming segmenter | — | — | Not started. Log: compaction disabled. Config: `streaming_segmentation.enabled` false |
 | Backup worker | poll 1 min, then sleeps until the nightly window | Backup destination | Live `backup.dir` is the Storage volume. Empty home disabled backup |
@@ -245,7 +269,7 @@ Ranked by what was measured. No per-timer CPU percentage is claimed.
 
 ## Targets to file
 
-Ratchet first. The others depend on it. Not filed.
+Ratchet first. The others depend on it. The ids are under Filed.
 
 1. **Ratchet. Mechanical.** A darwin soak starts the built binary with
    a temporary home, no clients, summariser off, upgrade check off,
@@ -254,14 +278,18 @@ Ratchet first. The others depend on it. Not filed.
    three numbers are this pass's empty-home run: the noisiest minute
    was 0.14 CPU-seconds, ten of those minutes is 1.40, every wakeup
    sample was 0, and the footprint peak was 21 MB. One run, so
-   run-to-run spread is unmeasured. A later run above 1.40 widens the
-   lock; that overshoot is not a regression until a second run exists.
-   Wire it into `make test` (`go test -tags sqlite_fts5 ./...`,
-   [Makefile](../../Makefile) lines 56–57), which `make bullseye` runs
-   (lines 18–33), the same way `TestWritePathLens` is wired. The cost
-   is about 10 minutes on every darwin gate run. The 4-hour slope stays
-   a detached cv job, not `make test`. The live 0.151 cores are not
-   the idle baseline: they depend on this machine's corpus.
+   run-to-run spread is unmeasured. That one run sat inside the loaded
+   overlap above, so the ceiling is one loaded run, not a ten-run band.
+   A later run above 1.40 widens the lock; that overshoot is not a
+   regression until a second run exists. Wire it into `make test`
+   (`go test -tags sqlite_fts5 ./...`, [Makefile](../../Makefile) lines
+   56–57), which `make bullseye` runs (lines 18–33), the same way
+   `TestWritePathLens` is wired. `go test`'s default timeout is 10
+   minutes per package, and package main already has other tests, so
+   the soak needs a timeout longer than the 10 minutes it measures.
+   The cost is about 10 minutes on every darwin gate run. The 4-hour
+   slope stays a detached cv job, not `make test`. The live 0.151
+   cores are the corpus, measured with the same sampler.
 
 2. **Installed daemon includes `c2953e2`. Owner decision (release).**
    Desired state: the daemon that is running reconciles `source_state`
@@ -285,10 +313,12 @@ Ratchet first. The others depend on it. Not filed.
    process life longer than a day climbs no faster than 4.7 MB/h, the
    steepest long life in the Loadmon series above, or the cause of
    that climb is named. The fit's residual was not computed, so 4.7 is
-   the point estimate. Measurement is a detached cv job of at least 4
-   hours against a copy of the store, not `make test` and not the
-   empty home. A copy was not taken in this pass. Depends on the
-   ratchet for the idle floor; the slope itself is this separate job.
+   the point estimate. Measurement is one detached cv job of the master
+   build, at least 4 hours, on a copy of the data, beside the installed
+   daemon (another port, the live store left untouched). Not `make
+   test` and not the empty home. A copy was not taken in this pass.
+   Depends on the ratchet for the idle floor; the slope itself is this
+   separate job.
 
 ## Unmeasured
 
@@ -318,4 +348,11 @@ a plateau, is not the finding; the 7-day climb is.
 
 ## Filed
 
-Not filed. Record only.
+Filed targets: 🎯T294, 🎯T295, 🎯T296, 🎯T297.
+
+Filed from this record on 2026-12-09. The ratchet is first. Every other target depends on it. 🎯T189 stays the open request that source_state stop statting every remaining transcript; 🎯T295 does not re-implement c2953e2.
+
+- 🎯T294 mechanical ratchet. Empty-home 10-minute soak in make test. One loaded run, not a ten-run band.
+- 🎯T295 owner. The running daemon includes c2953e2. Ships through /release; this filing does not release. Depends on 🎯T294 for the before/after number. Linked to 🎯T189.
+- 🎯T296 mechanical. A safetyPoll tick does not allocate the per-5 s path map. Depends on 🎯T294. The 500-path stat budget stays.
+- 🎯T297 design. The unexplained +4.7 MB/h footprint slope. Description states "Owner decision required (design)". Measurement is one detached cv job of the master build, on a copy of the data, beside the installed daemon. Depends on 🎯T294.
