@@ -130,6 +130,11 @@ type Store struct {
 
 	mu      sync.Mutex
 	offsets map[string]int64 // file path → last read offset
+	// pollOffsets is the transcript subset of offsets, reused across
+	// safetyPoll ticks so a tick does not allocate a map the size of
+	// the corpus (🎯T296). Written under mu. The poll reads it only
+	// after mu is released, and only until the next tick.
+	pollOffsets map[string]int64
 	// gens is the identity the offset was taken from (prefix hash and,
 	// while this process is up, inode). Guarded by mu.
 	gens map[string]ingestGen
@@ -5274,6 +5279,48 @@ func (s *Store) queueIngestRetry(path string) {
 	s.pendingIngestRetries[path] = struct{}{}
 }
 
+// safetyPollPath reports whether safetyPoll rotates through path.
+// Docs, plans and skills stay out of the ring so they do not spend
+// the stat budget.
+func safetyPollPath(p string) bool {
+	return strings.HasSuffix(p, ".jsonl") || isCursorStore(p)
+}
+
+// snapshotPollOffsets refreshes s.pollOffsets to the transcript subset
+// of s.offsets and returns it. The map is allocated once and then
+// updated in place (🎯T296). Caller holds s.mu. Steady state, when the
+// key set has not changed, is one walk; a removed path takes a second
+// walk to drop the stale key. The caller must not write the map again
+// until the poll that reads it has returned.
+func (s *Store) snapshotPollOffsets() map[string]int64 {
+	if s.pollOffsets == nil {
+		n := 0
+		for p := range s.offsets {
+			if safetyPollPath(p) {
+				n++
+			}
+		}
+		s.pollOffsets = make(map[string]int64, n)
+	}
+	dst := s.pollOffsets
+	n := 0
+	for p, off := range s.offsets {
+		if !safetyPollPath(p) {
+			continue
+		}
+		dst[p] = off
+		n++
+	}
+	if len(dst) != n {
+		for p := range dst {
+			if _, ok := s.offsets[p]; !ok || !safetyPollPath(p) {
+				delete(dst, p)
+			}
+		}
+	}
+	return dst
+}
+
 // safetyPoll runs one bounded poll cycle using the shipped PollTracker and
 // invokes onNeed for queued retries, JSONL files that grew past their
 // cursor, and Cursor stores whose database or WAL changed.
@@ -5284,16 +5331,9 @@ func (s *Store) safetyPoll(poller *fswatch.PollTracker, onNeed func(path string)
 		return
 	}
 	s.mu.Lock()
-	offsets := make(map[string]int64, len(s.offsets))
-	for p, off := range s.offsets {
-		// safetyPoll's NeedsIngest only inspects .jsonl transcripts and
-		// Cursor store.db files; skip docs/plans/skills/etc. so they never
-		// inflate the rotation ring or consume poll stat budget.
-		if !strings.HasSuffix(p, ".jsonl") && !isCursorStore(p) {
-			continue
-		}
-		offsets[p] = off
-	}
+	// Snapshot under the lock, then stat outside it. The snapshot is
+	// the reused map, not a per-tick copy (🎯T296).
+	offsets := s.snapshotPollOffsets()
 	// Failed files may have no cursor at all, or a new generation
 	// shorter than their cursor. Give them a bounded retry without
 	// relying on size growth or another filesystem event.
