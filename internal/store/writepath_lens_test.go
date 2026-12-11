@@ -33,41 +33,43 @@ const (
 	// WAL counts are the write set from cv job 575 (interval did not
 	// fire): 37 commit frames, 742 frames. Exact in both directions.
 	//
-	// Issued bytes are the ten runs in cv job 615 (2026-12-08, load
-	// average 19.9–24.1 on 16 cores, interval held off). Sorted:
-	// 45,293,368 45,334,328 45,346,616 45,350,712 45,367,096
-	// 45,371,192 45,395,768 45,432,632 45,440,824 45,449,016.
-	// The margin is 36,864, the largest gap between adjacent samples
-	// (45,395,768 to 45,432,632), which is also the quiet three-run
-	// spread from job 575. The sample already includes this machine
-	// loaded, so the margin is one more step of a size already seen.
-	writePathIssuedSampleMin = 45_293_368
-	writePathIssuedSampleMax = 45_449_016
-	writePathIssuedMargin    = 36_864
-	writePathIssuedMin       = writePathIssuedSampleMin - writePathIssuedMargin
-	writePathIssuedMax       = writePathIssuedSampleMax + writePathIssuedMargin
-	writePathCommitExact     = 37
-	writePathFrameExact      = 742
-	writePathTextBytes       = 232_200
-	writePathSidecarBytes    = 81_920
-	writePathLines           = lensTextSessions*lensTextLines + lensToolSessions*lensToolPairs*2
+	// The byte gate is the sum of successful pwrite and write calls
+	// SQLite makes through its unix VFS syscall table. On this workload
+	// write() is 0 and pwrite is the WAL frames, the close checkpoint,
+	// and the statement journals. ri_logical_writes is not that number:
+	// it also counts kernel writeback of the mmap'd WAL index and of
+	// the directory updates for statement journals, which are created
+	// and deleted per statement. That writeback moves with memory
+	// pressure. cv job 615 set a band of 45,256,504–45,485,880 from ten
+	// runs of ri_logical_writes; cv job 895 (a full make test) failed
+	// it at 45,539,128 with the WAL counts still exact. On 2026-12-12
+	// twenty runs of this test, ten of them at load average 51–63,
+	// kept the pwrite total at 43,907,764 while ri_logical_writes
+	// spanned 45,285,176–45,510,456 (one of those quiet runs was
+	// 45,510,456, already over the old ceiling). The same total then
+	// held for twenty full make test runs with the test cache disabled
+	// (GOFLAGS=-count=1), each paired with another of those runs, cv
+	// jobs 2237–2256. The pwrite total is exact in both directions. A
+	// cheaper write path lowers it on purpose; do not widen it.
+	writePathSQLiteIssued = 43_907_764
+	writePathCommitExact  = 37
+	writePathFrameExact   = 742
+	writePathTextBytes    = 232_200
+	writePathSidecarBytes = 81_920
+	writePathLines        = lensTextSessions*lensTextLines + lensToolSessions*lensToolPairs*2
 )
 
-// TestWritePathLens is the make test gate (🎯T289). One run of the
-// 480-line workload. WAL commit frames and WAL frames must equal the
-// recorded write set. Issued bytes must stay inside the loaded ten-run
-// sample plus one observed step. A miss above the ceiling is a
-// regression. A miss below the floor means the next edit lowers the
-// recorded sample on purpose.
+// TestWritePathLens is the make test gate (🎯T289, 🎯T298). One run of
+// the 480-line workload. WAL commit frames and WAL frames must equal
+// the recorded write set. The bytes SQLite issues through pwrite/write
+// must equal the recorded total. ri_logical_writes is logged and not
+// gated: it counts kernel writeback that moves with load (see the
+// constants above). A miss above the recorded total is a regression.
+// A miss below it means the next edit lowers the recorded total on
+// purpose.
 func TestWritePathLens(t *testing.T) {
 	if writePathLines != 480 {
 		t.Fatalf("workload lines = %d, want 480", writePathLines)
-	}
-	if writePathIssuedMax != 45_485_880 || writePathIssuedMin != 45_256_504 {
-		t.Fatalf("bounds drifted: max %d min %d", writePathIssuedMax, writePathIssuedMin)
-	}
-	if writePathIssuedMargin != 36_864 {
-		t.Fatalf("issued-byte margin = %d, want 36864", writePathIssuedMargin)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -78,14 +80,19 @@ func TestWritePathLens(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := run.Total.LogicalWrites
+	// write() is part of the same syscall table. It is 0 on the recorded
+	// runs; folding it in means a build that switches the unix VFS off
+	// pwrite still fails closed instead of reporting a silent zero.
+	issued := run.Total.SQLitePwrite + run.Total.SQLiteWrite
+	wrote := run.Total.SQLiteWrite
 	commits := run.Total.WALCommits
 	frames := run.Total.WALFrames
-	t.Logf("logical_writes=%d wal_commit_frames=%d wal_frames=%d text_bytes=%d tool_jsonl=%d sidecar=%d messages=%d",
-		got, commits, frames, run.TextJSONL, run.ToolJSONL, run.SidecarBytes, run.Messages)
+	t.Logf("logical_writes=%d sqlite_issued=%d sqlite_pwrite=%d sqlite_write=%d wal_commit_frames=%d wal_frames=%d text_bytes=%d tool_jsonl=%d sidecar=%d messages=%d",
+		got, issued, run.Total.SQLitePwrite, wrote, commits, frames, run.TextJSONL, run.ToolJSONL, run.SidecarBytes, run.Messages)
 	for _, name := range []string{"open", "ingest_text", "ingest_tool", "compress", "close"} {
 		st := run.Stages[name]
-		t.Logf("stage %s logical=%d commits=%d frames=%d wal_bytes=%d",
-			name, st.LogicalWrites, st.WALCommits, st.WALFrames, st.WALBytes)
+		t.Logf("stage %s logical=%d pwrite=%d write=%d commits=%d frames=%d wal_bytes=%d",
+			name, st.LogicalWrites, st.SQLitePwrite, st.SQLiteWrite, st.WALCommits, st.WALFrames, st.WALBytes)
 	}
 	// Tool JSONL embeds the sidecar's absolute path, so the lens record's
 	// 347,420 source-byte total moves with the temp directory. Text and
@@ -100,20 +107,17 @@ func TestWritePathLens(t *testing.T) {
 		t.Fatalf("messages = %d, want %d", run.Messages, writePathLines)
 	}
 	// WAL counts are exact and move when a line writes another page.
-	// Issued bytes move with load, so they are checked second.
+	// ri_logical_writes is the load-sensitive counter; it is logged
+	// above and deliberately not compared to a band (🎯T298).
 	if commits != writePathCommitExact {
 		t.Fatalf("WAL commit frames %d, want %d. The count is exact in both directions. Do not widen it.", commits, writePathCommitExact)
 	}
 	if frames != writePathFrameExact {
 		t.Fatalf("WAL frames %d, want %d. The count is exact in both directions. Do not widen it.", frames, writePathFrameExact)
 	}
-	if got > writePathIssuedMax {
-		t.Fatalf("ri_logical_writes %d exceeds %d (loaded sample max %d plus the %d-byte step). Do not loosen this bound.",
-			got, writePathIssuedMax, writePathIssuedSampleMax, writePathIssuedMargin)
-	}
-	if got < writePathIssuedMin {
-		t.Fatalf("ri_logical_writes %d is below %d (loaded sample min %d minus the %d-byte step). The write path got cheaper. Lower the recorded sample in TestWritePathLens on purpose; do not widen this test to hide the drop.",
-			got, writePathIssuedMin, writePathIssuedSampleMin, writePathIssuedMargin)
+	if issued != writePathSQLiteIssued {
+		t.Fatalf("sqlite issued bytes %d, want %d. The count is the bytes SQLite passed to pwrite and write, exact in both directions. Do not widen it. ri_logical_writes was %d and is not the gate.",
+			issued, writePathSQLiteIssued, got)
 	}
 }
 
@@ -161,6 +165,8 @@ type lensRun struct {
 
 type lensStep struct {
 	LogicalWrites uint64 `json:"logical_writes"`
+	SQLitePwrite  uint64 `json:"sqlite_pwrite"`
+	SQLiteWrite   uint64 `json:"sqlite_write"`
 	DiskioWritten uint64 `json:"diskio_byteswritten"`
 	Commits       int64  `json:"commits"`
 	WALFrames     int64  `json:"wal_frames"`
@@ -231,6 +237,9 @@ func measureWritePathAt(t *testing.T, realHome string, interval time.Duration, a
 		ingestCommitInterval = interval
 		t.Cleanup(func() { ingestCommitInterval = savedInterval })
 	}
+	if err := installSQLiteIssuedCounter(); err != nil {
+		return lensRun{}, err
+	}
 
 	root := t.TempDir()
 	if err := os.Setenv("MNEMO_HOME", root); err != nil {
@@ -260,11 +269,14 @@ func measureWritePathAt(t *testing.T, realHome string, interval time.Duration, a
 			return lensMark{}, err
 		}
 		w := watch.Snapshot()
+		issued := readSQLiteIssued()
 		return lensMark{
 			c: c, w: w,
-			db:  lensFileSize(dbPath),
-			wal: lensFileSize(dbPath + "-wal"),
-			shm: lensFileSize(dbPath + "-shm"),
+			pwrite: issued.Pwrite,
+			write:  issued.Write,
+			db:     lensFileSize(dbPath),
+			wal:    lensFileSize(dbPath + "-wal"),
+			shm:    lensFileSize(dbPath + "-shm"),
 		}, nil
 	}
 	m0, err := mark()
@@ -475,17 +487,21 @@ func lensFiles(root string) ([]lensFile, error) {
 }
 
 type lensMark struct {
-	c   diskCounters
-	w   walSnap
-	db  int64
-	wal int64
-	shm int64
+	c      diskCounters
+	w      walSnap
+	pwrite uint64
+	write  uint64
+	db     int64
+	wal    int64
+	shm    int64
 }
 
 func stepDelta(a, b lensMark) lensStep {
 	commits := b.w.Commits - a.w.Commits
 	return lensStep{
 		LogicalWrites: subU(b.c.LogicalWrites, a.c.LogicalWrites),
+		SQLitePwrite:  subU(b.pwrite, a.pwrite),
+		SQLiteWrite:   subU(b.write, a.write),
 		DiskioWritten: subU(b.c.DiskioWritten, a.c.DiskioWritten),
 		Commits:       commits,
 		WALFrames:     b.w.Frames - a.w.Frames,
