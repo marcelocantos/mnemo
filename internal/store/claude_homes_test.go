@@ -27,7 +27,7 @@ func TestResolvedClaudeHomes(t *testing.T) {
 	want := []string{
 		filepath.Join(home, ".claude"),
 		filepath.Join(home, ".claude_canticode"),
-		"/opt/claude-alt",
+		filepath.Clean("/opt/claude-alt"),
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("ResolvedClaudeHomes = %v, want %v", got, want)
