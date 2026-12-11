@@ -11,6 +11,11 @@ SHELL := /bin/bash
 export GOWORK := off
 
 BUILD_TAGS := sqlite_fts5
+# 🎯T294: TestSteadyStateSoak measures 10 minutes, then samples idle
+# wakeups with top -l 2 -s 30, inside package main which already has
+# other tests. go test's default 10m package timeout would kill that
+# package before the soak can report.
+TEST_TIMEOUT := 25m
 # 🎯T73 Tier 3 also requires the `scale` tag so the snapshot-gated
 # tests (`//go:build scale`) compile and run.
 SCALE_TAGS := sqlite_fts5 scale
@@ -22,7 +27,7 @@ bullseye:
 	@go build -tags "$(BUILD_TAGS)" -o bin/mnemo . && echo "✓ build"
 	@set -o pipefail; \
 	  log=$$(mktemp -t mnemo-bullseye-tests.XXXXXX); \
-	  go test -tags "$(BUILD_TAGS)" ./... >$$log 2>&1; \
+	  go test -tags "$(BUILD_TAGS)" -timeout $(TEST_TIMEOUT) ./... >$$log 2>&1; \
 	  status=$$?; \
 	  tail -20 $$log; \
 	  if [ $$status -ne 0 ]; then \
@@ -54,7 +59,7 @@ build:
 # Tier 3 scale tests are deliberately excluded so the default gate
 # stays fast and never reaches at the user's real data.
 test:
-	go test -tags "$(BUILD_TAGS)" ./...
+	go test -tags "$(BUILD_TAGS)" -timeout $(TEST_TIMEOUT) ./...
 
 # 🎯T73: `make test-scale` runs Tier 1 + Tier 2 + Tier 3. Tier 3
 # tests skip with a clear message when MNEMO_TEST_SNAPSHOT is unset
@@ -65,7 +70,7 @@ test-scale:
 	  echo "MNEMO_TEST_SNAPSHOT is not set — Tier 3 tests will SKIP."; \
 	  echo "Run \`make snapshot\` first and export the resulting path."; \
 	fi
-	go test -tags "$(SCALE_TAGS)" ./...
+	go test -tags "$(SCALE_TAGS)" -timeout $(TEST_TIMEOUT) ./...
 
 # Daemon-subprocess e2e suite (internal/e2e), gated behind MNEMO_E2E=1
 # so `go test ./...` stays fast. The harness builds its own mnemo
