@@ -641,6 +641,13 @@ func checkConfiguration() checkResult {
 	for _, p := range roots {
 		r.add(pathStatus(p))
 	}
+	if len(cfg.ClaudeHomes) > 0 {
+		home, _ := store.EffectiveHome()
+		r.add("claude_homes (resolved):")
+		for _, p := range cfg.ResolvedClaudeHomes(home) {
+			r.add(pathStatus(p))
+		}
+	}
 	if len(cfg.ExtraProjectDirs) > 0 {
 		r.add("extra_project_dirs:")
 		for _, p := range cfg.ExtraProjectDirs {

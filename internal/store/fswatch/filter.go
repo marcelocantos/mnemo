@@ -61,10 +61,9 @@ func Interest(path string, mode WatchMode) bool {
 		if hasPathComponent(clean, "memory") {
 			return true
 		}
-		// Skills: ~/.claude/skills/*.md
-		if strings.Contains(clean, string(filepath.Separator)+".claude"+string(filepath.Separator)+"skills"+string(filepath.Separator)) ||
-			strings.Contains(clean, "/.claude/skills/") ||
-			strings.Contains(clean, `\.claude\skills\`) {
+		// Skills live under <claude-home>/skills/**/*.md (default ~/.claude
+		// and any configured additional Claude homes such as ~/.claude_canticode).
+		if hasPathComponent(clean, "skills") {
 			return true
 		}
 		switch base {

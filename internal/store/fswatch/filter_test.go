@@ -11,6 +11,7 @@ func TestInterestTranscriptAllowDeny(t *testing.T) {
 		want bool
 	}{
 		{"/Users/x/.claude/projects/foo/abc-session.jsonl", true},
+		{"/Users/x/.claude_canticode/projects/foo/abc-session.jsonl", true},
 		{"/Users/x/.codex/sessions/2026/08/01/rollout-2026-08-01T12-00-00-uuid.jsonl", true},
 		{"/Users/x/.grok/sessions/proj/sid/updates.jsonl", true},
 		{"/Users/x/.grok/sessions/proj/sid/events.jsonl", false},
@@ -20,7 +21,9 @@ func TestInterestTranscriptAllowDeny(t *testing.T) {
 		{"/Users/x/.cursor/acp-sessions/deadbeef-0000-0000-0000-000000000001/store.db", false},
 		{"/Users/x/.cursor/chats/abc123/deadbeef-0000-0000-0000-000000000001/store.db-wal", true},
 		{"/Users/x/.claude/projects/foo/memory/MEMORY.md", true},
+		{"/Users/x/.claude_canticode/projects/foo/memory/MEMORY.md", true},
 		{"/Users/x/.claude/skills/commit/SKILL.md", true},
+		{"/Users/x/.claude_canticode/skills/synced/bucket/foo/SKILL.md", true},
 		{"/repo/CLAUDE.md", true},
 		{"/repo/docs/audit-log.md", true},
 		{"/repo/docs/targets.md", true},

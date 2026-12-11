@@ -36,6 +36,15 @@ type Config struct {
 	// skipped at ingest/watch time rather than failing.
 	ExtraProjectDirs []string `json:"extra_project_dirs,omitempty"`
 
+	// ClaudeHomes lists additional Claude Code configuration home
+	// directories (e.g. ~/.claude_canticode for a second login via
+	// CLAUDE_CONFIG_DIR) beyond the default ~/.claude home. Each home
+	// contributes its own projects, skills, global CLAUDE.md,
+	// file-history, and per-project memory, and stamps its home path and
+	// account email on indexed sessions. Entries support ~ for the
+	// user's home. Distinct from extra_project_dirs.
+	ClaudeHomes []string `json:"claude_homes,omitempty"`
+
 	// TranscriptExclusions are ordered gitignore-style globs matched against
 	// transcript paths or session cwds. They do not exclude document artifacts.
 	TranscriptExclusions []string `json:"transcript_exclusions,omitempty"`

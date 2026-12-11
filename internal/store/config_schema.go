@@ -73,6 +73,11 @@ var configDocs = map[string]configFieldDoc{
 		detail:    "Used for cross-platform transcript ingest, e.g. a Windows VM's projects over SMB.",
 		hotReload: true,
 	},
+	"claude_homes": {
+		summary:   "Additional Claude Code home directories for separate logins (beyond ~/.claude).",
+		detail:    "Each home contributes projects, skills, global CLAUDE.md, file-history, and project memory, and stamps claude_home and account_email on sessions. Supports ~.",
+		hotReload: true,
+	},
 	"synthesis_roots": {
 		summary:   "Filesystem roots walked for synthesis documents.",
 		hotReload: true,

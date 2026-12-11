@@ -12,9 +12,18 @@ import (
 const claudeFileHistoryRoot = ".claude/file-history"
 
 // EnrichFileHistory fills empty Write bodies from Claude file-history sidecars
-// when enabled (🎯T150.3 / E12). Off by default.
+// under <home>/.claude/file-history when enabled (🎯T150.3 / E12). Off by default.
 func EnrichFileHistory(home string, ops []Op, enabled bool) []string {
 	if !enabled || home == "" {
+		return nil
+	}
+	return EnrichFileHistoryHomes([]string{filepath.Join(home, ".claude")}, ops, enabled)
+}
+
+// EnrichFileHistoryHomes fills empty Write bodies from Claude file-history
+// sidecars across all configured Claude config homes (<claudeHome>/file-history).
+func EnrichFileHistoryHomes(claudeHomes []string, ops []Op, enabled bool) []string {
+	if !enabled || len(claudeHomes) == 0 {
 		return nil
 	}
 	var warns []string
@@ -31,7 +40,7 @@ func EnrichFileHistory(home string, ops []Op, enabled bool) []string {
 			warns = append(warns, ReasonFileHistoryMiss+": "+op.Path)
 			continue
 		}
-		body, ok := lookupFileHistory(home, op.SessionID, base)
+		body, ok := lookupFileHistoryInHomes(claudeHomes, op.SessionID, base)
 		if !ok {
 			warns = append(warns, ReasonFileHistoryMiss+": "+op.Path)
 			continue
@@ -42,7 +51,39 @@ func EnrichFileHistory(home string, ops []Op, enabled bool) []string {
 }
 
 func lookupFileHistory(home, sessionID, basename string) ([]byte, bool) {
-	root := filepath.Join(home, claudeFileHistoryRoot, sessionID)
+	if home == "" {
+		return nil, false
+	}
+	return lookupFileHistoryInClaudeHome(filepath.Join(home, ".claude"), sessionID, basename)
+}
+
+func lookupFileHistoryInHomes(claudeHomes []string, sessionID, basename string) ([]byte, bool) {
+	if sessionID == "" || basename == "" {
+		return nil, false
+	}
+	seen := make(map[string]bool, len(claudeHomes))
+	for _, ch := range claudeHomes {
+		ch = strings.TrimSpace(ch)
+		if ch == "" {
+			continue
+		}
+		ch = filepath.Clean(ch)
+		if seen[ch] {
+			continue
+		}
+		seen[ch] = true
+		if body, ok := lookupFileHistoryInClaudeHome(ch, sessionID, basename); ok {
+			return body, true
+		}
+	}
+	return nil, false
+}
+
+func lookupFileHistoryInClaudeHome(claudeHome, sessionID, basename string) ([]byte, bool) {
+	if claudeHome == "" || sessionID == "" || basename == "" {
+		return nil, false
+	}
+	root := filepath.Join(claudeHome, "file-history", sessionID)
 	var found []byte
 	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {

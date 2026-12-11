@@ -43,8 +43,9 @@ type SeedConfig struct {
 	UseFileHist    *bool
 	UseReadResults *bool
 
-	ClaudeHome string
-	GrokHome   string // empty → GROK_HOME or ~/.grok
+	ClaudeHome  string
+	ClaudeHomes []string // Claude config homes (e.g. ~/.claude, ~/.claude_canticode) for <home>/file-history
+	GrokHome    string   // empty → GROK_HOME or ~/.grok
 }
 
 func (c SeedConfig) enabled(p *bool) bool {

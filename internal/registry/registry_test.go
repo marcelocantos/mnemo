@@ -27,6 +27,7 @@ import (
 func TestReloadReportClassifiesFields(t *testing.T) {
 	old := store.Config{
 		WorkspaceRoots:   []string{"/old/ws"},
+		ClaudeHomes:      []string{"~/.claude_old"},
 		ExtraProjectDirs: []string{"/old/proj"},
 		SynthesisRoots:   []string{"/old/syn"},
 		VaultPath:        "/old/vault",
@@ -36,6 +37,7 @@ func TestReloadReportClassifiesFields(t *testing.T) {
 
 	newCfg := store.Config{
 		WorkspaceRoots:   []string{"/new/ws"},
+		ClaudeHomes:      []string{"~/.claude_canticode"},
 		ExtraProjectDirs: []string{"/old/proj"}, // unchanged
 		SynthesisRoots:   []string{"/new/syn"},
 		VaultPath:        "/new/vault",
@@ -44,7 +46,7 @@ func TestReloadReportClassifiesFields(t *testing.T) {
 
 	sort.Strings(report.Changed)
 	sort.Strings(report.Adopted)
-	wantChanged := []string{"synthesis_roots", "vault_path", "workspace_roots"}
+	wantChanged := []string{"claude_homes", "synthesis_roots", "vault_path", "workspace_roots"}
 	if !reflect.DeepEqual(report.Changed, wantChanged) {
 		t.Errorf("Changed: got %v want %v", report.Changed, wantChanged)
 	}
@@ -395,5 +397,77 @@ func TestReloadSerialisesConcurrentSwaps(t *testing.T) {
 	}
 	if !matched {
 		t.Errorf("final vault path %q must be one of the concurrent reload inputs %v", finalPath, dirs)
+	}
+}
+
+func TestReloadAdoptsClaudeHomes(t *testing.T) {
+	userHome := t.TempDir()
+	defaultHome := filepath.Join(userHome, ".claude")
+	bizHome := filepath.Join(userHome, ".claude_canticode")
+	if err := os.MkdirAll(filepath.Join(defaultHome, "projects"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(bizHome, "projects", "-work-canticode"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bizHome, ".claude.json"),
+		[]byte(`{"oauthAccount":{"emailAddress":"marcelo@canticode.com"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-existing transcript in the newly added Claude home.
+	line1 := `{"type":"user","timestamp":"2026-12-11T10:00:00Z","cwd":"/work/canticode/app","gitBranch":"main","message":{"content":"Canticode reload test"}}` + "\n"
+	line2 := `{"type":"assistant","timestamp":"2026-12-11T10:00:05Z","message":{"content":"Indexed on reload."}}` + "\n"
+	if err := os.WriteFile(filepath.Join(bizHome, "projects", "-work-canticode", "reload-biz-1.jsonl"), []byte(line1+line2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := storetest.NewStore(t, filepath.Join(defaultHome, "projects"))
+	s.SetClaudeHomes([]string{defaultHome})
+
+	r := NewRegistry(context.Background(), store.Config{}, "")
+	defer r.Close()
+	e := &userEntry{
+		store:      s,
+		homeDir:    userHome,
+		projectDir: filepath.Join(defaultHome, "projects"),
+		bgStarted:  true,
+	}
+	r.mu.Lock()
+	r.stores["u"] = e
+	r.mu.Unlock()
+	r.startWatchWorker("u", e)
+
+	report := r.Reload(store.Config{ClaudeHomes: []string{"~/.claude_canticode"}})
+	if !reflect.DeepEqual(report.Changed, []string{"claude_homes"}) {
+		t.Fatalf("Changed = %v, want [claude_homes]", report.Changed)
+	}
+	if !reflect.DeepEqual(report.Adopted, []string{"claude_homes"}) {
+		t.Fatalf("Adopted = %v, want [claude_homes]", report.Adopted)
+	}
+
+	// Reload launches a catch-up ingest and restarts Watch; wait for the session.
+	deadline := time.Now().Add(5 * time.Second)
+	var found *store.SessionInfo
+	for time.Now().Before(deadline) {
+		sessions, err := s.ListSessions("all", 1, 20, "", "", "")
+		if err == nil {
+			for i := range sessions {
+				if sessions[i].SessionID == "reload-biz-1" {
+					found = &sessions[i]
+					break
+				}
+			}
+		}
+		if found != nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if found == nil {
+		t.Fatal("reloaded claude_homes session was not ingested")
+	}
+	if found.ClaudeHome != bizHome || found.AccountEmail != "marcelo@canticode.com" {
+		t.Errorf("reloaded session provenance = (%q, %q), want (%q, marcelo@canticode.com)",
+			found.ClaudeHome, found.AccountEmail, bizHome)
 	}
 }

@@ -186,6 +186,17 @@ type Store struct {
 	// SMB mount. Mutated only via SetExtraProjectDirs.
 	extraProjectDirs []string
 
+	// claudeHomes are the configured Claude Code home directories
+	// (default ~/.claude plus any additional homes from Config.ClaudeHomes
+	// such as ~/.claude_canticode). Each home contributes projects, skills,
+	// global CLAUDE.md, file-history, and per-project memory, and stamps
+	// claude_home / account_email on sessions. Mutated only via SetClaudeHomes.
+	claudeHomes []string
+
+	// claudeEmailCache caches account emails parsed from each Claude home's
+	// .claude.json keyed by profile path, mtime, and size. Guarded by rootsMu.
+	claudeEmailCache map[string]cachedClaudeEmail
+
 	// synthesisRoots are filesystem roots walked by IngestSynthesis to
 	// index taxonomy-tagged synthesis docs (🎯T34). Unlike
 	// workspaceRoots, entries here do not require a .git marker — suits
@@ -583,14 +594,35 @@ func (s *Store) transcriptRoots() []string {
 }
 
 // projectDirs returns the full list of project directories to scan:
-// the primary projectDir followed by any extras configured via
-// SetExtraProjectDirs. The returned slice is a defensive copy.
+// every local Claude home's projects/ directory (starting with the primary
+// projectDir) followed by any extras configured via SetExtraProjectDirs.
+// The returned slice is a defensive copy, deduplicated in order.
 func (s *Store) projectDirs() []string {
+	claudeDirs := s.claudeProjectDirs()
 	s.rootsMu.RLock()
-	defer s.rootsMu.RUnlock()
-	dirs := make([]string, 0, 1+len(s.extraProjectDirs))
-	dirs = append(dirs, s.projectDir)
-	dirs = append(dirs, s.extraProjectDirs...)
+	extras := append([]string(nil), s.extraProjectDirs...)
+	s.rootsMu.RUnlock()
+
+	dirs := make([]string, 0, len(claudeDirs)+len(extras))
+	seen := make(map[string]bool, len(claudeDirs)+len(extras))
+	for _, d := range claudeDirs {
+		if d == "" || seen[d] {
+			continue
+		}
+		seen[d] = true
+		dirs = append(dirs, d)
+	}
+	for _, d := range extras {
+		if d == "" {
+			continue
+		}
+		c := filepath.Clean(d)
+		if seen[c] {
+			continue
+		}
+		seen[c] = true
+		dirs = append(dirs, c)
+	}
 	return dirs
 }
 
@@ -812,6 +844,8 @@ type SessionInfo struct {
 	GitBranch       string `json:"git_branch,omitempty"`
 	WorkType        string `json:"work_type,omitempty"`
 	Topic           string `json:"topic,omitempty"`
+	ClaudeHome      string `json:"claude_home,omitempty"`
+	AccountEmail    string `json:"account_email,omitempty"`
 	TotalMsgs       int    `json:"total_msgs"`
 	SubstantiveMsgs int    `json:"substantive_msgs"`
 	FirstMsg        string `json:"first_msg"`
@@ -2022,27 +2056,28 @@ type MemoryInfo struct {
 	UpdatedAt   string `json:"updated_at"`
 }
 
-// IngestMemories scans all memory directories under projectDir and ingests them.
+// IngestMemories scans all memory directories under every configured Claude
+// home's projects/ directory and ingests them.
 func (s *Store) IngestMemories() error {
-
-	memDirs, err := filepath.Glob(filepath.Join(s.projectDir, "*/memory"))
-	if err != nil {
-		return err
-	}
-
 	count := 0
-	for _, dir := range memDirs {
-		files, err := filepath.Glob(filepath.Join(dir, "*.md"))
+	for _, pdir := range s.claudeProjectDirs() {
+		memDirs, err := filepath.Glob(filepath.Join(pdir, "*/memory"))
 		if err != nil {
 			continue
 		}
-		project := filepath.Base(filepath.Dir(dir))
-		for _, f := range files {
-			if err := s.ingestMemoryFileImpl(f, project); err != nil {
-				slog.Error("ingest memory failed", "file", f, "err", err)
+		for _, dir := range memDirs {
+			files, err := filepath.Glob(filepath.Join(dir, "*.md"))
+			if err != nil {
 				continue
 			}
-			count++
+			project := filepath.Base(filepath.Dir(dir))
+			for _, f := range files {
+				if err := s.ingestMemoryFileImpl(f, project); err != nil {
+					slog.Error("ingest memory failed", "file", f, "err", err)
+					continue
+				}
+				count++
+			}
 		}
 	}
 	slog.Info("ingested memories", "count", count)
@@ -2259,34 +2294,35 @@ type SkillInfo struct {
 	UpdatedAt   string `json:"updated_at"`
 }
 
-// skillsDir returns the path to ~/.claude/skills/.
-func skillsDir() (string, error) {
-	home, err := EffectiveHome()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, ".claude", "skills"), nil
-}
-
-// IngestSkills scans ~/.claude/skills/*.md and ingests them.
+// IngestSkills scans skills directories across all configured Claude homes
+// (top-level *.md and nested <skill>/SKILL.md, skipping hidden directories
+// such as .trash) and ingests them.
 func (s *Store) IngestSkills() error {
-	dir, err := skillsDir()
-	if err != nil {
-		return err
-	}
-
-	files, err := filepath.Glob(filepath.Join(dir, "*.md"))
-	if err != nil {
-		return err
-	}
-
 	count := 0
-	for _, f := range files {
-		if err := s.ingestSkillFile(f); err != nil {
-			slog.Error("ingest skill failed", "file", f, "err", err)
+	for _, dir := range s.skillsDirs() {
+		if _, err := os.Stat(dir); err != nil {
 			continue
 		}
-		count++
+		_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				if path != dir && strings.HasPrefix(d.Name(), ".") {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(strings.ToLower(d.Name()), ".md") {
+				return nil
+			}
+			if err := s.ingestSkillFile(path); err != nil {
+				slog.Error("ingest skill failed", "file", path, "err", err)
+				return nil
+			}
+			count++
+			return nil
+		})
 	}
 	slog.Info("ingested skills", "count", count)
 	return nil
@@ -2306,10 +2342,16 @@ func (s *Store) ingestSkillFile(path string) error {
 	content := string(data)
 	name, description, _, body := parseMemoryFrontmatter(content)
 
-	// If no frontmatter, derive name from filename and use first non-blank line as description.
+	// If no frontmatter, derive name from filename (or parent dir for SKILL.md)
+	// and use first non-blank line as description.
 	if name == "" {
 		base := filepath.Base(path)
-		stem := strings.TrimSuffix(base, ".md")
+		var stem string
+		if strings.EqualFold(base, "SKILL.md") {
+			stem = filepath.Base(filepath.Dir(path))
+		} else {
+			stem = strings.TrimSuffix(base, filepath.Ext(base))
+		}
 		name = strings.NewReplacer("-", " ", "_", " ").Replace(stem)
 	}
 	if description == "" {
@@ -2410,22 +2452,37 @@ func (s *Store) IngestClaudeConfigs() error {
 		indexed++
 	}
 
-	// Also check ~/.claude/CLAUDE.md and ~/CLAUDE.md.
-	if homeDir, err := EffectiveHome(); err == nil {
-		for _, extra := range []struct{ path, repo string }{
-			{filepath.Join(homeDir, ".claude", "CLAUDE.md"), "global"},
-			{filepath.Join(homeDir, "CLAUDE.md"), "home"},
-		} {
-			if _, err := os.Stat(extra.path); err != nil {
-				continue
-			}
-			onDisk++
-			if err := s.ingestClaudeConfigFile(extra.path, extra.repo); err != nil && !os.IsNotExist(err) {
-				slog.Error("ingest claude config failed", "file", extra.path, "err", err)
-				continue
-			}
-			indexed++
+	// Also check global CLAUDE.md in every configured Claude home plus ~/CLAUDE.md.
+	var defaultClaudeHome string
+	var extras []struct{ path, repo string }
+	seenExtra := map[string]bool{}
+	addExtra := func(path, repo string) {
+		c := filepath.Clean(path)
+		if seenExtra[c] {
+			return
 		}
+		seenExtra[c] = true
+		extras = append(extras, struct{ path, repo string }{c, repo})
+	}
+	if homeDir, err := EffectiveHome(); err == nil && homeDir != "" {
+		defaultClaudeHome = filepath.Join(homeDir, ".claude")
+	}
+	for _, ch := range s.claudeHomesList() {
+		addExtra(filepath.Join(ch, "CLAUDE.md"), claudeConfigRepoLabel(ch, defaultClaudeHome))
+	}
+	if homeDir, err := EffectiveHome(); err == nil && homeDir != "" {
+		addExtra(filepath.Join(homeDir, "CLAUDE.md"), "home")
+	}
+	for _, extra := range extras {
+		if _, err := os.Stat(extra.path); err != nil {
+			continue
+		}
+		onDisk++
+		if err := s.ingestClaudeConfigFile(extra.path, extra.repo); err != nil && !os.IsNotExist(err) {
+			slog.Error("ingest claude config failed", "file", extra.path, "err", err)
+			continue
+		}
+		indexed++
 	}
 
 	s.recordBackfillStatus("claude_configs", indexed, onDisk)
@@ -4835,7 +4892,11 @@ func (s *Store) writeParsedFile(ws *writerState, pf parsedFile) error {
 	}
 
 	// Upsert session metadata.
-	if pf.cwd != "" || pf.branch != "" || pf.topic != "" || compactorInternal == 1 || pf.source != "" {
+	var claudeHome, accountEmail string
+	if pf.source == "" || pf.source == "claude" {
+		claudeHome, accountEmail = s.claudeHomeForTranscript(pf.path)
+	}
+	if pf.cwd != "" || pf.branch != "" || pf.topic != "" || compactorInternal == 1 || pf.source != "" || claudeHome != "" || accountEmail != "" {
 		repo := extractRepo(pf.cwd)
 		// Grok may set project to org/repo from git remotes when cwd is opaque.
 		if repo == "" && pf.project != "" && pf.project != "subagents" &&
@@ -4847,8 +4908,8 @@ func (s *Store) writeParsedFile(ws *writerState, pf parsedFile) error {
 		if source == "" {
 			source = "claude"
 		}
-		ws.tx.Exec(`INSERT INTO session_meta (session_id, repo, cwd, git_branch, work_type, topic, compactor_internal, source)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ws.tx.Exec(`INSERT INTO session_meta (session_id, repo, cwd, git_branch, work_type, topic, compactor_internal, source, claude_home, account_email)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(session_id) DO UPDATE SET
 				repo = CASE WHEN excluded.repo != '' THEN excluded.repo ELSE session_meta.repo END,
 				cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE session_meta.cwd END,
@@ -4856,8 +4917,10 @@ func (s *Store) writeParsedFile(ws *writerState, pf parsedFile) error {
 				work_type = CASE WHEN excluded.work_type != '' THEN excluded.work_type ELSE session_meta.work_type END,
 				topic = CASE WHEN excluded.topic != '' AND session_meta.topic = '' THEN excluded.topic ELSE session_meta.topic END,
 				compactor_internal = MAX(session_meta.compactor_internal, excluded.compactor_internal),
-				source = CASE WHEN excluded.source != '' THEN excluded.source ELSE session_meta.source END`,
-			pf.sessionID, repo, pf.cwd, pf.branch, workType, pf.topic, compactorInternal, source)
+				source = CASE WHEN excluded.source != '' THEN excluded.source ELSE session_meta.source END,
+				claude_home = CASE WHEN excluded.claude_home != '' AND session_meta.claude_home = '' THEN excluded.claude_home ELSE session_meta.claude_home END,
+				account_email = CASE WHEN excluded.account_email != '' AND session_meta.account_email = '' THEN excluded.account_email ELSE session_meta.account_email END`,
+			pf.sessionID, repo, pf.cwd, pf.branch, workType, pf.topic, compactorInternal, source, claudeHome, accountEmail)
 
 		// Parent/fork and subagent edges (Grok 🎯T111, Codex 🎯T112).
 		if pf.parentSessionID != "" && pf.sessionID != "" {
@@ -5067,8 +5130,13 @@ func (s *Store) Watch(ctx context.Context) error {
 	roots = append(roots, s.ompDirs()...)
 	transcriptRoots := append([]string(nil), roots...)
 	s.adoptSiblingCursors(transcriptRoots)
-	if sdir, err := skillsDir(); err == nil {
-		roots = append(roots, sdir)
+	skillsDirs := s.skillsDirs()
+	var activeSkillsDirs []string
+	for _, sdir := range skillsDirs {
+		if _, err := os.Stat(sdir); err == nil {
+			roots = append(roots, sdir)
+			activeSkillsDirs = append(activeSkillsDirs, sdir)
+		}
 	}
 
 	// Repo map is for event dispatch (which repo a CLAUDE.md belongs to).
@@ -5128,7 +5196,8 @@ func (s *Store) Watch(ctx context.Context) error {
 	// poll key it by: symlinks resolved (FSEvents reports /private/var for
 	// /var), then the resolved transcript root replaced by its configured
 	// spelling (ingest-invariants-2026-11-22 D3).
-	canonPath := watchPathKey(transcriptRoots)
+	canonRoots := append(append([]string(nil), transcriptRoots...), activeSkillsDirs...)
+	canonPath := watchPathKey(canonRoots)
 
 	handlePath := func(name string, writeOrCreate bool, removeOrRename bool) {
 		if store := strings.TrimSuffix(name, "-wal"); store != name && isCursorStore(store) {
@@ -5142,7 +5211,7 @@ func (s *Store) Watch(ctx context.Context) error {
 				s.ingestJSONLPath(name)
 			})
 		}
-		if strings.HasSuffix(name, ".md") && strings.Contains(name, "/memory/") {
+		if strings.HasSuffix(name, ".md") && strings.Contains(filepath.ToSlash(name), "/memory/") {
 			if writeOrCreate {
 				poller.NoteEvent(name, time.Now())
 				db.enqueue(name, func() {
@@ -5202,7 +5271,7 @@ func (s *Store) Watch(ctx context.Context) error {
 					}
 				}
 			}
-			if strings.HasSuffix(name, ".md") && strings.Contains(name, "/.claude/skills/") {
+			if strings.HasSuffix(strings.ToLower(name), ".md") && isUnderAnyDir(name, skillsDirs) {
 				db.enqueue(name, func() {
 					if err := s.ingestSkillFile(name); err != nil {
 						slog.Error("ingest skill failed", "file", name, "err", err)
@@ -5210,7 +5279,7 @@ func (s *Store) Watch(ctx context.Context) error {
 				})
 			}
 		}
-		if removeOrRename && strings.HasSuffix(name, ".md") && strings.Contains(name, "/.claude/skills/") {
+		if removeOrRename && strings.HasSuffix(strings.ToLower(name), ".md") && isUnderAnyDir(name, skillsDirs) {
 			s.deleteSkillFile(name)
 		}
 	}
@@ -5759,8 +5828,15 @@ func (s *Store) ListSessions(sessionType string, minMessages int, limit int, pro
 
 	args = append(args, limit)
 
-	q := `SELECT session_id, project, session_type, repo, git_branch, work_type, topic,
-			total_msgs, substantive_msgs, first_msg, last_msg
+	withAccount := s.Have(CapSchemaCurrent)
+	cols := `session_id, project, session_type, repo, git_branch, work_type, topic,
+			total_msgs, substantive_msgs, first_msg, last_msg`
+	if withAccount {
+		cols = `session_id, project, session_type, repo, git_branch, work_type, topic,
+			claude_home, account_email,
+			total_msgs, substantive_msgs, first_msg, last_msg`
+	}
+	q := `SELECT ` + cols + `
 		FROM sessions
 		WHERE ` + strings.Join(where, " AND ") + `
 		ORDER BY last_msg DESC
@@ -5775,9 +5851,18 @@ func (s *Store) ListSessions(sessionType string, minMessages int, limit int, pro
 	var results []SessionInfo
 	for rows.Next() {
 		var si SessionInfo
-		if err := rows.Scan(&si.SessionID, &si.Project, &si.SessionType,
-			&si.Repo, &si.GitBranch, &si.WorkType, &si.Topic,
-			&si.TotalMsgs, &si.SubstantiveMsgs, &si.FirstMsg, &si.LastMsg); err != nil {
+		var scanErr error
+		if withAccount {
+			scanErr = rows.Scan(&si.SessionID, &si.Project, &si.SessionType,
+				&si.Repo, &si.GitBranch, &si.WorkType, &si.Topic,
+				&si.ClaudeHome, &si.AccountEmail,
+				&si.TotalMsgs, &si.SubstantiveMsgs, &si.FirstMsg, &si.LastMsg)
+		} else {
+			scanErr = rows.Scan(&si.SessionID, &si.Project, &si.SessionType,
+				&si.Repo, &si.GitBranch, &si.WorkType, &si.Topic,
+				&si.TotalMsgs, &si.SubstantiveMsgs, &si.FirstMsg, &si.LastMsg)
+		}
+		if scanErr != nil {
 			continue
 		}
 		results = append(results, si)
@@ -7240,9 +7325,18 @@ func (s *Store) LiveSessions() map[string]int {
 	if time.Since(s.liveCacheTime) < liveSessionsTTL {
 		return s.liveCache
 	}
-	home, _ := EffectiveHome()
-	projectsDir := filepath.Join(home, ".claude", "projects")
-	result := parseLsofOutput(runLsof(projectsDir))
+	dirs := s.claudeProjectDirs()
+	if len(dirs) == 0 {
+		if home, err := EffectiveHome(); err == nil {
+			dirs = []string{filepath.Join(home, ".claude", "projects")}
+		}
+	}
+	result := make(map[string]int)
+	for _, dir := range dirs {
+		for sid, pid := range parseLsofOutput(runLsof(dir)) {
+			result[sid] = pid
+		}
+	}
 	s.liveCache = result
 	s.liveCacheTime = time.Now()
 	return result
@@ -8051,7 +8145,8 @@ func (s *Store) ingestClaudeOnce(path, statusClass string) error {
 	}
 
 	// Upsert session metadata.
-	if metaCwd != "" || metaBranch != "" || metaTopic != "" || metaCompactorInternal == 1 {
+	claudeHome, accountEmail := s.claudeHomeForTranscript(path)
+	if metaCwd != "" || metaBranch != "" || metaTopic != "" || metaCompactorInternal == 1 || claudeHome != "" || accountEmail != "" {
 		repo := extractRepo(metaCwd)
 		workType := classifyWorkType(metaBranch)
 		// source is stated explicitly rather than left to the schema
@@ -8060,16 +8155,18 @@ func (s *Store) ingestClaudeOnce(path, statusClass string) error {
 		// foreign sessions came to be tagged claude and stayed that way —
 		// ingest is offset-based, so nothing ever re-reads a consumed file
 		// to correct it.
-		ws.tx.Exec(`INSERT INTO session_meta (session_id, repo, cwd, git_branch, work_type, topic, compactor_internal, source)
-			VALUES (?, ?, ?, ?, ?, ?, ?, 'claude')
+		ws.tx.Exec(`INSERT INTO session_meta (session_id, repo, cwd, git_branch, work_type, topic, compactor_internal, source, claude_home, account_email)
+			VALUES (?, ?, ?, ?, ?, ?, ?, 'claude', ?, ?)
 			ON CONFLICT(session_id) DO UPDATE SET
 				repo = CASE WHEN excluded.repo != '' THEN excluded.repo ELSE session_meta.repo END,
 				cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE session_meta.cwd END,
 				git_branch = CASE WHEN excluded.git_branch != '' THEN excluded.git_branch ELSE session_meta.git_branch END,
 				work_type = CASE WHEN excluded.work_type != '' THEN excluded.work_type ELSE session_meta.work_type END,
 				topic = CASE WHEN excluded.topic != '' AND session_meta.topic = '' THEN excluded.topic ELSE session_meta.topic END,
-				compactor_internal = MAX(session_meta.compactor_internal, excluded.compactor_internal)`,
-			sessionID, repo, metaCwd, metaBranch, workType, metaTopic, metaCompactorInternal)
+				compactor_internal = MAX(session_meta.compactor_internal, excluded.compactor_internal),
+				claude_home = CASE WHEN excluded.claude_home != '' AND session_meta.claude_home = '' THEN excluded.claude_home ELSE session_meta.claude_home END,
+				account_email = CASE WHEN excluded.account_email != '' AND session_meta.account_email = '' THEN excluded.account_email ELSE session_meta.account_email END`,
+			sessionID, repo, metaCwd, metaBranch, workType, metaTopic, metaCompactorInternal, claudeHome, accountEmail)
 	}
 
 	// After the metadata upsert: its INSERT defaults source_status to live.
@@ -8294,27 +8391,51 @@ func cwdToTranscripts(cwd string) []WhatsupTranscript {
 	if err != nil {
 		return nil
 	}
+	return cwdToTranscriptsInDirs(cwd, []string{filepath.Join(home, ".claude", "projects")})
+}
+
+func (s *Store) cwdToTranscripts(cwd string) []WhatsupTranscript {
+	dirs := s.claudeProjectDirs()
+	if home, err := EffectiveHome(); err == nil && home != "" {
+		def := filepath.Clean(filepath.Join(home, ".claude", "projects"))
+		found := false
+		for _, d := range dirs {
+			if filepath.Clean(d) == def {
+				found = true
+				break
+			}
+		}
+		if !found {
+			dirs = append(dirs, def)
+		}
+	}
+	return cwdToTranscriptsInDirs(cwd, dirs)
+}
+
+func cwdToTranscriptsInDirs(cwd string, projectDirs []string) []WhatsupTranscript {
 	// Encode cwd: replace all '/' with '-'.
 	encoded := strings.ReplaceAll(cwd, "/", "-")
-	dir := filepath.Join(home, ".claude", "projects", encoded)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil
-	}
 	var out []WhatsupTranscript
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
-			continue
-		}
-		info, err := e.Info()
+	for _, projectsDir := range projectDirs {
+		dir := filepath.Join(projectsDir, encoded)
+		entries, err := os.ReadDir(dir)
 		if err != nil {
 			continue
 		}
-		out = append(out, WhatsupTranscript{
-			Path:  filepath.Join(dir, e.Name()),
-			MTime: info.ModTime(),
-			Size:  info.Size(),
-		})
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+				continue
+			}
+			info, err := e.Info()
+			if err != nil {
+				continue
+			}
+			out = append(out, WhatsupTranscript{
+				Path:  filepath.Join(dir, e.Name()),
+				MTime: info.ModTime(),
+				Size:  info.Size(),
+			})
+		}
 	}
 	// Sort newest-mtime first.
 	sort.Slice(out, func(i, j int) bool {
@@ -8338,7 +8459,7 @@ func (s *Store) Whatsup(postmortem bool) (*WhatsupResult, error) {
 
 	if len(sessions) == 0 {
 		if postmortem {
-			result.Postmortem = collectPostmortem(postmortemWindow)
+			result.Postmortem = collectPostmortemInDirs(s.claudeProjectDirs(), postmortemWindow)
 		}
 		return result, nil
 	}
@@ -8391,7 +8512,7 @@ func (s *Store) Whatsup(postmortem bool) (*WhatsupResult, error) {
 		cwd := pidCwd[pid]
 		var transcripts []WhatsupTranscript
 		if cwd != "" {
-			transcripts = cwdToTranscripts(cwd)
+			transcripts = s.cwdToTranscripts(cwd)
 		}
 		result.Sessions = append(result.Sessions, WhatsupSession{
 			SessionID:   sid,
@@ -8430,36 +8551,41 @@ func collectPostmortem(window time.Duration) []WhatsupPostmortemEntry {
 	if err != nil {
 		return nil
 	}
-	projectsDir := filepath.Join(home, ".claude", "projects")
-	dirEntries, err := os.ReadDir(projectsDir)
-	if err != nil {
-		return nil
-	}
+	return collectPostmortemInDirs([]string{filepath.Join(home, ".claude", "projects")}, window)
+}
+
+func collectPostmortemInDirs(projectDirs []string, window time.Duration) []WhatsupPostmortemEntry {
 	cutoff := time.Now().Add(-window)
 	// Map encoded-cwd → candidates.
 	byDir := make(map[string][]WhatsupTranscript)
-	for _, de := range dirEntries {
-		if !de.IsDir() {
-			continue
-		}
-		subdir := filepath.Join(projectsDir, de.Name())
-		files, err := os.ReadDir(subdir)
+	for _, projectsDir := range projectDirs {
+		dirEntries, err := os.ReadDir(projectsDir)
 		if err != nil {
 			continue
 		}
-		for _, fe := range files {
-			if fe.IsDir() || !strings.HasSuffix(fe.Name(), ".jsonl") {
+		for _, de := range dirEntries {
+			if !de.IsDir() {
 				continue
 			}
-			info, err := fe.Info()
-			if err != nil || info.ModTime().Before(cutoff) {
+			subdir := filepath.Join(projectsDir, de.Name())
+			files, err := os.ReadDir(subdir)
+			if err != nil {
 				continue
 			}
-			byDir[de.Name()] = append(byDir[de.Name()], WhatsupTranscript{
-				Path:  filepath.Join(subdir, fe.Name()),
-				MTime: info.ModTime(),
-				Size:  info.Size(),
-			})
+			for _, fe := range files {
+				if fe.IsDir() || !strings.HasSuffix(fe.Name(), ".jsonl") {
+					continue
+				}
+				info, err := fe.Info()
+				if err != nil || info.ModTime().Before(cutoff) {
+					continue
+				}
+				byDir[de.Name()] = append(byDir[de.Name()], WhatsupTranscript{
+					Path:  filepath.Join(subdir, fe.Name()),
+					MTime: info.ModTime(),
+					Size:  info.Size(),
+				})
+			}
 		}
 	}
 	var out []WhatsupPostmortemEntry

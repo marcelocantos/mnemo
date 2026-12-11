@@ -901,6 +901,9 @@ func runServe(ctx context.Context, addr string, implicitDefault bool, federatedA
 		slog.Warn("config load failed, using defaults", "err", cfgErr)
 	}
 	slog.Info("workspace roots configured", "roots", cfg.ResolvedWorkspaceRoots())
+	if len(cfg.ClaudeHomes) > 0 {
+		slog.Info("claude homes configured", "homes", cfg.ClaudeHomes)
+	}
 	if len(cfg.ExtraProjectDirs) > 0 {
 		slog.Info("extra project dirs configured", "dirs", cfg.ExtraProjectDirs)
 	}

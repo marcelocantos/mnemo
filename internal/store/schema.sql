@@ -728,7 +728,13 @@ CREATE TABLE session_meta (
 			-- 'codex' for ~/.codex/sessions, 'grok' for ~/.grok/sessions,
 			-- 'cursor' for ~/.cursor/projects agent-transcripts (🎯T149).
 			-- Additive, defaulted.
-			source TEXT NOT NULL DEFAULT 'claude'
+			source TEXT NOT NULL DEFAULT 'claude',
+			-- Multi-home Claude Code provenance: the Claude config home
+			-- (e.g. /Users/me/.claude or /Users/me/.claude_canticode) and
+			-- the account email exposed by that home's .claude.json when
+			-- available. Empty for non-Claude sources and extra_project_dirs.
+			claude_home TEXT NOT NULL DEFAULT '',
+			account_email TEXT NOT NULL DEFAULT ''
 		);
 
 CREATE TABLE session_nonces (
@@ -2238,6 +2244,8 @@ CREATE VIEW sessions AS
 			COALESCE(sm.git_branch, '') AS git_branch,
 			COALESCE(sm.work_type, '') AS work_type,
 			COALESCE(sm.topic, '') AS topic,
+			COALESCE(sm.claude_home, '') AS claude_home,
+			COALESCE(sm.account_email, '') AS account_email,
 			ss.total_msgs,
 			ss.substantive_msgs,
 			ss.first_msg,

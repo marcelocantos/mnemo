@@ -97,21 +97,35 @@ func (s *Store) RepairSessionSources() (retagged, removed int, err error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	type fix struct{ source, sessionID, stem string }
+	type fix struct {
+		source, sessionID, stem  string
+		claudeHome, accountEmail string
+	}
 	var fixes []fix
 	for rows.Next() {
 		var path string
 		if rows.Scan(&path) != nil {
 			continue
 		}
-		source, sessionID, ok := sourceFromPath(path)
+		claudeHome, accountEmail := s.claudeHomeForTranscript(path)
+		var source, sessionID string
+		var ok bool
+		if claudeHome != "" && strings.HasSuffix(path, ".jsonl") {
+			source = "claude"
+			sessionID = strings.TrimSuffix(filepath.Base(path), ".jsonl")
+			ok = sessionID != ""
+		} else {
+			source, sessionID, ok = sourceFromPath(path)
+		}
 		if !ok || sessionID == "" {
 			continue
 		}
 		fixes = append(fixes, fix{
-			source:    source,
-			sessionID: sessionID,
-			stem:      strings.TrimSuffix(filepath.Base(path), ".jsonl"),
+			source:       source,
+			sessionID:    sessionID,
+			stem:         strings.TrimSuffix(filepath.Base(path), ".jsonl"),
+			claudeHome:   claudeHome,
+			accountEmail: accountEmail,
 		})
 	}
 	rows.Close()
@@ -119,6 +133,7 @@ func (s *Store) RepairSessionSources() (retagged, removed int, err error) {
 		return 0, 0, err
 	}
 
+	canStampAccount := s.Have(CapSchemaCurrent)
 	for _, f := range fixes {
 		res, err := s.writeDB.Exec(
 			`UPDATE session_meta SET source = ? WHERE session_id = ? AND source != ?`,
@@ -128,6 +143,21 @@ func (s *Store) RepairSessionSources() (retagged, removed int, err error) {
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
 			retagged += int(n)
+		}
+		if canStampAccount && f.claudeHome != "" {
+			res, err := s.writeDB.Exec(`
+				UPDATE session_meta
+				SET claude_home = CASE WHEN claude_home = '' THEN ? ELSE claude_home END,
+				    account_email = CASE WHEN account_email = '' AND ? != '' THEN ? ELSE account_email END
+				WHERE session_id = ?
+				  AND (claude_home = '' OR (account_email = '' AND ? != ''))`,
+				f.claudeHome, f.accountEmail, f.accountEmail, f.sessionID, f.accountEmail)
+			if err != nil {
+				return retagged, removed, err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				retagged += int(n)
+			}
 		}
 
 		// The phantom: a row keyed by the filename stem when the real

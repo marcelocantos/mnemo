@@ -82,11 +82,22 @@ func ResolveSeeds(db *sql.DB, ops []Op, cfg SeedConfig) ([]Seed, []string) {
 		}
 		if cfg.enabled(cfg.UseFileHist) {
 			sid := sessionForPath(ops, path)
+			var claudeHomes []string
+			if db != nil && sid != "" {
+				var sessionClaudeHome string
+				if err := db.QueryRow(`SELECT COALESCE(claude_home, '') FROM session_meta WHERE session_id = ?`, sid).Scan(&sessionClaudeHome); err == nil && sessionClaudeHome != "" {
+					claudeHomes = append(claudeHomes, sessionClaudeHome)
+				}
+			}
+			claudeHomes = append(claudeHomes, cfg.ClaudeHomes...)
 			home := cfg.ClaudeHome
 			if home == "" {
 				home = ClaudeHome()
 			}
-			if body, ok := lookupFileHistory(home, sid, filepath.Base(path)); ok {
+			if home != "" {
+				claudeHomes = append(claudeHomes, filepath.Join(home, ".claude"))
+			}
+			if body, ok := lookupFileHistoryInHomes(claudeHomes, sid, filepath.Base(path)); ok {
 				try(path, &Seed{Body: body, Source: SeedClaudeHistory, Captured: t0, Detail: sid}, "")
 				continue
 			}

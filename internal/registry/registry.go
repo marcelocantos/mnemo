@@ -129,6 +129,9 @@ type userEntry struct {
 	vaultWorkers      sync.WaitGroup     // tracks only vault goroutines, so reload can wait for them
 	reconcilerCancel  context.CancelFunc // cancels the reconciler sub-context; nil when disabled
 	reconcilerWorkers sync.WaitGroup     // tracks reconciler goroutine for hot-reload
+	watchMu           sync.Mutex         // guards watchCancel
+	watchCancel       context.CancelFunc // cancels the realtime watcher; nil when not running
+	watchWorkers      sync.WaitGroup     // tracks watcher goroutine for hot-reload
 	homeDir           string             // remembered for Reload's ~/ expansion
 	bgStarted         bool               // true after startWorkers launched singleton bg work
 	projectDir        string             // transcript root for deferred startWorkers
@@ -419,6 +422,7 @@ func (r *Registry) openUserStore(username string, cfg store.Config) (*userEntry,
 		return nil, fmt.Errorf("open store for %q: %w", username, err)
 	}
 	s.SetWorkspaceRoots(cfg.ResolvedWorkspaceRoots())
+	s.SetClaudeHomes(cfg.ResolvedClaudeHomes(home))
 	s.SetExtraProjectDirs(cfg.ExtraProjectDirs)
 	s.SetCodexRoots(store.CodexRootsFor(home))           // 🎯T99: index ~/.codex rollouts
 	s.SetGrokRoots(store.GrokRootsFor(home))             // 🎯T110: index ~/.grok sessions
@@ -644,14 +648,7 @@ func (r *Registry) startWorkers(username, projectDir string, e *userEntry) {
 
 	// Realtime transcript watcher. Start this before the cold catch-up
 	// backlog so new appends are indexed with stack-like priority.
-	e.workers.Add(1)
-	go func() {
-		defer e.workers.Done()
-		// Watch itself waits out a schema upgrade before it ingests.
-		if err := e.store.Watch(r.baseCtx); err != nil {
-			logger.Error("watcher failed", "err", err)
-		}
-	}()
+	r.startWatchWorker(username, e)
 
 	// Ingest + image workers + repo-level ingest streams.
 	e.workers.Add(1)
@@ -922,6 +919,38 @@ func (r *Registry) startConnectionSweeper(e *userEntry, logger *slog.Logger) {
 			}
 		}
 	}()
+}
+
+// startWatchWorker launches the per-user realtime watcher with a
+// cancellable sub-context so Reload can restart it when claude_homes
+// changes.
+func (r *Registry) startWatchWorker(username string, e *userEntry) {
+	ctx, cancel := context.WithCancel(r.baseCtx)
+	e.watchMu.Lock()
+	e.watchCancel = cancel
+	e.watchMu.Unlock()
+	e.watchWorkers.Add(1)
+	logger := slog.Default().With("user", username)
+	go func() {
+		defer e.watchWorkers.Done()
+		// Watch itself waits out a schema upgrade before it ingests.
+		if err := e.store.Watch(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			logger.Error("watcher failed", "err", err)
+		}
+	}()
+}
+
+// stopWatchWorker cancels the per-user realtime watcher and waits for
+// it to exit. Idempotent.
+func (r *Registry) stopWatchWorker(e *userEntry) {
+	e.watchMu.Lock()
+	cancel := e.watchCancel
+	e.watchCancel = nil
+	e.watchMu.Unlock()
+	if cancel != nil {
+		cancel()
+		e.watchWorkers.Wait()
+	}
 }
 
 // startReconcilerWorker spawns (or no-ops) the per-user Anthropic
@@ -1415,6 +1444,43 @@ func (r *Registry) Reload(newCfg store.Config) ReloadReport {
 		}
 		report.Adopted = append(report.Adopted, "workspace_roots")
 	}
+	if !stringSlicesEqual(old.ClaudeHomes, newCfg.ClaudeHomes) {
+		report.Changed = append(report.Changed, "claude_homes")
+		for username, e := range entries {
+			e.store.SetClaudeHomes(newCfg.ResolvedClaudeHomes(e.homeDir))
+			r.mu.Lock()
+			started := e.bgStarted
+			r.mu.Unlock()
+			if started {
+				r.stopWatchWorker(e)
+				r.startWatchWorker(username, e)
+				logger := slog.Default().With("user", username)
+				e.workers.Add(1)
+				go func(st *store.Store) {
+					defer e.workers.Done()
+					if r.baseCtx.Err() != nil {
+						return
+					}
+					if err := st.IngestAll(); err != nil {
+						logger.Error("claude_homes reload ingest failed", "err", err)
+					}
+					if _, _, err := st.RepairSessionSources(); err != nil {
+						logger.Warn("claude_homes reload provenance repair failed", "err", err)
+					}
+					if err := st.IngestMemories(); err != nil {
+						logger.Error("claude_homes reload memory ingest failed", "err", err)
+					}
+					if err := st.IngestSkills(); err != nil {
+						logger.Error("claude_homes reload skill ingest failed", "err", err)
+					}
+					if err := st.IngestClaudeConfigs(); err != nil {
+						logger.Error("claude_homes reload claude config ingest failed", "err", err)
+					}
+				}(e.store)
+			}
+		}
+		report.Adopted = append(report.Adopted, "claude_homes")
+	}
 	if !stringSlicesEqual(old.ExtraProjectDirs, newCfg.ExtraProjectDirs) {
 		report.Changed = append(report.Changed, "extra_project_dirs")
 		for _, e := range entries {
@@ -1745,6 +1811,10 @@ func (r *Registry) Close() {
 		// Durability beats tidiness here: the process is exiting, so an
 		// abandoned subprocess is harmless (it is reparented and dies on
 		// its own), whereas a skipped checkpoint is not.
+		if !waitFor(&e.watchWorkers, workerDrainGrace) {
+			slog.Warn("drain: watcher did not stop in time; checkpointing anyway",
+				"grace", workerDrainGrace)
+		}
 		if !waitFor(&e.workers, workerDrainGrace) {
 			slog.Warn("drain: workers did not stop in time; checkpointing anyway",
 				"grace", workerDrainGrace)

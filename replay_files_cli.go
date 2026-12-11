@@ -100,10 +100,12 @@ Examples:
 		os.Exit(1)
 	}
 
+	storeCfg, _ := store.LoadConfig()
 	seedCfg := replay.SeedConfig{
-		DisableAll: *noSeed,
-		SeedFrom:   *seedFrom,
-		ClaudeHome: replay.ClaudeHome(),
+		DisableAll:  *noSeed,
+		SeedFrom:    *seedFrom,
+		ClaudeHome:  replay.ClaudeHome(),
+		ClaudeHomes: storeCfg.ResolvedClaudeHomes(home),
 	}
 	seeds, seedWarns := replay.ResolveSeeds(db, ops, seedCfg)
 	warns = append(warns, seedWarns...)

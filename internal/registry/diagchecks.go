@@ -194,6 +194,7 @@ func (r *Registry) BuildDiagRegistry(defaultUser string, daemonStart time.Time) 
 			}
 			optional := append([]string{}, cfg.ResolvedWorkspaceRoots()...)
 			optional = append(optional, cfg.ResolvedSynthesisRoots()...)
+			optional = append(optional, cfg.ClaudeHomes...)
 			optional = append(optional, cfg.ExtraProjectDirs...)
 			for _, d := range optional {
 				if d == "" {

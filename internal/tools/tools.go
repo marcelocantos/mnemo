@@ -594,12 +594,18 @@ func (h *callHandler) sessions(args map[string]any) (string, bool, error) {
 		if len(topic) > 80 {
 			topic = topic[:77] + "..."
 		}
+		account := ""
+		if si.AccountEmail != "" {
+			account = fmt.Sprintf("  [%s]", si.AccountEmail)
+		} else if si.ClaudeHome != "" && filepath.Base(si.ClaudeHome) != ".claude" {
+			account = fmt.Sprintf("  [%s]", filepath.Base(si.ClaudeHome))
+		}
 		liveness := ""
 		if pid, ok := live[si.SessionID]; ok {
 			liveness = fmt.Sprintf("  [LIVE pid=%d]", pid)
 		}
-		fmt.Fprintf(&b, "%s  %s  %s  %s  %d/%d msgs  %s%s\n",
-			sid, repo, workType, lastMsg, si.SubstantiveMsgs, si.TotalMsgs, topic, liveness)
+		fmt.Fprintf(&b, "%s  %s  %s  %s  %d/%d msgs%s  %s%s\n",
+			sid, repo, workType, lastMsg, si.SubstantiveMsgs, si.TotalMsgs, account, topic, liveness)
 	}
 	return b.String(), false, nil
 }
