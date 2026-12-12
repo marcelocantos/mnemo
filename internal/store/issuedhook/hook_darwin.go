@@ -3,12 +3,17 @@
 
 //go:build darwin
 
-package store
+// Package issuedhook counts bytes SQLite passes to pwrite and write.
+// It is a separate package so the daemon does not link it. cgo keeps
+// the trampolines of a file in package store even when the daemon never
+// calls them, and that linked hook put the empty-home footprint in the
+// next megabyte bucket (🎯T294). The write-path lens test is the caller.
+package issuedhook
 
 /*
 #include <unistd.h>
 
-// Layout matches sqlite3_vfs in the go-sqlite3 amalgamation this package
+// Layout matches sqlite3_vfs in the go-sqlite3 amalgamation this process
 // links. Only the fields through xNextSystemCall are named; that is the
 // whole of VFS version 3, which is what unixSetSystemCall requires.
 typedef struct sqlite3_vfs sqlite3_vfs;
@@ -110,16 +115,16 @@ static unsigned long long sqliteIssuedWrite(void) {
 import "C"
 import "fmt"
 
-// sqliteIssued is how many bytes SQLite has passed to pwrite and write
-// since the counter was installed. The two are separate because the unix
-// VFS writes page data through pwrite when pread/pwrite exist, and write
-// is the other slot in the same table.
-type sqliteIssued struct {
+// Counts is how many bytes SQLite has passed to pwrite and write since
+// Install. The two are separate because the unix VFS writes page data
+// through pwrite when pread/pwrite exist, and write is the other slot.
+type Counts struct {
 	Pwrite uint64
 	Write  uint64
 }
 
-func installSQLiteIssuedCounter() error {
+// Install points SQLite's unix VFS pwrite and write slots at the counters.
+func Install() error {
 	switch rc := C.installSQLiteIssuedCounter(); rc {
 	case 0:
 		return nil
@@ -136,8 +141,9 @@ func installSQLiteIssuedCounter() error {
 	}
 }
 
-func readSQLiteIssued() sqliteIssued {
-	return sqliteIssued{
+// Read returns the counters. They stay zero until Install succeeds.
+func Read() Counts {
+	return Counts{
 		Pwrite: uint64(C.sqliteIssuedPwrite()),
 		Write:  uint64(C.sqliteIssuedWrite()),
 	}

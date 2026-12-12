@@ -17,6 +17,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/marcelocantos/mnemo/internal/store/issuedhook"
 )
 
 // Synthetic ingest workload. One unit is one JSONL line. Text sessions and
@@ -237,7 +239,7 @@ func measureWritePathAt(t *testing.T, realHome string, interval time.Duration, a
 		ingestCommitInterval = interval
 		t.Cleanup(func() { ingestCommitInterval = savedInterval })
 	}
-	if err := installSQLiteIssuedCounter(); err != nil {
+	if err := issuedhook.Install(); err != nil {
 		return lensRun{}, err
 	}
 
@@ -269,7 +271,7 @@ func measureWritePathAt(t *testing.T, realHome string, interval time.Duration, a
 			return lensMark{}, err
 		}
 		w := watch.Snapshot()
-		issued := readSQLiteIssued()
+		issued := issuedhook.Read()
 		return lensMark{
 			c: c, w: w,
 			pwrite: issued.Pwrite,
