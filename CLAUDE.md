@@ -40,8 +40,7 @@ model, tagged `session_meta.source = 'omp'`. Resume is
 ## Build & Run
 
 ```bash
-
-GOWORK=off go build -tags "sqlite_fts5" -o bin/mnemo .
+make build                        # publishes bin/mnemo by rename; do not go build -o bin/mnemo
 bin/mnemo                         # HTTP MCP daemon (default localhost:19419)
 bin/mnemo --addr 127.0.0.1:8080   # custom local listen address
 bin/mnemo --addr :19419           # deliberate network exposure

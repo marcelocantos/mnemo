@@ -139,8 +139,11 @@ No terminal required. Restart your Claude Code session after install.
 Requires Go and CGo for SQLite:
 
 ```bash
-GOWORK=off go build -tags "sqlite_fts5" -o bin/mnemo .
+make build
 ```
+
+`make build` publishes `bin/mnemo` by rename. Do not `go build -o bin/mnemo`:
+overwriting that path in place makes macOS kill a signed copy that is running.
 
 On Windows, CGo requires a MinGW-w64 or LLVM clang toolchain on the
 PATH — Go cgo does not use MSVC. The simplest setup is
