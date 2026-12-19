@@ -19,7 +19,8 @@ bullseye:
 	@test -z "$$(gofmt -l .)" && echo "✓ fmt" || \
 	 (echo "✗ gofmt issues:"; gofmt -l .; exit 1)
 	@go vet -tags "$(BUILD_TAGS)" ./... && echo "✓ vet"
-	@go build -tags "$(BUILD_TAGS)" -o bin/mnemo . && echo "✓ build"
+	@mkdir -p bin; tmp=$$(mktemp bin/.mnemo.XXXXXX); \
+	  go build -tags "$(BUILD_TAGS)" -o "$$tmp" . && mv -f "$$tmp" bin/mnemo && echo "✓ build"
 	@set -o pipefail; \
 	  log=$$(mktemp -t mnemo-bullseye-tests.XXXXXX); \
 	  go test -tags "$(BUILD_TAGS)" ./... >$$log 2>&1; \
@@ -48,7 +49,10 @@ bullseye:
 	fi
 
 build:
-	go build -tags "$(BUILD_TAGS)" -o bin/mnemo .
+	@mkdir -p bin
+	@tmp=$$(mktemp bin/.mnemo.XXXXXX); \
+	go build -tags "$(BUILD_TAGS)" -o "$$tmp" .; \
+	mv -f "$$tmp" bin/mnemo
 
 # 🎯T73: `make test` runs Tier 1 + Tier 2 (default build tag set).
 # Tier 3 scale tests are deliberately excluded so the default gate
