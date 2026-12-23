@@ -1498,11 +1498,18 @@ func upgradeSchemaWithGate(dbPath, desiredSQL string, applyMu *sync.Mutex) error
 		// Without staging there is no fallback to the directory beside
 		// the database: a custom destination usually exists because that
 		// volume has no room for a second copy of the store.
-		pl, perr := backup.Place(backupDir, stagingDir)
+		pl, perr := backup.Place(backupDir, stagingDir, dbPath)
 		if perr != nil {
-			slog.Warn("pre-migration backup skipped: destination not available; "+
-				"proceeding with migration without it", "err", perr)
-			backup.RecordUnavailable(statusDir, backup.TagPreMigration, perr)
+			if errors.Is(perr, backup.ErrInsufficientSpace) {
+				slog.Warn("pre-migration backup skipped: insufficient space; "+
+					"proceeding with migration without it", "err", perr)
+				_ = backup.RecordAttempt(statusDir, backup.Attempt{
+					At: time.Now(), Tag: backup.TagPreMigration, Skipped: true, Error: perr.Error()})
+			} else {
+				slog.Warn("pre-migration backup skipped: destination not available; "+
+					"proceeding with migration without it", "err", perr)
+				backup.RecordUnavailable(statusDir, backup.TagPreMigration, perr)
+			}
 		} else {
 			destPath := filepath.Join(pl.Dir,
 				backup.Filename(backup.TagPreMigration, time.Now()))
@@ -1516,8 +1523,13 @@ func upgradeSchemaWithGate(dbPath, desiredSQL string, applyMu *sync.Mutex) error
 			}
 			if pl.Staged {
 				bargs.StagedBecause = pl.Cause
-				slog.Warn("pre-migration backup: destination not answering; staging the snapshot",
-					"staging", pl.Dir, "cause", pl.Cause)
+				if errors.Is(pl.Cause, backup.ErrInsufficientSpace) {
+					slog.Warn("pre-migration backup: destination lacks working space; staging the snapshot",
+						"staging", pl.Dir, "cause", pl.Cause)
+				} else {
+					slog.Warn("pre-migration backup: destination not answering; staging the snapshot",
+						"staging", pl.Dir, "cause", pl.Cause)
+				}
 			}
 			res, berr := preMigrationBackup(dbPath, destPath, bargs)
 			if berr != nil {
@@ -1546,6 +1558,9 @@ func upgradeSchemaWithGate(dbPath, desiredSQL string, applyMu *sync.Mutex) error
 					slog.Info("pre-migration retention removed old snapshots",
 						"count", len(removed), "keep", keep)
 				}
+				// Space-staged build: copy the finished archive to the
+				// destination now (same path CreateAndRetain takes).
+				_ = backup.FinishSpaceStaged(pl, backupDir, keep, res, backup.TagPreMigration, statusDir)
 			}
 		}
 	}

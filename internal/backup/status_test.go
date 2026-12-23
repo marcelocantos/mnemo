@@ -180,3 +180,19 @@ func TestRequiredSpace(t *testing.T) {
 		t.Fatalf("need = %d, want >= %d", need, want)
 	}
 }
+
+func TestFinalSpace(t *testing.T) {
+	src := seedDB(t, 10)
+	st, _ := os.Stat(src)
+	need, err := FinalSpace(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := int64(float64(st.Size())*finalFactor) + finalMargin; need != want {
+		t.Fatalf("need = %d, want %d", need, want)
+	}
+	work, _ := RequiredSpace(src)
+	if need >= work {
+		t.Fatalf("FinalSpace %d should be less than RequiredSpace %d", need, work)
+	}
+}

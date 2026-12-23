@@ -632,15 +632,31 @@ func parseFilename(name string) (Tag, time.Time, bool) {
 // directory, or when it is unusable too, the attempt is recorded as a
 // skip and returned as ErrDestinationUnavailable; nothing is written
 // elsewhere.
+//
+// A destination that answers but lacks working space for the full build
+// is handled the same way when staging has room and the destination can
+// still hold the finished compressed archive: the build runs in staging,
+// then replicateSpaceStaged copies only the .db.zst across, verifies it,
+// and deletes the staged copy.
 func CreateAndRetain(srcPath, dir string, tag Tag, r Retention, args *BackupArgs) (Result, []string, error) {
 	r = r.normalized()
 	var staging string
 	if args != nil {
 		staging = args.StagingDir
 	}
-	pl, err := Place(dir, staging)
+	pl, err := Place(dir, staging, srcPath)
 	if err != nil {
-		RecordUnavailable(statusDirFor(dir, args), tag, err)
+		status := statusDirFor(dir, args)
+		if errors.Is(err, ErrInsufficientSpace) {
+			// Space refusal, not an absent volume: record a skip and do
+			// not mark the destination unavailable / owed.
+			a := Attempt{At: time.Now(), Tag: tag, Skipped: true, Error: err.Error()}
+			if rerr := RecordAttempt(status, a); rerr != nil {
+				slog.Warn("backup: cannot record attempt", "dir", status, "err", rerr)
+			}
+			return Result{}, nil, err
+		}
+		RecordUnavailable(status, tag, err)
 		return Result{}, nil, err
 	}
 	destPath, err := uniqueDest(pl.Dir, tag, time.Now().UTC())
@@ -658,8 +674,13 @@ func CreateAndRetain(srcPath, dir string, tag Tag, r Retention, args *BackupArgs
 	}
 	if pl.Staged {
 		a.StagedBecause = pl.Cause
-		slog.Warn("backup: destination not answering; staging the snapshot on the database volume",
-			"staging", pl.Dir, "cause", pl.Cause)
+		if errors.Is(pl.Cause, ErrInsufficientSpace) {
+			slog.Warn("backup: destination lacks working space; staging the snapshot on the database volume",
+				"staging", pl.Dir, "dest", dir, "cause", pl.Cause)
+		} else {
+			slog.Warn("backup: destination not answering; staging the snapshot on the database volume",
+				"staging", pl.Dir, "cause", pl.Cause)
+		}
 	}
 	res, err := BackupWith(srcPath, destPath, &a)
 	if err != nil {
@@ -678,7 +699,44 @@ func CreateAndRetain(srcPath, dir string, tag Tag, r Retention, args *BackupArgs
 		slog.Info("backup: retention removed old snapshots",
 			"count", len(removed), "keep", r.Keep, "keep_manual", r.KeepManual, "staged", pl.Staged)
 	}
+	res = FinishSpaceStaged(pl, dir, r, res, tag, a.StatusDir)
 	return res, removed, nil
+}
+
+// FinishSpaceStaged copies a snapshot that was built in staging
+// because the destination lacked working space onto dest, verifies it,
+// and removes the staged copy. A destination that was merely away is
+// left for the background Replicator. On copy failure the staged
+// snapshot is kept and the background replicator retries.
+func FinishSpaceStaged(pl Placement, dest string, r Retention, res Result, tag Tag, statusDir string) Result {
+	if !pl.Staged || !errors.Is(pl.Cause, ErrInsufficientSpace) {
+		return res
+	}
+	rep := &Replicator{Dest: dest, StagingDir: pl.Dir, Retention: r}
+	report, err := rep.Pass(context.Background())
+	if err != nil {
+		slog.Warn("backup: staged because the destination lacked working space; "+
+			"copy to the destination failed, staged copy kept for the replicator",
+			"err", err, "staging", pl.Dir, "dest", dest)
+		return res
+	}
+	if len(report.Replicated) == 0 {
+		return res
+	}
+	final := filepath.Join(dest, filepath.Base(res.Path))
+	res.Path = final
+	// Re-record as a direct success on the destination so status matches
+	// where the snapshot now lives.
+	at := time.Now()
+	if err := RecordAttempt(statusDir, Attempt{
+		At: at, Tag: tag, Path: final, OK: true,
+		RawSize: res.RawSize, CompressedSize: res.CompressedSize, Elapsed: res.Elapsed,
+	}); err != nil {
+		slog.Warn("backup: cannot record replicated attempt", "dir", statusDir, "err", err)
+	}
+	slog.Info("backup: staged build replicated to the destination; staging cleaned",
+		"path", final, "copied_gib", fmt.Sprintf("%.2f", gib(report.Copied)))
+	return res
 }
 
 // uniqueDest picks a destination path that does not already exist.

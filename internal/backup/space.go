@@ -13,23 +13,31 @@ import (
 // backup volume cannot hold a snapshot.
 var ErrInsufficientSpace = errors.New("insufficient free space for backup")
 
-// spaceFactor and spaceMargin size the free-space precheck. A snapshot
-// holds two files at its peak: the VACUUM INTO copy (at most the size
-// of the database plus its WAL) and the zstd output being written from
-// it. On 19 Oct 2026 a 43 GB store peaked at 42.2 GB raw + 23.8 GB
-// compressed, 1.56x the raw size. 1.75x plus 1 GiB covers that with
-// room for a less compressible store.
+// spaceFactor and spaceMargin size the free-space precheck for a full
+// build on one volume. A snapshot holds two files at its peak: the
+// VACUUM INTO copy (at most the size of the database plus its WAL) and
+// the zstd output being written from it. On 19 Oct 2026 a 43 GB store
+// peaked at 42.2 GB raw + 23.8 GB compressed, 1.56x the raw size. 1.75x
+// plus 1 GiB covers that with room for a less compressible store.
+//
+// finalFactor and finalMargin size the check for a volume that only
+// receives the finished compressed archive (no VACUUM INTO, no compress
+// scratch). The live store compresses to ~0.55x; 1.0x the database plus
+// 256 MiB is a safe ceiling for a less compressible store and the
+// partial-copy scratch the replicator uses before rename.
 const (
 	spaceFactor = 1.75
 	spaceMargin = 1 << 30
+	finalFactor = 1.0
+	finalMargin = 256 << 20
 )
 
 // freeBytesFn reports free bytes on the volume holding dir. A var so
 // tests can simulate a full disk.
 var freeBytesFn = freeBytes
 
-// RequiredSpace is the free space a snapshot of srcPath needs.
-func RequiredSpace(srcPath string) (int64, error) {
+// sourceBytes is the size of the database plus its WAL, if any.
+func sourceBytes(srcPath string) (int64, error) {
 	st, err := os.Stat(srcPath)
 	if err != nil {
 		return 0, err
@@ -38,15 +46,54 @@ func RequiredSpace(srcPath string) (int64, error) {
 	if wal, err := os.Stat(srcPath + "-wal"); err == nil {
 		n += wal.Size()
 	}
+	return n, nil
+}
+
+// RequiredSpace is the free space a full build of srcPath needs on the
+// volume that hosts VACUUM INTO and compression (working space).
+func RequiredSpace(srcPath string) (int64, error) {
+	n, err := sourceBytes(srcPath)
+	if err != nil {
+		return 0, err
+	}
 	return int64(float64(n)*spaceFactor) + spaceMargin, nil
 }
 
+// FinalSpace is the free space a volume needs to receive only the
+// finished compressed archive of srcPath (no working copy).
+func FinalSpace(srcPath string) (int64, error) {
+	n, err := sourceBytes(srcPath)
+	if err != nil {
+		return 0, err
+	}
+	return int64(float64(n)*finalFactor) + finalMargin, nil
+}
+
 // checkSpace fails with ErrInsufficientSpace when dir's volume cannot
-// hold a snapshot of srcPath. A volume whose free space cannot be read
+// hold a full build of srcPath. A volume whose free space cannot be read
 // is not refused: the precheck exists to avoid a doomed run, not to add
 // a new way for backups to stop.
 func checkSpace(srcPath, dir string) error {
-	need, err := RequiredSpace(srcPath)
+	return checkSpaceNeed(srcPath, dir, RequiredSpace,
+		func(need, free int64) string {
+			return fmt.Sprintf("%.1f GiB free in %s, need %.1f GiB (%.2fx the database plus 1 GiB)%s",
+				gib(free), dir, gib(need), spaceFactor, HeldBy(dir))
+		})
+}
+
+// checkFinalSpace fails with ErrInsufficientSpace when dir's volume
+// cannot hold the finished compressed archive of srcPath.
+func checkFinalSpace(srcPath, dir string) error {
+	return checkSpaceNeed(srcPath, dir, FinalSpace,
+		func(need, free int64) string {
+			return fmt.Sprintf("%.1f GiB free in %s, need %.1f GiB for the compressed archive "+
+				"(%.2fx the database plus 256 MiB)%s",
+				gib(free), dir, gib(need), finalFactor, HeldBy(dir))
+		})
+}
+
+func checkSpaceNeed(srcPath, dir string, needFn func(string) (int64, error), detail func(need, free int64) string) error {
+	need, err := needFn(srcPath)
 	if err != nil {
 		return fmt.Errorf("size source database: %w", err)
 	}
@@ -55,8 +102,7 @@ func checkSpace(srcPath, dir string) error {
 		return nil
 	}
 	if free < need {
-		return fmt.Errorf("%w: %.1f GiB free in %s, need %.1f GiB (%.2fx the database plus 1 GiB)%s",
-			ErrInsufficientSpace, gib(free), dir, gib(need), spaceFactor, HeldBy(dir))
+		return fmt.Errorf("%w: %s", ErrInsufficientSpace, detail(need, free))
 	}
 	return nil
 }

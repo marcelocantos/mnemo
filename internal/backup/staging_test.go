@@ -424,3 +424,129 @@ func TestWorkerStagesWhenDestinationAway(t *testing.T) {
 		t.Errorf("attempt = %+v, want a staged daily", a)
 	}
 }
+
+// Destination answers but lacks working space (1.75×DB+1GiB) while still
+// having room for the finished compressed archive, and staging has
+// working space: the build runs in staging, the archive is copied to the
+// destination, verified, and staging is cleaned. Existing backups on the
+// destination are preserved.
+func TestStageWhenDestLacksWorkingSpaceButHoldsArchive(t *testing.T) {
+	src := seedDB(t, 50)
+	dest := t.TempDir()
+	statusDir := t.TempDir()
+	staging := filepath.Join(statusDir, StagingSubdir)
+
+	// An existing snapshot on the destination must survive the run.
+	existing := filepath.Join(dest, Filename(TagDaily, time.Now().UTC().Add(-24*time.Hour)))
+	if err := os.WriteFile(existing, []byte("existing-generic-backup-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Working space is dominated by the 1 GiB margin for a tiny seed DB;
+	// final space by the 256 MiB margin. 512 MiB free on dest is enough
+	// for the archive but not the build; staging gets plenty.
+	prev := freeBytesFn
+	freeBytesFn = func(dir string) (int64, error) {
+		if strings.HasPrefix(filepath.Clean(dir), filepath.Clean(dest)) {
+			return 512 << 20, nil
+		}
+		return 2 << 30, nil
+	}
+	defer func() { freeBytesFn = prev }()
+
+	res, _, err := CreateAndRetain(src, dest, TagManual, Retention{Keep: 2, KeepManual: 2},
+		&BackupArgs{StatusDir: statusDir, StagingDir: staging})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(res.Path) != dest {
+		t.Fatalf("snapshot at %s, want it on the destination %s", res.Path, dest)
+	}
+	if err := verifyCompressed(res.Path, mustRawSize(t, res.Path)); err != nil {
+		t.Fatalf("replicated snapshot does not decompress: %v", err)
+	}
+	if list, _ := List(staging); len(list) != 0 {
+		t.Fatalf("staging still holds %d snapshot(s) after replication, want none", len(list))
+	}
+	if _, err := os.Stat(existing); err != nil {
+		t.Errorf("existing backup on the destination was removed: %v", err)
+	}
+	a, ok, _ := LastAttempt(statusDir)
+	if !ok || !a.OK || a.Staged || a.Path != res.Path {
+		t.Fatalf("attempt = %+v, want a direct success at %s", a, res.Path)
+	}
+}
+
+// Neither disk has enough room, or the destination lacks room even for
+// the compressed file: refuse cleanly and leave every existing backup
+// untouched.
+func TestRefuseWhenNeitherDiskHasRoom(t *testing.T) {
+	src := seedDB(t, 50)
+	dest := t.TempDir()
+	statusDir := t.TempDir()
+	staging := filepath.Join(statusDir, StagingSubdir)
+
+	existing := filepath.Join(dest, Filename(TagDaily, time.Now().UTC().Add(-24*time.Hour)))
+	if err := os.WriteFile(existing, []byte("existing-generic-backup-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stagedExisting := filepath.Join(staging, Filename(TagManual, time.Now().UTC().Add(-2*time.Hour)))
+	if err := os.MkdirAll(staging, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stagedExisting, []byte("staged-generic-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("neither has working space", func(t *testing.T) {
+		prev := freeBytesFn
+		freeBytesFn = func(string) (int64, error) { return 1 << 20, nil } // 1 MiB
+		defer func() { freeBytesFn = prev }()
+
+		_, _, err := CreateAndRetain(src, dest, TagDaily, Retention{Keep: 2, KeepManual: 2},
+			&BackupArgs{StatusDir: statusDir, StagingDir: staging})
+		if !errors.Is(err, ErrInsufficientSpace) {
+			t.Fatalf("err = %v, want ErrInsufficientSpace", err)
+		}
+		assertUntouched(t, existing, stagedExisting)
+		a, ok, _ := LastAttempt(statusDir)
+		if !ok || a.OK || !a.Skipped || a.Unavailable {
+			t.Fatalf("attempt = %+v, want a space skip (not unavailable)", a)
+		}
+	})
+
+	t.Run("destination lacks room for the compressed file", func(t *testing.T) {
+		prev := freeBytesFn
+		// Dest: 1 MiB (below final margin). Staging: plenty of working space.
+		// Must refuse rather than stage a snapshot that cannot land.
+		freeBytesFn = func(dir string) (int64, error) {
+			if strings.HasPrefix(filepath.Clean(dir), filepath.Clean(dest)) {
+				return 1 << 20, nil
+			}
+			return 2 << 30, nil
+		}
+		defer func() { freeBytesFn = prev }()
+
+		_, _, err := CreateAndRetain(src, dest, TagDaily, Retention{Keep: 2, KeepManual: 2},
+			&BackupArgs{StatusDir: statusDir, StagingDir: staging})
+		if !errors.Is(err, ErrInsufficientSpace) {
+			t.Fatalf("err = %v, want ErrInsufficientSpace", err)
+		}
+		if !strings.Contains(err.Error(), "compressed archive") {
+			t.Errorf("refusal does not name the compressed-archive shortfall: %v", err)
+		}
+		assertUntouched(t, existing, stagedExisting)
+		if list, _ := List(staging); len(list) != 1 || list[0].Path != stagedExisting {
+			t.Fatalf("staging was mutated despite refusal: %v", list)
+		}
+	})
+}
+
+func assertUntouched(t *testing.T, paths ...string) {
+	t.Helper()
+	for _, p := range paths {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("existing backup %s was touched/removed: %v", p, err)
+		}
+	}
+}

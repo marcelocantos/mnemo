@@ -269,8 +269,8 @@ func TestBackupAttemptWriterSitesStayPut(t *testing.T) {
 			})
 		}
 	}
-	if attempts != 4 || unavailable != 4 {
-		t.Fatalf("production writers: RecordAttempt=%d RecordUnavailable=%d, want 4 and 4", attempts, unavailable)
+	if attempts != 8 || unavailable != 4 {
+		t.Fatalf("production writers: RecordAttempt=%d RecordUnavailable=%d, want 8 and 4", attempts, unavailable)
 	}
 }
 

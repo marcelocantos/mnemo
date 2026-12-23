@@ -83,8 +83,9 @@ type BackupArgs struct {
 	// remains readable while the destination is away.
 	StatusDir string
 	// StagingDir is where a snapshot goes when the destination does not
-	// answer (🎯T201); see Place. Empty disables staging. Read by
-	// CreateAndRetain, not by BackupWith.
+	// answer (🎯T201), or answers but lacks working space while still
+	// able to hold the finished archive; see Place. Empty disables
+	// staging. Read by CreateAndRetain, not by BackupWith.
 	StagingDir string
 	// StagedBecause, when set, says the snapshot is being written to the
 	// staging directory and why. BackupWith records it in the attempt.

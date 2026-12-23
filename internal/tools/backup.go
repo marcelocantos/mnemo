@@ -4,6 +4,7 @@
 package tools
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -181,14 +182,24 @@ func (h *callHandler) backupNow(args map[string]any) (string, bool, error) {
 			humanAge(time.Since(r.Started).Round(time.Second)), r.Step), false, nil
 	}
 
-	// Where the snapshot goes: the destination when it answers, else
-	// staging (🎯T201). Deciding here, synchronously, tells the caller.
+	src := h.mem.DBPath()
+
+	// Where the snapshot goes: the destination when it answers and has
+	// working space; staging when the destination is away (🎯T201) or
+	// answers but lacks working space while still able to hold the
+	// finished archive. Deciding here, synchronously, tells the caller.
 	// Every call on the destination is bounded (🎯T200). A destination
 	// that is away with no staging is recorded as a skip and nothing is
 	// written anywhere else.
-	pl, perr := backup.Place(dir, stagingDir)
+	pl, perr := backup.Place(dir, stagingDir, src)
 	if perr != nil {
 		slog.Error("backup_now: snapshot skipped", "err", perr)
+		if errors.Is(perr, backup.ErrInsufficientSpace) {
+			_ = backup.RecordAttempt(statusDir, backup.Attempt{At: time.Now(), Tag: backup.TagManual,
+				Skipped: true, Error: perr.Error()})
+			return fmt.Sprintf("backup_now: not started: %v. Free space on the backup drive or the "+
+				"internal staging volume and run it again.", perr), true, nil
+		}
 		backup.RecordUnavailable(statusDir, backup.TagManual, perr)
 		return fmt.Sprintf("backup_now: not started: %v. Reconnect the volume and run it again.", perr), true, nil
 	}
@@ -215,10 +226,10 @@ func (h *callHandler) backupNow(args map[string]any) (string, bool, error) {
 		}
 	}
 
-	src := h.mem.DBPath()
-
 	// Refuse a doomed run here, synchronously, so the caller sees why.
 	// BackupWith checks again (and records the skip) for every path.
+	// Place already preferred staging when dest lacked working space;
+	// this catches a staging volume that filled between Place and now.
 	if need, err := backup.RequiredSpace(src); err == nil {
 		if free, ferr := backup.FreeBytes(pl.Dir); ferr == nil && free < need {
 			msg := fmt.Sprintf("backup_now: not started: %s free in %s, a snapshot needs %s%s",
@@ -228,7 +239,7 @@ func (h *callHandler) backupNow(args map[string]any) (string, bool, error) {
 			}
 			slog.Error("backup_now: snapshot skipped", "err", fmt.Errorf("%w: %s", backup.ErrInsufficientSpace, msg))
 			_ = backup.RecordAttempt(statusDir, backup.Attempt{At: time.Now(), Tag: backup.TagManual,
-				Skipped: true, Unavailable: pl.Staged, Error: msg})
+				Skipped: true, Unavailable: pl.Staged && !errors.Is(pl.Cause, backup.ErrInsufficientSpace), Error: msg})
 			return msg, true, nil
 		}
 	}
@@ -247,6 +258,12 @@ func (h *callHandler) backupNow(args map[string]any) (string, bool, error) {
 		backup.LogResult("backup_now", res, removed, err)
 	}()
 	if pl.Staged {
+		if errors.Is(pl.Cause, backup.ErrInsufficientSpace) {
+			return fmt.Sprintf("Backup started, STAGED in %s because the destination lacks working "+
+				"space (%v). The finished archive is copied to %s and the staged copy deleted. A "+
+				"snapshot of this store takes several minutes; poll mnemo_ops op=backup_status for "+
+				"progress and the result.", pl.Dir, pl.Cause, dir), false, nil
+		}
 		return fmt.Sprintf("Backup started, STAGED in %s because the destination is not available "+
 			"(%v). It is copied to %s and the staged copy deleted when that answers again. A "+
 			"snapshot of this store takes several minutes; poll mnemo_ops op=backup_status for "+

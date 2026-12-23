@@ -24,13 +24,15 @@ import (
 // that a recorded skip, and a skip costs the night's backup.
 //
 // Staging trades a bounded amount of space on the database volume for
-// never losing a snapshot to an absent drive. When the destination does
-// not answer, the snapshot is written to the staging directory instead,
-// and the replicator (replicate.go) copies it to the destination once
-// that answers again, then deletes the staged copy. Staging holds at most
-// one snapshot per tag: a newer staged snapshot replaces an older one
-// still waiting, so a long absence costs one snapshot's worth of space
-// per tag, not one per night.
+// never losing a snapshot to an absent drive, and for never needing the
+// full working space (1.75× DB + 1 GiB) on the backup volume. When the
+// destination does not answer, or answers but lacks working space while
+// still able to hold the finished compressed archive, the snapshot is
+// built in the staging directory instead; the replicator (replicate.go)
+// copies only the .db.zst to the destination and deletes the staged
+// copy. Staging holds at most one snapshot per tag: a newer staged
+// snapshot replaces an older one still waiting, so a long absence costs
+// one snapshot's worth of space per tag, not one per night.
 
 // StagedMaxAge is how long snapshots may wait in staging before /health
 // warns that the newest backup is still on the same disk as the
@@ -59,17 +61,32 @@ type Placement struct {
 	Cause  error  // why the destination could not be used, when Staged
 }
 
-// Place decides where a snapshot for dest is written: dest itself when
-// it answers (🎯T200's bounded wait), otherwise stagingDir.
+// Place decides where a snapshot for dest is written.
 //
-// An empty stagingDir, or one equal to dest, disables staging, and an
-// unusable dest is then returned as ErrDestinationUnavailable as before
-// (🎯T199). So is a staging directory that is not usable either; the
-// error names both.
-func Place(dest, stagingDir string) (Placement, error) {
+//   - dest itself when it answers (🎯T200's bounded wait) and has enough
+//     working space for the full build (1.75× DB + 1 GiB);
+//   - stagingDir when dest answers but lacks working space, yet can hold
+//     the finished compressed archive, and stagingDir has working space
+//     — the build runs on the internal disk and the replicator copies
+//     only the .db.zst across;
+//   - stagingDir when dest does not answer (🎯T201);
+//   - an error when neither placement works.
+//
+// An empty stagingDir, or one equal to dest, disables staging. An
+// unusable dest with no staging is then returned as
+// ErrDestinationUnavailable as before (🎯T199). A dest that answers but
+// lacks working space with no staging is returned as Placement{Dir: dest}
+// so the existing free-space precheck in BackupWith refuses the run and
+// records the skip. So is a staging directory that is not usable when
+// dest is away; the error names both.
+//
+// srcPath is the database being snapshotted; it sizes the working-space
+// and final-archive checks. Empty srcPath skips the space-based staging
+// decision (reachability only), matching the pre-space-aware callers.
+func Place(dest, stagingDir, srcPath string) (Placement, error) {
 	err := EnsureDir(dest)
 	if err == nil {
-		return Placement{Dir: dest}, nil
+		return placeWhenDestAnswers(dest, stagingDir, srcPath)
 	}
 	if stagingDir == "" || filepath.Clean(stagingDir) == filepath.Clean(dest) {
 		return Placement{}, err
@@ -78,6 +95,49 @@ func Place(dest, stagingDir string) (Placement, error) {
 		return Placement{}, fmt.Errorf("%w; the staging directory is not usable either: %v", err, serr)
 	}
 	return Placement{Dir: stagingDir, Staged: true, Cause: err}, nil
+}
+
+// placeWhenDestAnswers picks dest or staging once dest is known to answer.
+func placeWhenDestAnswers(dest, stagingDir, srcPath string) (Placement, error) {
+	if srcPath == "" {
+		return Placement{Dir: dest}, nil
+	}
+	workErr := checkSpace(srcPath, dest)
+	if workErr == nil {
+		return Placement{Dir: dest}, nil
+	}
+	if !errors.Is(workErr, ErrInsufficientSpace) {
+		// Sizing the source failed; do not guess a fallback.
+		return Placement{}, workErr
+	}
+	// Destination answers but cannot host the full build. Fall back to
+	// staging only when the finished archive still fits on dest and
+	// staging can host the working copy. Without a usable staging
+	// directory, place on dest so BackupWith's precheck records the
+	// skip against the destination exactly as before.
+	if stagingDir == "" || filepath.Clean(stagingDir) == filepath.Clean(dest) {
+		return Placement{Dir: dest}, nil
+	}
+	if serr := EnsureDir(stagingDir); serr != nil {
+		return Placement{Dir: dest}, nil
+	}
+	if finalErr := checkFinalSpace(srcPath, dest); finalErr != nil {
+		// Dest cannot hold even the compressed file: refuse cleanly and
+		// do not fill the internal disk with a snapshot that cannot land.
+		if errors.Is(finalErr, ErrInsufficientSpace) {
+			return Placement{}, fmt.Errorf("%w: destination lacks room for the compressed archive "+
+				"(%v); not staging", ErrInsufficientSpace, finalErr)
+		}
+		return Placement{}, finalErr
+	}
+	if stageErr := checkSpace(srcPath, stagingDir); stageErr != nil {
+		if errors.Is(stageErr, ErrInsufficientSpace) {
+			return Placement{}, fmt.Errorf("%w: destination lacks working space (%v); "+
+				"staging cannot host the build either (%v)", ErrInsufficientSpace, workErr, stageErr)
+		}
+		return Placement{}, stageErr
+	}
+	return Placement{Dir: stagingDir, Staged: true, Cause: workErr}, nil
 }
 
 // stageMu serialises changes to the staging directory's bookkeeping:
