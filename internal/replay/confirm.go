@@ -5,6 +5,7 @@ package replay
 
 import (
 	"encoding/json"
+	"io"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -16,7 +17,7 @@ import (
 // same operation on the same file, and agrees with itself. A request, a
 // success heading or a field that happens to match confirms nothing.
 // Everything here answers one of those questions, and every answer that is
-// not a plain yes leaves doubt, never content.
+// not a plain yes limits any recovered content to a comparison copy.
 
 func succeeded(r evidenceRow) bool { return r.isErr.Valid && r.isErr.Int64 == 0 }
 
@@ -39,88 +40,16 @@ func leftRunning(r evidenceRow) bool {
 	if r.source == "codex" {
 		return strings.Contains(text, "Process running with session ID") || cellRunning.MatchString(text)
 	}
-	// Claude's own record of the call outranks what it printed.
 	if cr := parseClaudeResult(r); cr != nil {
-		return cr.BackgroundTaskID != "" || cr.BackgroundedByUser || cr.AssistantAutoBackgrounded
+		if cr.BackgroundTaskID != "" || cr.BackgroundedByUser || cr.AssistantAutoBackgrounded {
+			return true
+		}
+		// A verbatim stdout quote is not a notice from the runner.
+		if r.tool == "Bash" && cr.Stdout != "" && text == cr.Stdout {
+			return false
+		}
 	}
 	return backgroundNotice.MatchString(text)
-}
-
-// ranWhole reports whether a shell command is recorded as having run to
-// its end with nothing qualifying its success.
-func ranWhole(r evidenceRow) bool {
-	if !r.result.Valid {
-		return true // the paired result is all this transcript records
-	}
-	cr := parseClaudeResult(r)
-	return cr != nil && !cr.Interrupted && cr.ReturnCodeInterpretation == ""
-}
-
-// amended reports whether the result says the tool did something other
-// than what the model asked for, because the user changed it. The text is
-// read only where there is no record: it may quote the file.
-func amended(r evidenceRow, cr *claudeResult) bool {
-	if cr != nil {
-		return cr.UserModified
-	}
-	return strings.Contains(r.resText.String, "The user modified your proposed changes before accepting them")
-}
-
-// staleOnDisk reports whether the result says the file had changed under
-// the tool since it was last read.
-func staleOnDisk(r evidenceRow, cr *claudeResult) bool {
-	return cr != nil && cr.StaleRecovered || strings.Contains(r.resText.String, "(note: the file had been modified on disk since you last read it")
-}
-
-// samePath reports whether the path a result names is the one asked for,
-// under a spelling the transcript can account for.
-func samePath(asked, reported string) bool {
-	if asked == "" || aliasKey(asked) == aliasKey(reported) {
-		return true
-	}
-	if filepath.IsAbs(asked) {
-		return false
-	}
-	return strings.HasSuffix(reported, string(filepath.Separator)+filepath.Clean(strings.TrimPrefix(asked, "~/")))
-}
-
-// requestEdit is one replacement as the model asked for it.
-type requestEdit struct {
-	old, new string
-	all      bool
-}
-
-func requestEdits(deltas []Evidence) []requestEdit {
-	var out []requestEdit
-	for _, d := range deltas {
-		if d.Kind == EvDelta {
-			out = append(out, requestEdit{d.Old, d.New, d.ReplaceAll})
-		}
-	}
-	return out
-}
-
-// agreesWithRequest reports whether whatever a result says it applied is
-// what was asked for. It is used when the bytes come from the request.
-func agreesWithRequest(cr *claudeResult, asked []Evidence) bool {
-	want := requestEdits(asked)
-	if cr.OldString != nil || cr.NewString != nil {
-		if len(want) != 1 || cr.OldString == nil || cr.NewString == nil || *cr.OldString != want[0].old || *cr.NewString != want[0].new {
-			return false
-		}
-	}
-	if len(cr.Edits) == 0 {
-		return true
-	}
-	var got []requestEdit
-	for _, raw := range cr.Edits {
-		old, new, _, ok := strictPatch(raw)
-		if !ok {
-			return false
-		}
-		got = append(got, requestEdit{old, new, inputBool(raw, "replace_all")})
-	}
-	return slices.Equal(got, want)
 }
 
 // claudeHunk is one hunk of a result's structuredPatch.
@@ -140,12 +69,7 @@ type hunkSide struct {
 	noEOL    bool // the last line ends the file, without a newline
 }
 
-func (s hunkSide) counted() bool { return s.declared == nil || *s.declared == len(s.lines) }
-
-// in reports whether content holds these lines where the hunk puts them.
-func (s hunkSide) in(content string) bool {
-	return len(s.lines) == 0 || linesAgree(content, Evidence{StartLine: s.start, Lines: s.lines, asShown: true, noEOL: s.noEOL})
-}
+func (s hunkSide) counted() bool { return s.declared != nil && *s.declared == len(s.lines) }
 
 // sides splits a hunk into the lines before and after. ok is false for a
 // hunk that cannot be read, including one that goes on past an end of file
@@ -155,13 +79,13 @@ func (h claudeHunk) sides() (before, after hunkSide, ok bool) {
 	after = hunkSide{start: h.NewStart, declared: h.NewLines}
 	var last byte
 	for _, l := range h.Lines {
-		if l == "" {
+		if l == "" || strings.Contains(l, "\n") {
 			return before, after, false
 		}
 		old, new := l[0] == ' ' || l[0] == '-', l[0] == ' ' || l[0] == '+'
 		switch {
 		case l[0] == '\\':
-			if last == 0 || last == '\\' {
+			if l != `\ No newline at end of file` || last == 0 || last == '\\' {
 				return before, after, false
 			}
 			before.noEOL = before.noEOL || last != '+'
@@ -180,50 +104,209 @@ func (h claudeHunk) sides() (before, after hunkSide, ok bool) {
 	return before, after, true
 }
 
-// contradiction says how a result disagrees with itself, or "". pre and
-// post are the file before and after, where the result gives them.
-func contradiction(hunks []claudeHunk, pre, post *string) string {
-	for _, h := range hunks {
-		before, after, ok := h.sides()
-		switch {
-		case !ok:
-			return "an unreadable hunk"
-		case !before.counted() || !after.counted():
-			return "a hunk whose line counts differ from its header"
-		case pre != nil && !before.in(*pre):
-			return "a hunk with lines its pre-image does not have"
-		case post != nil && !after.in(*post):
-			return "a hunk that differs from the bytes it reports writing"
+// A pre-image and its edit constitute one record. Validate them before
+// allowing the pre-image to replace any established content.
+func validEdits(pre string, call []Evidence) bool {
+	for _, e := range call {
+		if !e.link {
+			continue
 		}
+		if e.Kind == EvFull && e.TextOnly {
+			pre = string(e.Content)
+		}
+		if e.Kind != EvDelta || len(e.hunks) == 0 {
+			continue
+		}
+		if e.Old == "" {
+			if pre != "" {
+				return false
+			}
+		} else {
+			first := strings.Index(pre, e.Old)
+			if first < 0 || !e.ReplaceAll && first != strings.LastIndex(pre, e.Old) {
+				return false
+			}
+		}
+		post := strings.ReplaceAll(pre, e.Old, e.New)
+		if !transition(pre, post, e.hunks) {
+			return false
+		}
+		pre = post
 	}
-	return ""
+	return true
 }
 
-// applied is pre with the edits made as Claude's Edit makes them. ok is
-// false when the tool could not have made them to pre.
-func applied(pre string, deltas []Evidence) (string, bool) {
-	for _, d := range deltas {
-		if d.Kind != EvDelta {
-			continue
-		}
-		if d.Old == "" {
-			if pre != "" {
-				return "", false
-			}
-			pre = d.New
-			continue
-		}
-		old := d.Old
-		if d.New == "" && !strings.HasSuffix(old, "\n") && strings.Contains(pre, old+"\n") {
-			old += "\n"
-		}
-		n := strings.Count(pre, old)
-		if n == 0 || n > 1 && !d.ReplaceAll {
-			return "", false
-		}
-		pre = strings.ReplaceAll(pre, old, d.New)
+// transition checks the entire diff, including every unchanged span.
+// Keep line terminators so that an EOF assertion is checked on both sides.
+// Claude sometimes expands leading tabs on the old side for display.
+func transition(pre, post string, hunks []claudeHunk) bool {
+	old, new := strings.SplitAfter(pre, "\n"), strings.SplitAfter(post, "\n")
+	if old[len(old)-1] == "" {
+		old = old[:len(old)-1]
 	}
-	return pre, true
+	if new[len(new)-1] == "" {
+		new = new[:len(new)-1]
+	}
+	i, j := 0, 0
+	for _, h := range hunks {
+		a, b, ok := h.sides()
+		if !ok || !a.counted() || !b.counted() || len(b.lines) == 0 {
+			return false
+		}
+		if a.start <= i || b.start <= j || a.start-1 > len(old) || b.start-1 > len(new) || a.start-i != b.start-j {
+			return false
+		}
+		for i < a.start-1 {
+			if old[i] != new[j] {
+				return false
+			}
+			i++
+			j++
+		}
+		for k, l := range a.lines {
+			if !a.noEOL || k < len(a.lines)-1 {
+				l += "\n"
+			}
+			if i >= len(old) || old[i] != l && tabsShown(old[i]) != l {
+				return false
+			}
+			i++
+		}
+		for k, l := range b.lines {
+			if !b.noEOL || k < len(b.lines)-1 {
+				l += "\n"
+			}
+			if j >= len(new) || new[j] != l {
+				return false
+			}
+			j++
+		}
+	}
+	return slices.Equal(old[i:], new[j:])
+}
+
+// object accepts an exact vocabulary, including case, at most once per
+// field. encoding/json by itself folds case and takes the last duplicate.
+// Only originalFile may be null (an omitted pre-image).
+func object(raw, fields string) (map[string]json.RawMessage, bool) {
+	d := json.NewDecoder(strings.NewReader(raw))
+	if t, err := d.Token(); err != nil || t != json.Delim('{') {
+		return nil, false
+	}
+	allowed := strings.Fields(fields)
+	out := map[string]json.RawMessage{}
+	for d.More() {
+		t, err := d.Token()
+		k, ok := t.(string)
+		if err != nil || !ok || !slices.Contains(allowed, k) || out[k] != nil {
+			return nil, false
+		}
+		var v json.RawMessage
+		if d.Decode(&v) != nil || string(v) == "null" && k != "originalFile" {
+			return nil, false
+		}
+		out[k] = v
+	}
+	if _, err := d.Token(); err != nil {
+		return nil, false
+	}
+	_, err := d.Token()
+	return out, err == io.EOF
+}
+
+type recordRule struct {
+	input, result string
+	agrees        func(*claudeResult, map[string]json.RawMessage) bool
+}
+
+// The only transcript records that may certify content. Adding a row or
+// widening a schema requires review. Each row also requires a unique,
+// successful, finished pair, the same file and the checks in confirms.
+// Edit hunks are checked against the actual chain in Rebuild.
+var certification = map[[2]string]recordRule{
+	{"claude", "Write"}: {"file_path content", "type filePath content originalFile structuredPatch userModified", func(c *claudeResult, in map[string]json.RawMessage) bool {
+		var body string
+		if c.Content == nil || json.Unmarshal(in["content"], &body) != nil || body != *c.Content {
+			return false
+		}
+		switch c.Type {
+		case "create":
+			return c.OriginalFile == nil && len(c.StructuredPatch) == 0
+		case "update":
+			return c.OriginalFile != nil && *c.OriginalFile != "" && len(c.StructuredPatch) > 0 && transition(*c.OriginalFile, body, c.StructuredPatch)
+		}
+		return false
+	}},
+	{"claude", "Edit"}: {"file_path old_string new_string replace_all", "filePath oldString newString replaceAll originalFile structuredPatch userModified contentNotInModelContext staleRecovered", func(c *claudeResult, in map[string]json.RawMessage) bool {
+		var old, new string
+		var all bool
+		return c.OldString != nil && c.NewString != nil && c.ReplaceAll != nil &&
+			json.Unmarshal(in["old_string"], &old) == nil && old == *c.OldString &&
+			json.Unmarshal(in["new_string"], &new) == nil && new == *c.NewString &&
+			(in["replace_all"] == nil || json.Unmarshal(in["replace_all"], &all) == nil) && all == *c.ReplaceAll && len(c.StructuredPatch) > 0
+	}},
+	{"claude", "Read"}: {"file_path offset limit", "type file", func(c *claudeResult, _ map[string]json.RawMessage) bool {
+		return c.Type == "text" && c.File != nil && c.File.StartLine == 1 && c.File.NumLines == c.File.TotalLines && !c.File.Truncated
+	}},
+}
+
+func confirms(r evidenceRow, c *claudeResult, path string) bool {
+	rule, ok := certification[[2]string{r.source, r.tool}]
+	if !ok || c == nil || !succeeded(r) || r.requests != 1 || r.results != 1 || c.UserModified || c.StaleRecovered {
+		return false
+	}
+	in, ok := object(r.input.String, rule.input)
+	var requested string
+	if !ok || json.Unmarshal(in["file_path"], &requested) != nil || !filepath.IsAbs(path) || strings.ContainsRune(path, 0) {
+		return false
+	}
+	asked := resolvePath(requested, r.cwd)
+	if (r.filePath != "" && resolvePath(r.filePath, r.cwd) != asked) || aliasKey(asked) != aliasKey(path) {
+		return false
+	}
+	fields, ok := object(r.result.String, rule.result)
+	if !ok {
+		return false
+	}
+	reported := c.FilePath
+	if r.tool == "Read" {
+		if _, ok := object(string(fields["file"]), "filePath content numLines startLine totalLines truncatedByTokenCap"); !ok || c.File == nil {
+			return false
+		}
+		var offset, limit int
+		if v := in["offset"]; v != nil && (json.Unmarshal(v, &offset) != nil || offset < 0 || offset > 1) {
+			return false
+		}
+		if v := in["limit"]; v != nil && (json.Unmarshal(v, &limit) != nil || limit < c.File.NumLines) {
+			return false
+		}
+		reported = c.File.FilePath
+	} else {
+		// A conflicting or unrecognised status beside the record is not a success.
+		text := strings.TrimSpace(r.resText.String)
+		status := "The file " + reported + " has been updated successfully."
+		if r.tool == "Write" && c.Type == "create" {
+			status = "File created successfully at: " + reported
+		}
+		if text != "" && text != "ok" && text != status {
+			return false
+		}
+	}
+	if resolvePath(reported, r.cwd) != path {
+		return false
+	}
+	if raw := fields["structuredPatch"]; raw != nil {
+		var hunks []json.RawMessage
+		if json.Unmarshal(raw, &hunks) != nil {
+			return false
+		}
+		for _, h := range hunks {
+			if _, ok := object(string(h), "oldStart oldLines newStart newLines lines"); !ok {
+				return false
+			}
+		}
+	}
+	return rule.agrees(c, in)
 }
 
 // patchOps lists the file operations of an apply_patch, in order.
@@ -238,11 +321,15 @@ var patchSummary = regexp.MustCompile(`^([AMD]) (.+)$`)
 
 const patchHeading = "Success. Updated the following files:"
 
+// Codex rollouts also wrap the summary in a command result. This
+// qualifies an Add for comparison only.
+var patchEnvelope = regexp.MustCompile(`^Exit code: 0\nWall time: [0-9.]+ seconds\nOutput:\n`)
+
 // patchConfirmed reports whether the result lists exactly the operations
 // the patch asked for: each path, with its operation, and nothing else. A
 // success heading over some other list confirms none of them.
 func patchConfirmed(r evidenceRow, ops []patchOp) bool {
-	listed, ok := strings.CutPrefix(strings.TrimSpace(r.resText.String), patchHeading)
+	listed, ok := strings.CutPrefix(patchEnvelope.ReplaceAllString(strings.TrimSpace(r.resText.String), ""), patchHeading)
 	if !succeeded(r) || !ok {
 		return false
 	}
@@ -279,12 +366,48 @@ func patchConfirmed(r evidenceRow, ops []patchOp) bool {
 	return true
 }
 
-// stringField is a request field that must be present to count.
-func stringField(input []byte, key string) (string, bool) {
-	var m map[string]any
-	if json.Unmarshal(input, &m) != nil {
-		return "", false
+// Even a rejected record may name affected files. Inspect path fields
+// independently of decoding a known schema, including repeated keys.
+func resultPaths(r evidenceRow) []string {
+	if !r.result.Valid {
+		return nil
 	}
-	s, ok := m[key].(string)
-	return s, ok
+	d := json.NewDecoder(strings.NewReader(r.result.String))
+	var paths []string
+	var walk func(string) error
+	walk = func(key string) error {
+		t, err := d.Token()
+		if err != nil {
+			return err
+		}
+		switch t {
+		case json.Delim('{'), json.Delim('['):
+			for d.More() {
+				field := key
+				if t == json.Delim('{') {
+					k, err := d.Token()
+					if err != nil {
+						return err
+					}
+					field = strings.ToLower(k.(string))
+				}
+				if err := walk(field); err != nil {
+					return err
+				}
+			}
+			_, err = d.Token()
+		case nil:
+		default:
+			switch key {
+			case "filepath", "file_path", "path", "paths", "filepaths", "file_paths", "files":
+				if p, ok := t.(string); ok && p != "" {
+					paths = append(paths, resolvePath(p, r.cwd))
+				}
+			}
+		}
+		return err
+	}
+	// A truncated record still casts doubt on every path reached so far.
+	_ = walk("")
+	return paths
 }

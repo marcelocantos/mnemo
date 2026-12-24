@@ -95,7 +95,7 @@ func TestCollectEvidenceJudgesEachFile(t *testing.T) {
 	// The commands below are recognised only with POSIX paths.
 	posix := runtime.GOOS != "windows"
 	if posix {
-		// shell: a quoted heredoc is a certain write
+		// shell: a quoted heredoc supplies comparison bytes
 		tr.call("Bash", map[string]any{"command": "mkdir -p " + home + " && cat > " + p("heredoc") + " <<'EOF'\nhello\nEOF"}, nil)
 
 		// shell: written by a tool, then changed by a command that says nothing of the result
@@ -103,7 +103,7 @@ func TestCollectEvidenceJudgesEachFile(t *testing.T) {
 			map[string]any{"type": "create", "filePath": p("then-sed"), "content": "k=1\n"})
 		tr.call("Bash", map[string]any{"command": "sed -i '' 's/1/2/' " + p("then-sed")}, nil)
 
-		// shell: read-only commands cast no doubt
+		// shell: an inspection request cannot prove what ran
 		tr.call("Write", map[string]any{"file_path": p("then-cat"), "content": "k=1\n"},
 			map[string]any{"type": "create", "filePath": p("then-cat"), "content": "k=1\n"})
 		tr.call("Bash", map[string]any{"command": "cat " + p("then-cat") + " | wc -l && git -C " + cwd + " status"}, nil)
@@ -139,15 +139,17 @@ func TestCollectEvidenceJudgesEachFile(t *testing.T) {
 	want := []expect{
 		{"written", replay.VerdictComplete, "one\nTWO\n", ""},
 		{"edit-only", replay.VerdictNone, "", "no base"},
-		{"pre-image", replay.VerdictCompleteText, "a\nB\nc\n", ""},
-		{"read-whole", replay.VerdictCompleteText, "x\nY\n", ""},
+		{"pre-image", replay.VerdictPartial, "a\nB\nc\n", ""},
+		{"read-whole", replay.VerdictPartial, "x\nY\n", ""},
 		{"read-part", replay.VerdictNone, "", "no base"},
 	}
 	if posix {
+		// The subsequent shell commands could have touched every file.
+		want[0].verdict = replay.VerdictPartial
 		want = append(want,
-			expect{"heredoc", replay.VerdictComplete, "hello\n", ""},
+			expect{"heredoc", replay.VerdictPartial, "hello\n", ""},
 			expect{"then-sed", replay.VerdictPartial, "k=1\n", "sed"},
-			expect{"then-cat", replay.VerdictComplete, "k=1\n", ""})
+			expect{"then-cat", replay.VerdictPartial, "k=1\n", ""})
 	}
 	for _, w := range want {
 		r, ok := got[w.name]
@@ -178,7 +180,7 @@ func TestTimelineSpanningCallAndWorktreeAmbiguity(t *testing.T) {
 	tr.call("Bash", map[string]any{"command": "python3 generate.py"}, nil)
 	tr.entries[2]["timestamp"] = "2026-12-24T08:00:20Z"
 	tr.call("Write", map[string]any{"file_path": "settings", "content": "possible"}, nil)
-	tr.call("Write", map[string]any{"file_path": path, "content": "confirmed"}, nil)
+	tr.write(path, "confirmed")
 	tr.entries[5]["timestamp"] = "2026-12-24T08:00:21Z"
 	tr.entries[6]["timestamp"] = "2026-12-24T08:00:22Z"
 	storetest.WriteJSONL(t, dir, "repo", "replay-spanning", tr.entries)
@@ -217,7 +219,7 @@ func TestTimelineOtherSpellingOfThePath(t *testing.T) {
 	dir := t.TempDir()
 	tr := &transcript{entries: []map[string]any{storetest.MetaMsg("user", "go", "2026-12-24T08:00:00Z", dir, "master")}}
 	for _, p := range []string{"/tmp/replay/a", "/private/tmp/replay/a", "/tmp/replay/B", "/tmp/replay/b", "/tmp/replay/c"} {
-		tr.call("Write", map[string]any{"file_path": p, "content": p}, nil)
+		tr.write(p, p)
 	}
 	storetest.WriteJSONL(t, dir, "repo", "replay-spellings", tr.entries)
 	s := storetest.NewStore(t, dir)
@@ -284,7 +286,7 @@ func newTranscript(cwd string) *transcript {
 }
 
 func (tr *transcript) write(path, content string) {
-	tr.call("Write", map[string]any{"file_path": path, "content": content}, nil)
+	tr.call("Write", map[string]any{"file_path": path, "content": content}, map[string]any{"type": "create", "filePath": path, "content": content, "userModified": false})
 }
 
 func (tr *transcript) read(path, content string, start, num, total int) {
@@ -334,7 +336,7 @@ func TestEveryReadIsEvidence(t *testing.T) {
 	wantVerdicts(t, got, map[string]replay.Verdict{
 		p("lossy-whole"): replay.VerdictPartial, p("lossy-joined"): replay.VerdictNone,
 		p("deleted-image"): replay.VerdictNone, p("deleted-unknown"): replay.VerdictNone,
-		p("deleted-grok"): replay.VerdictNone, p("deleted-gone"): replay.VerdictDeleted,
+		p("deleted-grok"): replay.VerdictNone, p("deleted-gone"): replay.VerdictNone,
 		p("gone"): replay.VerdictPartial, p("failed"): replay.VerdictPartial,
 		p("image"): replay.VerdictPartial, p("unchanged"): replay.VerdictComplete,
 	})
@@ -395,7 +397,7 @@ func TestConfirmedPathIsNotDoubtedByItsOwnCall(t *testing.T) {
 
 	got := rebuildSessions(t, "", map[string]*transcript{"replay-confirmed": tr})
 	wantVerdicts(t, got, map[string]replay.Verdict{
-		actual("write"): replay.VerdictComplete, actual("edit"): replay.VerdictComplete, actual("multi"): replay.VerdictComplete,
+		actual("write"): replay.VerdictComplete, actual("edit"): replay.VerdictPartial, actual("multi"): replay.VerdictPartial,
 		asked("write"): replay.VerdictNone, asked("edit"): replay.VerdictNone, asked("multi"): replay.VerdictNone,
 	})
 }

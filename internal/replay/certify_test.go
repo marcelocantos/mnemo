@@ -29,6 +29,17 @@ func (tr *transcript) edit(path, old, new string, original any, at int, hunk []a
 	h := map[string]any{"oldStart": at, "newStart": at}
 	if hunk != nil {
 		h["lines"] = hunk
+		oldLines, newLines := 0, 0
+		for _, raw := range hunk {
+			line := raw.(string)
+			if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "-") {
+				oldLines++
+			}
+			if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "+") {
+				newLines++
+			}
+		}
+		h["oldLines"], h["newLines"] = oldLines, newLines
 	}
 	result["structuredPatch"] = []any{h}
 	tr.call("Edit", map[string]any{"file_path": path, "old_string": old, "new_string": new}, result)
@@ -284,7 +295,7 @@ func weakEvidenceNeverRaises(t *testing.T, unnamed bool) {
 		}
 	}
 	// The histories have to exercise something for this to mean anything.
-	if seen[replay.VerdictComplete] < 20 || seen[replay.VerdictNone] < 10 || seen[replay.VerdictDeleted] < 5 ||
+	if seen[replay.VerdictComplete] < 20 || seen[replay.VerdictNone] < 10 || seen[replay.VerdictDeleted] != 0 || seen[replay.VerdictPartial] < 5 ||
 		seen[replay.VerdictCompleteText] < 2 || lowered < 20 {
 		t.Fatalf("thin histories: %v, %d lowered", seen, lowered)
 	}

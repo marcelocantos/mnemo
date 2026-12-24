@@ -40,18 +40,17 @@ func cmdReplayFiles(args []string) {
 Rebuild files from what the transcripts record, into a quarantine tree,
 and say for each file how far the result can be trusted:
 
-  complete  a whole image of the file is recorded (a Write, a quoted
-            heredoc, an apply_patch add or your --seed-from copy) and every
-            later change is an edit that applied cleanly. This is the file
-            as of the time shown.
+  complete  a structured Claude Write records the bytes, or a verified
+            Edit builds on an exact image such as your --seed-from copy.
+            Every subsequent change is confirmed through the time shown.
   complete-text
             as complete, but the base is a whole-file Read or the pre-image
             an Edit result carries, which record lines and not carriage
             returns: a CRLF file comes back with LF. A byte-order mark is
             not recorded either.
-  partial   content was produced, but something is unaccounted for: a
-            shell command that may have changed the file, an edit that
-            did not apply, a result that disagrees. Compare before use.
+  partial   compare before use. The copy may contain proposed changes
+            that never ran. Shell commands, including quoted heredocs,
+            and unstructured results cannot certify file content.
   seed-only your --seed-from copy, with nothing recorded about the file
             after it. Not evidence it stayed the same: formatters,
             generators and tools change files without naming them.

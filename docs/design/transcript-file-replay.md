@@ -46,11 +46,11 @@ evidence, ordered by when the tool finished:
 
 | Evidence | From |
 |----------|------|
-| full | `Write`; a whole-file `Read` (Claude records the line count, so "whole" is known); the pre-image some `Edit` results carry; a `cat` heredoc with a quoted delimiter redirected to a certain path; a confirmed `apply_patch` add; an operator seed |
-| delta | `Edit`, `MultiEdit`, `search_replace`; a quoted heredoc append. The result's own old/new strings are used where recorded, and `replace_all` is honoured |
-| check | a partial `Read`; the hunk an `Edit` result reports |
-| opaque | an unverified command, an unresolved path, an unsupported patch or a failed or unanswered tool call |
-| absent | a delete |
+| full | A structured Claude Write, a whole text Read, the pre-image of a verified Edit, or an operator seed |
+| delta | A structured Claude Edit whose hunks explain the entire transition |
+| candidate | Proposed bytes from a request, heredoc, Codex Add or unconfirmed result, for comparison only |
+| check | A partial Read or a comparison from another spelling or session |
+| opaque | A shell command, unresolved path, unsupported patch or failed or unanswered call |
 
 | Verdict | Meaning |
 |---------|---------|
@@ -63,30 +63,26 @@ evidence, ordered by when the tool finished:
 
 ### The rule
 
-A verdict is earned by a chain and never assembled from what is missing.
-One loop, `Rebuild` in `evidence.go`, decides it. Only evidence marked
-`Link` may extend the chain, and in three ways only: a whole image, an
-edit that applies exactly to it, and a deletion. `Link` means the
-evidence names the file by the spelling being rebuilt, comes from the
-selected session and is confirmed by a tool result. It is false unless
-the collector sets it, so evidence of a new sort can only cast doubt.
+The certification table in [confirm.go](../../internal/replay/confirm.go)
+lists the only transcript records that can establish a file. Adding a
+record or widening a schema requires review. A call needs one matching
+result from the same session, the same operation and path, and an
+unambiguous structured success. For an Edit, old and new text and the
+replace-all setting must agree. Applying every hunk in order, including
+the unchanged prefix, gaps and tail, must account for the entire new file.
+An omitted or empty pre-image needs an earlier base.
 
-Everything else (partial and Grok reads, reads with no line total or an
-inconsistent one, images, unknown forms, `Edit` hunks, other spellings
-and sessions, paths guessed from the session directory, shell commands)
-can lower a verdict. It cannot raise one, fill a gap or supply a byte. In
-particular:
+A matching whole Read or pre-image leaves the representation unchanged,
+including a byte-order mark and CRLF. Doubt never changes which bytes a
+Read matches. A differing whole Read starts a new text image. Partial
+reads never join into a full image.
 
-- Partial reads are never joined into a file.
-- A hunk with no surviving line, or one that cannot be read, does not
-  show an empty file. It lowers the verdict.
-- An empty pre-image is ignored: Claude records `""` for some large
-  files it left out. A pre-image is otherwise the whole file (every one
-  in 30 days of local transcripts was under 10,000 characters, above
-  which it is omitted).
-- A `Read` or pre-image that matches the chain leaves a byte-exact
-  `complete` as it is. One that differs becomes the new base, as
-  `complete-text`.
+Replay first judges only confirmed content. If unconfirmed candidates
+remain, a second pass builds a comparison copy capped at `partial`.
+This copy can include a rejected request. It cannot influence how the
+first pass interprets later evidence. Every shell call casts doubt,
+including a command that looks like an inspection. An extra result path
+casts doubt on that file too.
 
 A later whole image supersedes gaps only when its request follows their
 known finish. Ties, overlapping calls and calls spanning a cutoff lower
@@ -127,7 +123,7 @@ a script ran, not what it wrote.
 
 - A program that changes a file without a tool call or command naming it
   leaves no trace. `complete` means consistent with everything recorded.
-- Commands outside the recognised literal subset can affect any path,
+- Shell commands can affect any path,
   even across worktrees. This sacrifices coverage. Consecutive unknown
   commands are represented by the last one between observations.
   Measured on 2026-12-23 (24 hours, 513 files, 16,489 `Bash` calls): 0
@@ -141,7 +137,7 @@ a script ran, not what it wrote.
   considered. Start the window early enough to include it.
 - Codex updates and moves lower confidence for each affected path.
   The legacy parser loses context and hunk boundaries. Judged replay
-  accepts literal additions only with confirmation of success.
+  offers literal additions for comparison only when the summary agrees.
 - Grok `read_file` results can contradict content but never serve as a
   base: they carry no line total and no final newline. Grok also numbers
   every tenth line, and only the first number is removed, so a read of

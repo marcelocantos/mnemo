@@ -4,6 +4,7 @@
 package replay
 
 import (
+	"encoding/json"
 	"math/rand/v2"
 	"path/filepath"
 	"strings"
@@ -22,11 +23,11 @@ func evAt(sec int, e Evidence) Evidence {
 }
 
 func full(sec int, body, origin string) Evidence {
-	return evAt(sec, Evidence{Kind: EvFull, Content: []byte(body), Origin: origin, Link: true})
+	return evAt(sec, Evidence{Kind: EvFull, Content: []byte(body), Origin: origin, link: true})
 }
 
 func delta(sec int, old, new string) Evidence {
-	return evAt(sec, Evidence{Kind: EvDelta, Old: old, New: new, Origin: "Edit", Link: true})
+	return evAt(sec, Evidence{Kind: EvDelta, Old: old, New: new, Origin: "Edit", link: true})
 }
 
 func opaque(sec int) Evidence {
@@ -138,16 +139,16 @@ func TestRebuildPartialReadsAreNeverJoined(t *testing.T) {
 }
 
 func TestRebuildAppendAndDelete(t *testing.T) {
-	app := evAt(2, Evidence{Kind: EvDelta, New: "c\n", Append: true, Origin: "shell heredoc append", Link: true})
+	app := evAt(2, Evidence{Kind: EvDelta, New: "c\n", Append: true, Origin: "shell heredoc append", candidate: true})
 	r := Rebuild(evPath, []Evidence{full(1, "a\nb\n", "shell heredoc write"), app})
-	if r.Verdict != VerdictComplete || string(r.Content) != "a\nb\nc\n" {
+	if r.Verdict != VerdictPartial || string(r.Content) != "a\nb\nc\n" {
 		t.Fatalf("append: verdict=%s content=%q", r.Verdict, r.Content)
 	}
 	r = Rebuild(evPath, []Evidence{app})
 	if r.Verdict != VerdictNone {
 		t.Fatalf("an append with no base gave %s", r.Verdict)
 	}
-	r = Rebuild(evPath, []Evidence{full(1, "a\n", "Write"), evAt(2, Evidence{Kind: EvAbsent, Origin: "Delete", Link: true})})
+	r = Rebuild(evPath, []Evidence{full(1, "a\n", "Write"), evAt(2, Evidence{Kind: EvAbsent, Origin: "Delete", link: true})})
 	if r.Verdict != VerdictDeleted || r.Content != nil {
 		t.Fatalf("delete: verdict=%s", r.Verdict)
 	}
@@ -227,7 +228,7 @@ func TestWindowCutoff(t *testing.T) {
 }
 
 func TestTruncationAndMissingEditAreNotBases(t *testing.T) {
-	row := evidenceRow{tool: "Read", filePath: evPath}
+	row := evidenceRow{tool: "Read", source: "claude", requests: 1, results: 1, filePath: evPath}
 	row.isErr.Valid = true
 	row.result.Valid = true
 	row.result.String = `{"type":"text","file":{"numLines":1,"totalLines":1,"startLine":1,"content":"` + strings.Repeat("x", maxExactLine) + `"}}`
@@ -239,13 +240,22 @@ func TestTruncationAndMissingEditAreNotBases(t *testing.T) {
 	if r := Rebuild(evPath, fileToolEvidence(evAt(1, Evidence{}), row)); r.Verdict != VerdictPartial {
 		t.Fatal(r.Verdict)
 	}
-	row.input.String = `{"old_string":"a","new_string":"b","replace_all":true}`
+	row.input.String = `{"file_path":"/home/u/.config/terms","old_string":"a","new_string":"b","replace_all":true}`
 	row.result.String = `{"originalFile":"aa","oldString":"a","newString":"b","replaceAll":false}`
 	if r := Rebuild(evPath, fileToolEvidence(evAt(1, Evidence{}), row)); r.Verdict != VerdictPartial {
 		t.Fatal(r.Verdict)
 	}
-	row.result.String = `{"originalFile":"aa","oldString":"a","newString":"b","replaceAll":true}`
-	if r := Rebuild(evPath, fileToolEvidence(evAt(1, Evidence{}), row)); r.Verdict != VerdictCompleteText || string(r.Content) != "bb" {
+	row.result.String = `{"filePath":"/home/u/.config/terms","originalFile":"aa","oldString":"a","newString":"b","replaceAll":true}`
+	if r := Rebuild(evPath, fileToolEvidence(evAt(1, Evidence{}), row)); r.Verdict != VerdictPartial {
+		t.Fatal(r)
+	}
+	row.result.String = `{"filePath":"/home/u/.config/terms","originalFile":"aa","oldString":"a","newString":"b","replaceAll":true,"structuredPatch":[{"oldStart":1,"newStart":1,"oldLines":1,"newLines":1,"lines":["-aa","\\ No newline at end of file","+bb","\\ No newline at end of file"]}]}`
+	// Use a native absolute path for the positive control on Windows.
+	row.filePath = filepath.Join(t.TempDir(), "terms")
+	pathJSON, _ := json.Marshal(row.filePath)
+	row.input.String = strings.ReplaceAll(row.input.String, `"/home/u/.config/terms"`, string(pathJSON))
+	row.result.String = strings.ReplaceAll(row.result.String, `"/home/u/.config/terms"`, string(pathJSON))
+	if r := Rebuild(row.filePath, fileToolEvidence(evAt(1, Evidence{}), row)); r.Verdict != VerdictCompleteText || string(r.Content) != "bb" {
 		t.Fatal(r)
 	}
 }
@@ -296,7 +306,7 @@ func TestRebuildInexactBytesAreNotComplete(t *testing.T) {
 		t.Errorf("whole-line deletion: %+v", r)
 	}
 	seen := evAt(2, Evidence{Kind: EvCheck, StartLine: 1, Lines: []string{"a"}, Origin: "read_file"})
-	if r := Rebuild(evPath, []Evidence{evAt(1, Evidence{Kind: EvAbsent, Origin: "Delete", Link: true}), seen}); r.Verdict == VerdictDeleted {
+	if r := Rebuild(evPath, []Evidence{evAt(1, Evidence{Kind: EvAbsent, Origin: "Delete", link: true}), seen}); r.Verdict == VerdictDeleted {
 		t.Errorf("a file read after its removal is still called deleted")
 	}
 }
@@ -333,20 +343,20 @@ func TestUnlinkedEvidenceNeverRaisesAVerdict(t *testing.T) {
 		switch rng.IntN(7) {
 		case 0, 1:
 			written = text()
-			return at(Evidence{Kind: EvFull, Link: true, Content: []byte(written), Origin: "Write"})
+			return at(Evidence{Kind: EvFull, link: true, Content: []byte(written), Origin: "Write"})
 		case 2:
 			// Often the Read shows just what was written.
 			seen := written
 			if seen == "" || rng.IntN(3) == 0 {
 				seen = text()
 			}
-			return at(Evidence{Kind: EvFull, Link: true, TextOnly: true, Content: []byte(strings.ReplaceAll(seen, "\r", "")), Origin: "Read"})
+			return at(Evidence{Kind: EvFull, link: true, TextOnly: true, Content: []byte(strings.ReplaceAll(seen, "\r", "")), Origin: "Read"})
 		case 3, 4:
-			return at(Evidence{Kind: EvDelta, Link: true, Old: pick(), New: pick(), Origin: "Edit"})
+			return at(Evidence{Kind: EvDelta, link: true, Old: pick(), New: pick(), Origin: "Edit"})
 		case 5:
-			return at(Evidence{Kind: EvAbsent, Link: true, Origin: "Delete"})
+			return at(Evidence{Kind: EvAbsent, link: true, Origin: "Delete"})
 		}
-		return at(Evidence{Kind: EvFull, Link: true, Seed: true, Content: []byte(text()), Origin: "seed"})
+		return at(Evidence{Kind: EvFull, link: true, Seed: true, Content: []byte(text()), Origin: "seed"})
 	}
 	unlinked := func() Evidence {
 		e := Evidence{Kind: kinds[rng.IntN(len(kinds))], Content: []byte("WEAK"), Old: pick(), New: "WEAK",
@@ -379,7 +389,7 @@ func TestUnlinkedEvidenceNeverRaisesAVerdict(t *testing.T) {
 			lowered++
 		}
 		if rank[a.Verdict] > rank[b.Verdict] || a.Verdict == VerdictDeleted && b.Verdict != VerdictDeleted ||
-			b.Content == nil && a.Content != nil || strings.Contains(string(a.Content), "WEAK") {
+			string(b.Content) != string(a.Content) || b.Content == nil && a.Content != nil || strings.Contains(string(a.Content), "WEAK") {
 			t.Fatalf("trial %d: %s %q became %s %q\n%+v", trial, b.Verdict, b.Content, a.Verdict, a.Content, mixed)
 		}
 	}

@@ -32,9 +32,13 @@ func TestReplayFilesManifest(t *testing.T) {
 		return []map[string]any{storetest.MetaMsg("user", "go", "2026-12-24T08:00:00Z", filepath.Join(home, dir), "master")}
 	}
 	call := func(id, tool, at, end string, input map[string]any) []map[string]any {
+		var result any
+		if tool == "Write" {
+			result = map[string]any{"type": "create", "filePath": input["file_path"], "content": input["content"], "userModified": false}
+		}
 		return []map[string]any{
 			{"type": "assistant", "timestamp": "2026-12-24T08:00:" + at + "Z", "message": map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": id, "name": tool, "input": input}}}},
-			{"type": "user", "timestamp": "2026-12-24T08:00:" + end + "Z", "message": map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": id, "content": "ok"}}}},
+			{"type": "user", "toolUseResult": result, "timestamp": "2026-12-24T08:00:" + end + "Z", "message": map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": id, "content": "ok"}}}},
 		}
 	}
 	tr := append(entries("worktree-a"), call("a", "Write", "01", "02", map[string]any{"file_path": a, "content": "before\n"})...)

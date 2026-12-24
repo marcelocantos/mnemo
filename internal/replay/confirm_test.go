@@ -163,7 +163,7 @@ func TestPatchNeedsItsOwnOperationAndPathConfirmed(t *testing.T) {
 		t.Errorf("an unconfirmed delete: %+v", r)
 	}
 	checkFiles(t, got, map[string]wantFile{
-		p("sound"): {replay.VerdictComplete, "new\n"}, p("sound-too"): {replay.VerdictComplete, "too\n"},
+		p("sound"): {replay.VerdictPartial, "new\n"}, p("sound-too"): {replay.VerdictPartial, "too\n"},
 	})
 }
 
@@ -204,17 +204,19 @@ func TestUnfinishedCommandsCertifyNothing(t *testing.T) {
 		tr.use("tu_1", "Bash", heredoc(name))
 		tr.answer(c.text, result, "tu_1")
 		tr.call("Bash", heredoc("sound"), map[string]any{"stdout": "", "stderr": "", "interrupted": false})
+		tr.write(p("verified"), "body\n")
 		got := rebuildBoth(t, tr)
+		notComplete(t, got, "", p("sound"))
 		notComplete(t, got, "", p(name))
 		if _, ok := got[filepath.ToSlash(p(name))]; !ok {
 			t.Errorf("%s: the file is not listed", name)
 		}
 		if name == "interrupted" || name == "qualified" || name == "not-object" {
 			// Finished, so a later write supersedes the doubt.
-			checkFiles(t, got, map[string]wantFile{p("sound"): {replay.VerdictComplete, "body\n"}})
+			checkFiles(t, got, map[string]wantFile{p("verified"): {replay.VerdictComplete, "body\n"}})
 		} else {
 			// Still running, so it may yet write over anything.
-			notComplete(t, got, "", p("sound"))
+			notComplete(t, got, "", p("verified"))
 		}
 	}
 
@@ -355,7 +357,7 @@ func TestAmendedRequestSuppliesNothing(t *testing.T) {
 	notComplete(t, got, "requested", p("write-hunk"), p("write-content-as-asked"), p("edit-no-strings"), p("multi-other"),
 		p("multi-other-edits"), p("multi-amended"), p("said-in-text"), p("write-said"), p("asked"), p("reported"), p("read-asked"), p("read-other"))
 	notComplete(t, got, "", p("write-no-flag"), p("stale"))
-	checkFiles(t, got, map[string]wantFile{p("applied"): {replay.VerdictComplete, "approved"}})
+	checkFiles(t, got, map[string]wantFile{p("applied"): {replay.VerdictPartial, "approved"}})
 }
 
 // Finding 6: adding doubt never raises what is claimed. A partial Read
@@ -385,8 +387,8 @@ func TestRunningCodexScriptIsUnfinished(t *testing.T) {
 	notComplete(t, rebuildBoth(t, tr), "", filepath.Join(dir, "later"))
 }
 
-// A command that only prints another's notice, or a sub-agent sent to the
-// background, leaves nothing running that could write unrecorded.
+// A quoted notice does not leave a command running. Conflicting amendment
+// text disqualifies its own write, but not an independent later write.
 func TestQuotedNoticesDoNotCastDoubt(t *testing.T) {
 	dir := t.TempDir()
 	tr := newTranscript(dir)
@@ -402,7 +404,7 @@ func TestQuotedNoticesDoNotCastDoubt(t *testing.T) {
 		map[string]any{"type": "create", "filePath": filepath.Join(dir, "quoting"), "content": "q\n", "userModified": false})
 	tr.write(filepath.Join(dir, "later"), "x\n")
 	checkFiles(t, rebuildBoth(t, tr), map[string]wantFile{
-		filepath.Join(dir, "later"): {replay.VerdictComplete, "x\n"}, filepath.Join(dir, "quoting"): {replay.VerdictComplete, "q\n"},
+		filepath.Join(dir, "later"): {replay.VerdictComplete, "x\n"}, filepath.Join(dir, "quoting"): {replay.VerdictPartial, "q\n"},
 	})
 }
 
@@ -422,7 +424,9 @@ func TestUnconfirmedCallsClaimNothing(t *testing.T) {
 }
 
 func spoiledClaimsNothing(t *testing.T, kind int) {
-	const files = 30
+	// More histories keep the positive controls populated now that Adds
+	// can only be partial. The first 30 retain the original seed.
+	const files = 90
 	dir := t.TempDir()
 	name := func(i int) string { return filepath.Join(dir, fmt.Sprintf("f%03d", i)) }
 	plain, mixed := newTranscript(dir), newTranscript(dir)
