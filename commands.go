@@ -38,7 +38,7 @@ var otherCommands = map[string]struct {
 	"resume":               {cmdResume, "Open a terminal tab resuming a session"},
 	"budget":               {cmdBudget, "Spend, projection and throttle state"},
 	"edge":                 {cmdEdge, "Manage federation edges"},
-	"replay-files":         {cmdReplayFiles, "Re-ingest transcript files"},
+	"replay-files":         {cmdReplayFiles, "Rebuild files from transcript history, with a verdict per file"},
 	"dedupe-entries":       {cmdDedupeEntries, "Remove duplicate entries rows (daemon must be stopped)"},
 }
 

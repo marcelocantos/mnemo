@@ -52,6 +52,8 @@ type evalResult struct {
 	Applied  int            `json:"applied"`
 	Skipped  map[string]int `json:"skipped,omitempty"`
 	Keys     int            `json:"keys"`
+	Kinds    map[string]int `json:"kinds,omitempty"`
+	Base     string         `json:"base,omitempty"`
 	Err      string         `json:"err,omitempty"`
 }
 
@@ -61,6 +63,7 @@ func main() {
 	work := flag.String("work", "", "scratch directory for rebuilt files (must exist, outside any git work tree)")
 	out := flag.String("out", "", "results JSON")
 	floor := flag.String("floor", "2026-12-01T00:00:00Z", "earliest transcript time to consider")
+	engine := flag.String("engine", "evidence", "evidence (judged rebuild) or ops (the op-timeline engine, no judgement)")
 	flag.Parse()
 	if *casesPath == "" || *work == "" || *out == "" {
 		flag.Usage()
@@ -90,7 +93,15 @@ func main() {
 	defer db.Close()
 
 	t0 := time.Now()
-	src, err := load(db, floorT, maxEnd)
+	var src rebuilder
+	switch *engine {
+	case "ops":
+		src, err = load(db, floorT, maxEnd)
+	case "evidence":
+		src, err = loadEvidence(db, floorT, maxEnd, cases)
+	default:
+		err = fmt.Errorf("unknown engine %q", *engine)
+	}
 	must(err)
 	fmt.Fprintf(os.Stderr, "loaded evidence for %s..%s in %s\n",
 		floorT.Format(time.RFC3339), maxEnd.Format(time.RFC3339), time.Since(t0).Round(time.Second))
@@ -110,6 +121,10 @@ func main() {
 	must(err)
 	must(os.WriteFile(*out, enc, 0o644))
 	fmt.Fprintf(os.Stderr, "%d results -> %s\n", len(results), *out)
+}
+
+type rebuilder interface {
+	rebuild(c evalCase, mode, dir string) evalResult
 }
 
 func parseTime(s string) time.Time {

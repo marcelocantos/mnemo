@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/marcelocantos/mnemo/internal/replay"
@@ -29,30 +30,47 @@ func cmdReplayFiles(args []string) {
 	seedFrom := fs.String("seed-from", "", "pre-image dir, git rev, or stash ref (tried first per path)")
 	noSeed := fs.Bool("no-seed", false, "disable all forensics pre-image sources (Write/patch timeline only)")
 	jsonOut := fs.Bool("json", false, "emit machine-readable report JSON")
+	var paths multiFlag
+	fs.Var(&paths, "path", "absolute file path to rebuild (repeatable; default: every file written in scope)")
+	seedTime := fs.String("seed-time", "", "RFC3339 time the --seed-from tree is a copy of (e.g. the backup time)")
+	legacy := fs.Bool("legacy", false, "use the op-timeline engine, which gives no per-file verdict")
 	fs.Usage = func() {
 		fmt.Fprint(os.Stderr, `usage: mnemo replay-files [flags]
 
-Forensics recovery: reconstruct agent file activity into a quarantine tree,
-seeding missing pre-images from every available source (git worktree/commit/
-stash, Grok rewind_points, Claude file-history, stitched Read tool_results),
-then applying Write/patch/delete ops in timestamp order.
+Rebuild files from what the transcripts record, into a quarantine tree,
+and say for each file how far the result can be trusted:
 
-See docs/design/transcript-file-replay.md.
+  complete  a full image of the file is recorded (a Write, a whole-file
+            Read, the pre-image an Edit result carries, a quoted heredoc,
+            or your --seed-from copy) and every later change is an edit
+            that applied cleanly. This is the file as of the time shown.
+  partial   content was produced, but something is unaccounted for: a
+            shell command that may have changed the file, an edit that
+            did not apply, a result that disagrees. Compare before use.
+  none      the transcripts mention the file but hold no full image.
+  deleted   the last thing recorded is its removal.
 
-  --session <id>       replay one session (optional with --since/--until)
-  --since / --until    time window (intra- or multi-session)
-  --repo / --source    optional filters
+Nothing is ever written outside --out. Read <out>/manifest.tsv first.
+
+  --since / --until    time window (required unless --session)
+  --session <id>       one session
+  --path <abs>         rebuild only this file (repeatable)
+  --seed-from <dir>    a tree holding earlier copies at their absolute
+                       paths: "/" for the live disk after a restore, or
+                       the root of a mounted backup
+  --seed-time <t>      when that tree was captured (required with
+                       --seed-from); edits after it are replayed onto it
   --out <dir>          quarantine root (default ~/.mnemo/replay/<run-id>)
-  --seed-from <ref>    explicit pre-image: directory, git rev, or stash@{n}
-  --no-seed            Write/patch only (legacy MVP behaviour)
-  --dry-run            list planned ops without writing
-  --allow-live-tree    override git worktree guard (dangerous)
-  --json               print report as JSON
+  --dry-run            judge without writing files
+  --json               print the report as JSON
+  --legacy             op-timeline engine (git/stash/rewind seeding, no
+                       verdicts); also --repo --source --no-seed
+                       --allow-live-tree
 
 Examples:
-  mnemo replay-files --session 01a013f8 --dry-run
-  mnemo replay-files --session 01a013f8 --seed-from HEAD
-  mnemo replay-files --since 2026-08-01T00:00:00Z --until 2026-08-26T00:00:00Z --source cursor
+  mnemo replay-files --since 2026-12-23T08:45:00Z --until 2026-12-24T08:12:00Z \
+      --seed-from / --seed-time 2026-12-23T08:45:00Z
+  mnemo replay-files --since 2026-12-01T00:00:00Z --path ~/.config/app/settings.json
 `)
 	}
 	_ = fs.Parse(args)
@@ -94,6 +112,12 @@ Examples:
 	}
 
 	rdb := replay.NewDB(db)
+	if !*legacy {
+		os.Exit(runJudgedReplay(rdb, judgedOpts{
+			scope: scope, paths: paths, seedFrom: *seedFrom, seedTime: *seedTime,
+			out: *out, home: home, dryRun: *dryRun, allowLive: *allowLive, jsonOut: *jsonOut,
+		}))
+	}
 	ops, warns, err := rdb.CollectOps(scope)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "replay-files: collect: %v\n", err)
@@ -153,4 +177,186 @@ Examples:
 	if report.OpsFailed > 0 {
 		os.Exit(1)
 	}
+}
+
+type multiFlag []string
+
+func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
+func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
+
+type judgedOpts struct {
+	scope     replay.Scope
+	paths     []string
+	seedFrom  string
+	seedTime  string
+	out       string
+	home      string
+	dryRun    bool
+	allowLive bool
+	jsonOut   bool
+}
+
+// judgedFile is one row of the report.
+type judgedFile struct {
+	Verdict  replay.Verdict `json:"verdict"`
+	Path     string         `json:"path"`
+	Bytes    int            `json:"bytes"`
+	Lines    int            `json:"lines"`
+	AsOf     string         `json:"as_of"`
+	Base     string         `json:"base,omitempty"`
+	BaseTime string         `json:"base_time,omitempty"`
+	Edits    int            `json:"edits_applied"`
+	Checks   int            `json:"checks_passed"`
+	Staged   string         `json:"staged,omitempty"`
+	Reasons  []string       `json:"reasons,omitempty"`
+	Notes    []string       `json:"notes,omitempty"`
+}
+
+func runJudgedReplay(rdb *replay.DB, o judgedOpts) int {
+	fail := func(format string, args ...any) int {
+		fmt.Fprintf(os.Stderr, "replay-files: "+format+"\n", args...)
+		return 1
+	}
+	if o.scope.Repo != "" || o.scope.Source != "" {
+		return fail("--repo and --source apply only with --legacy")
+	}
+	es := replay.EvidenceScope{Since: o.scope.Since, Until: o.scope.Until, SessionID: o.scope.SessionID}
+	for _, p := range o.paths {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return fail("--path %s: %v", p, err)
+		}
+		es.Paths = append(es.Paths, abs)
+	}
+	var seedAt time.Time
+	if o.seedFrom != "" {
+		fi, err := os.Stat(o.seedFrom)
+		if err != nil || !fi.IsDir() {
+			return fail("--seed-from %s: not a directory (git revisions need --legacy)", o.seedFrom)
+		}
+		if o.seedTime == "" {
+			return fail("--seed-from needs --seed-time: without knowing when the copy was taken, edits cannot be placed after it")
+		}
+		if seedAt, err = time.Parse(time.RFC3339, o.seedTime); err != nil {
+			return fail("--seed-time: %v", err)
+		}
+	}
+
+	byPath, err := rdb.CollectEvidence(es)
+	if err != nil {
+		return fail("collect: %v", err)
+	}
+	for _, p := range es.Paths {
+		if _, ok := byPath[p]; !ok {
+			byPath[p] = nil // asked for; report it even with no evidence
+		}
+	}
+	if o.seedFrom != "" {
+		for p := range byPath {
+			body, err := os.ReadFile(filepath.Join(o.seedFrom, p))
+			if err != nil {
+				continue
+			}
+			byPath[p] = append(byPath[p], replay.SeedEvidence(p, body, seedAt, o.seedFrom+" as of "+o.seedTime))
+		}
+	}
+	results := replay.RebuildAll(byPath)
+
+	outDir := o.out
+	if outDir == "" {
+		outDir = filepath.Join(o.home, ".mnemo", "replay", time.Now().UTC().Format("20060102T150405Z"))
+	}
+	if !o.dryRun {
+		if err := os.MkdirAll(outDir, 0o755); err != nil {
+			return fail("mkdir out: %v", err)
+		}
+		if inside, root := replay.IsInsideGitWorkTree(outDir); inside && !o.allowLive {
+			return fail("%s is inside the git work tree %s; choose another --out", outDir, root)
+		}
+	}
+
+	counts := map[replay.Verdict]int{}
+	var files []judgedFile
+	for _, r := range results {
+		counts[r.Verdict]++
+		f := judgedFile{Verdict: r.Verdict, Path: r.Path, Bytes: len(r.Content), Base: r.Base,
+			Edits: r.DeltasApplied, Checks: r.ChecksPassed, Reasons: r.Reasons, Notes: r.Notes}
+		if len(r.Content) > 0 {
+			f.Lines = strings.Count(string(r.Content), "\n")
+		}
+		if !r.AsOf.IsZero() {
+			f.AsOf = r.AsOf.UTC().Format(time.RFC3339)
+		}
+		if !r.BaseTime.IsZero() {
+			f.BaseTime = r.BaseTime.UTC().Format(time.RFC3339)
+		}
+		if r.Content != nil && !o.dryRun {
+			// The absolute path under <out>/files cannot collide with
+			// another file and cannot leave the quarantine.
+			full, err := replay.QuarantinePath(filepath.Join(outDir, "files"), strings.TrimPrefix(filepath.ToSlash(r.Path), "/"))
+			if err == nil {
+				err = os.MkdirAll(filepath.Dir(full), 0o755)
+			}
+			if err == nil {
+				err = os.WriteFile(full, r.Content, 0o600)
+			}
+			if err != nil {
+				return fail("stage %s: %v", r.Path, err)
+			}
+			f.Staged = full
+		}
+		files = append(files, f)
+	}
+
+	if !o.dryRun {
+		var tsv strings.Builder
+		tsv.WriteString("verdict\tpath\tbytes\tlines\tas_of\tbase\tedits_applied\tchecks_passed\tfirst_reason\n")
+		for _, f := range files {
+			first := ""
+			if len(f.Reasons) > 0 {
+				first = fmt.Sprintf("%s (%d in all)", f.Reasons[0], len(f.Reasons))
+			}
+			fmt.Fprintf(&tsv, "%s\t%s\t%d\t%d\t%s\t%s\t%d\t%d\t%s\n", f.Verdict, f.Path, f.Bytes, f.Lines,
+				f.AsOf, f.Base, f.Edits, f.Checks, strings.ReplaceAll(first, "\t", " "))
+		}
+		if err := os.WriteFile(filepath.Join(outDir, "manifest.tsv"), []byte(tsv.String()), 0o600); err != nil {
+			return fail("manifest: %v", err)
+		}
+		enc, _ := json.MarshalIndent(files, "", "  ")
+		if err := os.WriteFile(filepath.Join(outDir, "report.json"), enc, 0o600); err != nil {
+			return fail("report: %v", err)
+		}
+	}
+
+	if o.jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(files)
+		return 0
+	}
+	fmt.Printf("replay-files: %d files: %d complete, %d partial, %d none, %d deleted\n", len(files),
+		counts[replay.VerdictComplete], counts[replay.VerdictPartial], counts[replay.VerdictNone], counts[replay.VerdictDeleted])
+	if o.dryRun {
+		fmt.Println("  dry run: nothing written")
+	} else {
+		fmt.Printf("  staged under %s\n  read %s first\n", filepath.Join(outDir, "files"), filepath.Join(outDir, "manifest.tsv"))
+	}
+	for _, f := range files {
+		fmt.Printf("  %-8s %s", f.Verdict, f.Path)
+		if f.AsOf != "" {
+			fmt.Printf("  (as of %s)", f.AsOf)
+		}
+		fmt.Println()
+		for i, why := range f.Reasons {
+			if i == 3 {
+				fmt.Printf("             … %d more in report.json\n", len(f.Reasons)-3)
+				break
+			}
+			fmt.Printf("             %s\n", why)
+		}
+	}
+	if counts[replay.VerdictPartial]+counts[replay.VerdictNone] > 0 {
+		fmt.Println("  only files marked complete are the file as it stood; compare the rest before using them")
+	}
+	return 0
 }
