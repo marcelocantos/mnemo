@@ -78,9 +78,11 @@ type Evidence struct {
 	Origin     string // human-readable: "Write", "Read (whole file)", "shell: git checkout"
 	// The collector can offer comparison bytes without certifying them.
 	// Neither flag set means a witness that can never change the image.
-	link      bool
-	candidate bool
-	hunks     []claudeHunk
+	link        bool
+	candidate   bool
+	rejection   string // why a structured candidate could not certify
+	hunks       []claudeHunk
+	writeUpdate bool // writes a new text image, with uncertain byte representation
 	// Seed marks a full image supplied by the operator, not seen in a
 	// transcript.
 	Seed bool
@@ -360,7 +362,11 @@ func rebuild(path string, evs []Evidence, comparison bool) (FileResult, bool) {
 			case e.candidate && !comparison:
 				pending = true
 				deleted = false
-				unsure(e, "%s has no matching structured success record", e.Origin)
+				why := e.rejection
+				if why == "" {
+					why = "no matching structured success record"
+				}
+				unsure(e, "%s: %s", e.Origin, why)
 				if !have && e.Kind == EvDelta {
 					note(e, "%s has no base", e.Origin)
 				}
@@ -373,6 +379,7 @@ func rebuild(path string, evs []Evidence, comparison bool) (FileResult, bool) {
 				if have && e.TextOnly && (body == content || body == asRead(content)) {
 					r.ChecksPassed++
 				} else {
+					e.TextOnly = e.TextOnly || e.writeUpdate
 					setFull(e, body)
 					pending = false
 					seedOnly = e.Seed
@@ -415,7 +422,7 @@ func rebuild(path string, evs []Evidence, comparison bool) (FileResult, bool) {
 		r.Notes = append(r.Notes, "no change to this file is recorded after the seed; files are also changed by programs that never name them")
 	case have && complete() && textOnly:
 		r.Verdict = VerdictCompleteText
-		r.Notes = append(r.Notes, "the base records text only and may omit a byte-order mark or normalize line endings")
+		r.Notes = append(r.Notes, "the base records text only and may differ in encoding, byte-order mark or line endings")
 	case have && complete():
 		r.Verdict = VerdictComplete
 	case have:

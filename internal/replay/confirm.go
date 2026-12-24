@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -138,7 +139,7 @@ func validEdits(pre string, call []Evidence) bool {
 
 // transition checks the entire diff, including every unchanged span.
 // Keep line terminators so that an EOF assertion is checked on both sides.
-// Claude sometimes expands leading tabs on the old side for display.
+// Claude expands leading tabs on both sides of a hunk for display.
 func transition(pre, post string, hunks []claudeHunk) bool {
 	old, new := strings.SplitAfter(pre, "\n"), strings.SplitAfter(post, "\n")
 	if old[len(old)-1] == "" {
@@ -163,6 +164,23 @@ func transition(pre, post string, hunks []claudeHunk) bool {
 			i++
 			j++
 		}
+		// A context line must be unchanged in the actual images, even
+		// when a tab and two spaces would display identically.
+		x, y := i, j
+		for _, l := range h.Lines {
+			switch l[0] {
+			case ' ':
+				if x >= len(old) || y >= len(new) || old[x] != new[y] {
+					return false
+				}
+				x++
+				y++
+			case '-':
+				x++
+			case '+':
+				y++
+			}
+		}
 		for k, l := range a.lines {
 			if !a.noEOL || k < len(a.lines)-1 {
 				l += "\n"
@@ -176,7 +194,7 @@ func transition(pre, post string, hunks []claudeHunk) bool {
 			if !b.noEOL || k < len(b.lines)-1 {
 				l += "\n"
 			}
-			if j >= len(new) || new[j] != l {
+			if j >= len(new) || new[j] != l && tabsShown(new[j]) != l {
 				return false
 			}
 			j++
@@ -188,30 +206,39 @@ func transition(pre, post string, hunks []claudeHunk) bool {
 // object accepts an exact vocabulary, including case, at most once per
 // field. encoding/json by itself folds case and takes the last duplicate.
 // Only originalFile may be null (an omitted pre-image).
-func object(raw, fields string) (map[string]json.RawMessage, bool) {
+func object(raw, fields string) (map[string]json.RawMessage, string) {
 	d := json.NewDecoder(strings.NewReader(raw))
+	const malformed = "malformed object"
 	if t, err := d.Token(); err != nil || t != json.Delim('{') {
-		return nil, false
+		return nil, malformed
 	}
 	allowed := strings.Fields(fields)
 	out := map[string]json.RawMessage{}
 	for d.More() {
 		t, err := d.Token()
 		k, ok := t.(string)
-		if err != nil || !ok || !slices.Contains(allowed, k) || out[k] != nil {
-			return nil, false
+		if err != nil || !ok {
+			return nil, malformed
+		}
+		if !slices.Contains(allowed, k) {
+			return nil, "unknown field " + strconv.Quote(k)
+		}
+		if out[k] != nil {
+			return nil, "duplicate field " + strconv.Quote(k)
 		}
 		var v json.RawMessage
 		if d.Decode(&v) != nil || string(v) == "null" && k != "originalFile" {
-			return nil, false
+			return nil, "invalid value for " + strconv.Quote(k)
 		}
 		out[k] = v
 	}
 	if _, err := d.Token(); err != nil {
-		return nil, false
+		return nil, malformed
 	}
-	_, err := d.Token()
-	return out, err == io.EOF
+	if _, err := d.Token(); err != io.EOF {
+		return nil, malformed
+	}
+	return out, ""
 }
 
 type recordRule struct {
@@ -221,9 +248,11 @@ type recordRule struct {
 
 // The only transcript records that may certify content. Adding a row or
 // widening a schema requires review. Each row also requires a unique,
-// successful, finished pair, the same file and the checks in confirms.
+// successful, finished pair, the same file and the checks in confirmationRejection.
 // Edit hunks are checked against the actual chain in Rebuild.
 var certification = map[[2]string]recordRule{
+	// memdirStamped is outside the schema. A memory stamp may change
+	// the written content, and the record does not prove those bytes.
 	{"claude", "Write"}: {"file_path content", "type filePath content originalFile structuredPatch userModified", func(c *claudeResult, in map[string]json.RawMessage) bool {
 		var body string
 		if c.Content == nil || json.Unmarshal(in["content"], &body) != nil || body != *c.Content {
@@ -237,7 +266,9 @@ var certification = map[[2]string]recordRule{
 		}
 		return false
 	}},
-	{"claude", "Edit"}: {"file_path old_string new_string replace_all", "filePath oldString newString replaceAll originalFile structuredPatch userModified contentNotInModelContext staleRecovered", func(c *claudeResult, in map[string]json.RawMessage) bool {
+	// nearbyLines is context for display. Actual replacement strings,
+	// the pre-image and the structured patch still decide the transition.
+	{"claude", "Edit"}: {"file_path old_string new_string replace_all", "filePath oldString newString replaceAll originalFile structuredPatch userModified contentNotInModelContext staleRecovered nearbyLines", func(c *claudeResult, in map[string]json.RawMessage) bool {
 		var old, new string
 		var all bool
 		return c.OldString != nil && c.NewString != nil && c.ReplaceAll != nil &&
@@ -245,68 +276,84 @@ var certification = map[[2]string]recordRule{
 			json.Unmarshal(in["new_string"], &new) == nil && new == *c.NewString &&
 			(in["replace_all"] == nil || json.Unmarshal(in["replace_all"], &all) == nil) && all == *c.ReplaceAll && len(c.StructuredPatch) > 0
 	}},
-	{"claude", "Read"}: {"file_path offset limit", "type file", func(c *claudeResult, _ map[string]json.RawMessage) bool {
+	// allow_large changes the size permission only. The result still
+	// has to contain every line and pass the same truncation checks.
+	{"claude", "Read"}: {"file_path offset limit allow_large", "type file", func(c *claudeResult, _ map[string]json.RawMessage) bool {
 		return c.Type == "text" && c.File != nil && c.File.StartLine == 1 && c.File.NumLines == c.File.TotalLines && !c.File.Truncated
 	}},
 }
 
-func confirms(r evidenceRow, c *claudeResult, path string) bool {
+// confirmationRejection is empty only for a certified record.
+func confirmationRejection(r evidenceRow, c *claudeResult, path string) string {
 	rule, ok := certification[[2]string{r.source, r.tool}]
 	if !ok || c == nil || !succeeded(r) || r.requests != 1 || r.results != 1 || c.UserModified || c.StaleRecovered {
-		return false
+		return "no matching structured success record"
 	}
-	in, ok := object(r.input.String, rule.input)
+	in, why := object(r.input.String, rule.input)
+	if why != "" {
+		return "request: " + why
+	}
 	var requested string
-	if !ok || json.Unmarshal(in["file_path"], &requested) != nil || !filepath.IsAbs(path) || strings.ContainsRune(path, 0) {
-		return false
+	if json.Unmarshal(in["file_path"], &requested) != nil || !filepath.IsAbs(path) || strings.ContainsRune(path, 0) {
+		return "invalid request path"
 	}
 	asked := resolvePath(requested, r.cwd)
 	if (r.filePath != "" && resolvePath(r.filePath, r.cwd) != asked) || aliasKey(asked) != aliasKey(path) {
-		return false
+		return "request names a different file"
 	}
-	fields, ok := object(r.result.String, rule.result)
-	if !ok {
-		return false
+	fields, why := object(r.result.String, rule.result)
+	if why != "" {
+		return "result: " + why
 	}
 	reported := c.FilePath
 	if r.tool == "Read" {
-		if _, ok := object(string(fields["file"]), "filePath content numLines startLine totalLines truncatedByTokenCap"); !ok || c.File == nil {
-			return false
+		if _, why := object(string(fields["file"]), "filePath content numLines startLine totalLines truncatedByTokenCap"); why != "" {
+			return "result.file: " + why
+		}
+		if c.File == nil {
+			return "missing Read result file"
 		}
 		var offset, limit int
+		var allowLarge bool
+		if v := in["allow_large"]; v != nil && json.Unmarshal(v, &allowLarge) != nil {
+			return "invalid Read allow_large"
+		}
 		if v := in["offset"]; v != nil && (json.Unmarshal(v, &offset) != nil || offset < 0 || offset > 1) {
-			return false
+			return "invalid whole Read offset"
 		}
 		if v := in["limit"]; v != nil && (json.Unmarshal(v, &limit) != nil || limit < c.File.NumLines) {
-			return false
+			return "invalid whole Read limit"
 		}
 		reported = c.File.FilePath
 	} else {
-		// A conflicting or unrecognised status beside the record is not a success.
-		text := strings.TrimSpace(r.resText.String)
+		const currentContext = " (file state is current in your context — no need to Read it back)"
+		text := r.resText.String
 		status := "The file " + reported + " has been updated successfully."
 		if r.tool == "Write" && c.Type == "create" {
 			status = "File created successfully at: " + reported
 		}
-		if text != "" && text != "ok" && text != status {
-			return false
+		if text != status && text != status+currentContext {
+			return "unrecognised success status"
 		}
 	}
 	if resolvePath(reported, r.cwd) != path {
-		return false
+		return "result names a different file"
 	}
 	if raw := fields["structuredPatch"]; raw != nil {
 		var hunks []json.RawMessage
 		if json.Unmarshal(raw, &hunks) != nil {
-			return false
+			return "invalid structuredPatch"
 		}
 		for _, h := range hunks {
-			if _, ok := object(string(h), "oldStart oldLines newStart newLines lines"); !ok {
-				return false
+			if _, why := object(string(h), "oldStart oldLines newStart newLines lines"); why != "" {
+				return "result.structuredPatch: " + why
 			}
 		}
 	}
-	return rule.agrees(c, in)
+	if !rule.agrees(c, in) {
+		return "request and result do not describe the same operation"
+	}
+	return ""
 }
 
 // patchOps lists the file operations of an apply_patch, in order.

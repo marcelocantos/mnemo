@@ -30,7 +30,19 @@ func (tr *transcript) stamp() string {
 // call records a tool_use and its result. result is the toolUseResult
 // object Claude Code stores beside the result, or nil.
 func (tr *transcript) call(tool string, input map[string]any, result map[string]any) {
-	tr.callSaying(tool, input, "ok", false, result)
+	var status string
+	path, _ := result["filePath"].(string)
+	switch tool {
+	case "Write":
+		if result["type"] == "create" {
+			status = "File created successfully at: " + path
+		} else {
+			status = "The file " + path + " has been updated successfully."
+		}
+	case "Edit":
+		status = "The file " + path + " has been updated successfully."
+	}
+	tr.callSaying(tool, input, status, false, result)
 }
 
 // callSaying is call with the text and error flag of the tool result.

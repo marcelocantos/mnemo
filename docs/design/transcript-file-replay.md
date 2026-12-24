@@ -55,22 +55,29 @@ evidence, ordered by when the tool finished:
 | Verdict | Meaning |
 |---------|---------|
 | `complete` | a full image, then only deltas that applied cleanly and agreed with every check. Byte-exact as of the time shown |
-| `complete-text` | the same, but the base is a `Read` or an `Edit` pre-image, which record lines and not carriage returns |
+| `complete-text` | the text is complete. A Write update, whole Read or verified Edit pre-image can differ from disk in encoding, byte-order mark or line endings |
 | `partial` | content was produced and something is unaccounted for; the reasons are listed |
 | `seed-only` | the operator's seed with nothing recorded after it |
 | `none` | the file is mentioned but no full image of it is recorded |
-| `deleted` | the last thing recorded is its removal |
 
 ### The rule
 
 The certification table in [confirm.go](../../internal/replay/confirm.go)
-lists the only transcript records that can establish a file. Adding a
-record or widening a schema requires review. A call needs one matching
+lists the three transcript operations that can establish a base: a
+structured Write, an Edit with a verified pre-image, and a whole Read.
+The operator's timestamped seed is a fourth way to establish a base.
+Adding a record or widening a schema requires review. A call needs one matching
 result from the same session, the same operation and path, and an
 unambiguous structured success. For an Edit, old and new text and the
 replace-all setting must agree. Applying every hunk in order, including
 the unchanged prefix, gaps and tail, must account for the entire new file.
-An omitted or empty pre-image needs an earlier base.
+An omitted or empty pre-image needs an earlier base. Claude omits a
+pre-image over about 10,000 characters. The exact Write and Edit success
+lines may carry Claude's file-state-in-context suffix.
+
+A Write update can establish complete text. Its record holds the
+requested text and a diff, with no indication of how the existing file
+was encoded or which line endings the write used.
 
 A matching whole Read or pre-image leaves the representation unchanged,
 including a byte-order mark and CRLF. Doubt never changes which bytes a
@@ -87,7 +94,8 @@ casts doubt on that file too.
 A later whole image supersedes gaps only when its request follows their
 known finish. Ties, overlapping calls and calls spanning a cutoff lower
 confidence. An unanswered writer has no known finish. A read that found
-no file agrees only with a deletion. Use an empty quarantine directory.
+no file casts doubt on a previously rebuilt image. Transcript evidence
+does not produce a deletion verdict. Use an empty quarantine directory.
 Existing files are never replaced.
 
 ### Historical measurements before the review fixes

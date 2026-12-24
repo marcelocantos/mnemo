@@ -249,7 +249,7 @@ func TestSharedToolUseIDCertifiesNothing(t *testing.T) {
 	tr = newTranscript(dir)
 	tr.use("tu_a", "Write", input("shared-record-a"))
 	tr.use("tu_b", "Write", input("shared-record-b"))
-	tr.answer("ok", map[string]any{"type": "create", "filePath": p("shared-record-a"), "content": "body\n"}, "tu_a", "tu_b")
+	tr.answer("File created successfully at: "+p("shared-record-a"), map[string]any{"type": "create", "filePath": p("shared-record-a"), "content": "body\n"}, "tu_a", "tu_b")
 	notComplete(t, rebuildBoth(t, tr), "body", p("shared-record-a"), p("shared-record-b"))
 }
 

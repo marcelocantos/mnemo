@@ -33,12 +33,14 @@ func TestReplayFilesManifest(t *testing.T) {
 	}
 	call := func(id, tool, at, end string, input map[string]any) []map[string]any {
 		var result any
+		var status string
 		if tool == "Write" {
+			status = "File created successfully at: " + input["file_path"].(string) + " (file state is current in your context — no need to Read it back)"
 			result = map[string]any{"type": "create", "filePath": input["file_path"], "content": input["content"], "userModified": false}
 		}
 		return []map[string]any{
 			{"type": "assistant", "timestamp": "2026-12-24T08:00:" + at + "Z", "message": map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": id, "name": tool, "input": input}}}},
-			{"type": "user", "toolUseResult": result, "timestamp": "2026-12-24T08:00:" + end + "Z", "message": map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": id, "content": "ok"}}}},
+			{"type": "user", "toolUseResult": result, "timestamp": "2026-12-24T08:00:" + end + "Z", "message": map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": id, "content": status}}}},
 		}
 	}
 	tr := append(entries("worktree-a"), call("a", "Write", "01", "02", map[string]any{"file_path": a, "content": "before\n"})...)

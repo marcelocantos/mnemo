@@ -454,9 +454,10 @@ func (d *DB) CollectTimeline(scope EvidenceScope) (*Timeline, error) {
 	if len(paths) == 0 {
 		for p, evs := range byPath {
 			// A file only ever looked at, with no text (an image, say),
-			// gives nothing to rebuild.
+			// gives nothing to rebuild. A rejected whole Read needs
+			// a report so schema drift is visible even without a write.
 			if slices.ContainsFunc(evs, func(e Evidence) bool {
-				return !e.observed || e.Kind == EvFull || e.Kind == EvCheck
+				return !e.observed || e.Kind == EvFull || e.Kind == EvCheck || e.rejection != ""
 			}) {
 				paths = append(paths, p)
 			}
@@ -648,9 +649,14 @@ func readEvidence(base Evidence, r evidenceRow) Evidence {
 
 	if cr := parseClaudeResult(r); cr != nil {
 		if cr.Type == "file_unchanged" {
-			fields, known := object(r.result.String, "type file")
-			_, named := object(string(fields["file"]), "filePath")
-			if !known || !named || r.source != "claude" || r.tool != "Read" || cr.File == nil || resolvePath(cr.File.FilePath, r.cwd) != base.Path {
+			fields, why := object(r.result.String, "type file")
+			if why != "" {
+				return as(EvOpaque, "unconfirmed Read ("+why+")")
+			}
+			if _, why := object(string(fields["file"]), "filePath"); why != "" {
+				return as(EvOpaque, "unconfirmed Read (result.file: "+why+")")
+			}
+			if r.source != "claude" || r.tool != "Read" || cr.File == nil || resolvePath(cr.File.FilePath, r.cwd) != base.Path {
 				return as(EvOpaque, "unconfirmed Read")
 			}
 			return as(EvSeen, "Read (unchanged)")
@@ -677,8 +683,9 @@ func readEvidence(base Evidence, r evidenceRow) Evidence {
 				}
 			}
 			if f.StartLine == 1 && f.NumLines == f.TotalLines && !f.Truncated {
-				if !confirms(r, cr, base.Path) {
-					return as(EvOpaque, "unconfirmed whole Read")
+				base.rejection = confirmationRejection(r, cr, base.Path)
+				if base.rejection != "" {
+					return as(EvOpaque, "unconfirmed whole Read ("+base.rejection+")")
 				}
 				base.Content, base.TextOnly, base.link = []byte(*f.Content), true, true
 				return as(EvFull, "Read (whole file)")
@@ -801,7 +808,8 @@ func fileToolEvidence(base Evidence, r evidenceRow) []Evidence {
 func claudeFileEvidence(base Evidence, r evidenceRow, cr *claudeResult) []Evidence {
 	// Decide once for the entire operation. A pre-image in an
 	// unconfirmed Edit cannot independently reset a broken chain.
-	base.link = confirms(r, cr, base.Path)
+	base.rejection = confirmationRejection(r, cr, base.Path)
+	base.link = base.rejection == ""
 	base.candidate = !base.link
 	var out []Evidence
 	switch r.tool {
@@ -810,6 +818,10 @@ func claudeFileEvidence(base Evidence, r evidenceRow, cr *claudeResult) []Eviden
 			req, _ := writeBody([]byte(r.input.String))
 			if !cr.UserModified || string(req) != *cr.Content {
 				base.Kind, base.Content = EvFull, []byte(*cr.Content)
+				// An update can carry decoded old text and requested new
+				// text even if the writer preserves the old disk encoding
+				// or line endings. The record has no encoding metadata.
+				base.writeUpdate = cr.Type == "update"
 				return []Evidence{base}
 			}
 		}
@@ -827,6 +839,9 @@ func claudeFileEvidence(base Evidence, r evidenceRow, cr *claudeResult) []Eviden
 		}
 	}
 	base.Kind, base.Origin, base.link, base.candidate = EvOpaque, r.tool+" has no confirmed operation", false, false
+	if base.rejection != "" {
+		base.Origin += " (" + base.rejection + ")"
+	}
 	return append(out, base)
 }
 

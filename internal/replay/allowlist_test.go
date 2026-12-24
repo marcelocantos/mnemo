@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/marcelocantos/mnemo/internal/replay"
@@ -169,7 +170,7 @@ func TestWriteUpdateAccountsForUnchangedSpans(t *testing.T) {
 		name, body string
 		verdict    replay.Verdict
 	}{
-		{"valid", "A\nb\nC\nd\n", replay.VerdictComplete},
+		{"valid", "A\nb\nC\nd\n", replay.VerdictCompleteText},
 		{"gap", "A\nB\nC\nd\n", replay.VerdictPartial},
 		{"tail", "A\nb\nC\n", replay.VerdictPartial},
 	} {
@@ -184,4 +185,89 @@ func TestWriteUpdateAccountsForUnchangedSpans(t *testing.T) {
 		want[p] = wantFile{tc.verdict, tc.body}
 	}
 	checkFiles(t, rebuildBoth(t, tr), want)
+}
+
+func TestRequestOnlyMultiEditIsComparison(t *testing.T) {
+	dir := t.TempDir()
+	tr := newTranscript(dir)
+	path := filepath.Join(dir, "file")
+	tr.write(path, "before\n")
+	tr.call("MultiEdit", map[string]any{"file_path": path, "edits": []any{
+		map[string]any{"old_string": "before", "new_string": "after"},
+	}}, nil)
+	checkFiles(t, rebuildBoth(t, tr), map[string]wantFile{path: {replay.VerdictPartial, "after\n"}})
+}
+
+func TestWriteRequestAndResultContentMustMatch(t *testing.T) {
+	dir := t.TempDir()
+	tr := newTranscript(dir)
+	path := filepath.Join(dir, "file")
+	tr.call("Write", map[string]any{"file_path": path, "content": "asked\n"},
+		map[string]any{"type": "create", "filePath": path, "content": "reported\n", "userModified": false})
+	checkFiles(t, rebuildBoth(t, tr), map[string]wantFile{path: {replay.VerdictPartial, "reported\n"}})
+}
+
+func TestWriteStatusMustMatchExactly(t *testing.T) {
+	dir := t.TempDir()
+	tr := newTranscript(dir)
+	want := map[string]replay.Verdict{}
+	for _, tc := range []struct{ name, status string }{
+		{"missing-status", ""},
+		{"ok-is-not-status", "ok"},
+		{"extra-status", "File created successfully at: %s (file state is current in your context — no need to Read it back)\nBut the write was undone."},
+		{"near-match", "File created successfully at: %s (file state is current in your context - no need to Read it back)"},
+	} {
+		p := filepath.Join(dir, tc.name)
+		status := strings.ReplaceAll(tc.status, "%s", p)
+		tr.callSaying("Write", map[string]any{"file_path": p, "content": "body\n"}, status, false,
+			map[string]any{"type": "create", "filePath": p, "content": "body\n"})
+		want[p] = replay.VerdictPartial
+	}
+	wantVerdicts(t, rebuildBoth(t, tr), want)
+}
+
+func TestClaudeSchemaFields(t *testing.T) {
+	dir := t.TempDir()
+	tr := newTranscript(dir)
+
+	stamped := filepath.Join(dir, "stamped")
+	tr.call("Write", map[string]any{"file_path": stamped, "content": "body\n"},
+		map[string]any{"type": "create", "filePath": stamped, "content": "body\n", "memdirStamped": true})
+
+	read := filepath.Join(dir, "read")
+	badRead := filepath.Join(dir, "bad-read")
+	for _, p := range []string{read, badRead} {
+		input := map[string]any{"file_path": p, "allow_large": true}
+		if p == badRead {
+			input["extraFlag"] = true
+		}
+		tr.call("Read", input, map[string]any{"type": "text", "file": map[string]any{
+			"filePath": p, "content": "line", "numLines": 1, "startLine": 1, "totalLines": 1}})
+	}
+
+	edit := filepath.Join(dir, "edit")
+	badEdit := filepath.Join(dir, "bad-edit")
+	for _, p := range []string{edit, badEdit} {
+		hunk := map[string]any{"oldStart": 1, "newStart": 1, "oldLines": 1, "newLines": 1, "lines": []any{"-before", "+after"}}
+		if p == badEdit {
+			hunk["extraHunkField"] = true
+		}
+		res := editResult(p, "before", "after", "before\n", hunk)
+		res["nearbyLines"] = []string{"display text must never enter the file"}
+		tr.call("Edit", map[string]any{"file_path": p, "old_string": "before", "new_string": "after"}, res)
+	}
+
+	got := rebuildBoth(t, tr)
+	checkFiles(t, got, map[string]wantFile{
+		stamped: {replay.VerdictPartial, "body\n"},
+		read:    {replay.VerdictCompleteText, "line"},
+		edit:    {replay.VerdictCompleteText, "after\n"},
+	})
+	wantVerdicts(t, got, map[string]replay.Verdict{badRead: replay.VerdictNone, badEdit: replay.VerdictPartial})
+	for path, name := range map[string]string{stamped: "memdirStamped", badRead: "extraFlag", badEdit: "extraHunkField"} {
+		reasons := got[filepath.ToSlash(path)].Reasons
+		if !strings.Contains(strings.Join(reasons, "\n"), fmt.Sprintf("unknown field %q", name)) {
+			t.Errorf("%s: reasons %v do not name the unknown field %q", path, reasons, name)
+		}
+	}
 }

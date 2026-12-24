@@ -40,14 +40,13 @@ func cmdReplayFiles(args []string) {
 Rebuild files from what the transcripts record, into a quarantine tree,
 and say for each file how far the result can be trusted:
 
-  complete  a structured Claude Write records the bytes, or a verified
-            Edit builds on an exact image such as your --seed-from copy.
+  complete  a structured Claude Write create or your --seed-from copy
+            establishes the file's bytes.
             Every subsequent change is confirmed through the time shown.
   complete-text
-            as complete, but the base is a whole-file Read or the pre-image
-            an Edit result carries, which record lines and not carriage
-            returns: a CRLF file comes back with LF. A byte-order mark is
-            not recorded either.
+            as complete, with a text base from a Write update, whole-file
+            Read or verified Edit pre-image. Encoding, a byte-order mark
+            and line endings may differ from the original file.
   partial   compare before use. The copy may contain proposed changes
             that never ran. Shell commands, including quoted heredocs,
             and unstructured results cannot certify file content.
@@ -55,7 +54,6 @@ and say for each file how far the result can be trusted:
             after it. Not evidence it stayed the same: formatters,
             generators and tools change files without naming them.
   none      the transcripts mention the file but hold no full image.
-  deleted   the last thing recorded is its removal.
 
 Partial reads, Grok reads, other spellings of the path and other sessions
 (with --session) can lower a verdict. They never raise one or add content.
@@ -407,9 +405,9 @@ func runJudgedReplay(rdb *replay.DB, o judgedOpts) int {
 		}
 		return status
 	}
-	fmt.Printf("replay-files: %d files: %d complete, %d complete-text, %d partial, %d seed-only, %d none, %d deleted\n", len(files),
+	fmt.Printf("replay-files: %d files: %d complete, %d complete-text, %d partial, %d seed-only, %d none\n", len(files),
 		counts[replay.VerdictComplete], counts[replay.VerdictCompleteText], counts[replay.VerdictPartial], counts[replay.VerdictSeedOnly],
-		counts[replay.VerdictNone], counts[replay.VerdictDeleted])
+		counts[replay.VerdictNone])
 	if o.dryRun {
 		fmt.Println("  dry run: nothing written")
 	} else {
@@ -430,7 +428,7 @@ func runJudgedReplay(rdb *replay.DB, o judgedOpts) int {
 		}
 	}
 	if counts[replay.VerdictPartial]+counts[replay.VerdictNone] > 0 {
-		fmt.Println("  only files marked complete (or complete-text) are the file as it stood; compare the rest before using them")
+		fmt.Println("  complete files carry certified bytes. Check encoding and line endings for complete-text files and compare partial copies before use.")
 	}
 	return status
 }

@@ -41,7 +41,7 @@ func TestClaudeWriteEditEndToEnd(t *testing.T) {
 			"message": map[string]any{
 				"role": "user",
 				"content": []any{
-					map[string]any{"type": "tool_result", "tool_use_id": "tu_w", "content": "ok"},
+					map[string]any{"type": "tool_result", "tool_use_id": "tu_w", "content": "File created successfully at: " + filepath.Join(cwd, "main.go")},
 				},
 			},
 		},
@@ -66,7 +66,7 @@ func TestClaudeWriteEditEndToEnd(t *testing.T) {
 			"message": map[string]any{
 				"role": "user",
 				"content": []any{
-					map[string]any{"type": "tool_result", "tool_use_id": "tu_e", "content": "ok"},
+					map[string]any{"type": "tool_result", "tool_use_id": "tu_e", "content": "The file " + filepath.Join(cwd, "main.go") + " has been updated successfully."},
 				},
 			},
 		},

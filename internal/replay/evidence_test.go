@@ -4,7 +4,9 @@
 package replay
 
 import (
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"math/rand/v2"
 	"path/filepath"
 	"strings"
@@ -395,5 +397,71 @@ func TestUnlinkedEvidenceNeverRaisesAVerdict(t *testing.T) {
 	}
 	if seen[VerdictComplete] < 500 || seen[VerdictCompleteText] < 100 || seen[VerdictDeleted] < 100 || seen[VerdictSeedOnly] < 100 || lowered < 1000 {
 		t.Fatalf("thin histories: %v, %d lowered", seen, lowered)
+	}
+}
+
+func TestClaudeRecordRequiresClaudeSource(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	row := evidenceRow{
+		source: "claude", tool: "Write",
+		requests: 1, results: 1, isErr: sql.NullInt64{Valid: true},
+		input:   sql.NullString{String: fmt.Sprintf(`{"file_path":%q,"content":"body"}`, filepath.ToSlash(path)), Valid: true},
+		result:  sql.NullString{String: fmt.Sprintf(`{"type":"create","filePath":%q,"content":"body"}`, filepath.ToSlash(path)), Valid: true},
+		resText: sql.NullString{String: "File created successfully at: " + filepath.ToSlash(path), Valid: true},
+	}
+	cr := parseClaudeResult(row)
+	if why := confirmationRejection(row, cr, path); why != "" {
+		t.Fatalf("Claude control was rejected: %s", why)
+	}
+	row.source = "grok"
+	if why := confirmationRejection(row, cr, path); why == "" {
+		t.Fatal("a Grok result certified through the Claude rule")
+	}
+	evs := fileToolEvidence(Evidence{}, row)
+	if got := Rebuild(path, evs); got.Verdict != VerdictNone {
+		t.Fatalf("a Grok result established an image: %+v", got)
+	}
+}
+
+func TestWriteUpdateDoesNotCertifyDiskEncoding(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	wirePath := filepath.ToSlash(path)
+	row := evidenceRow{
+		source: "claude", tool: "Write",
+		requests: 1, results: 1, isErr: sql.NullInt64{Valid: true},
+		input:   sql.NullString{String: fmt.Sprintf(`{"file_path":%q,"content":"b\n"}`, wirePath), Valid: true},
+		result:  sql.NullString{String: fmt.Sprintf(`{"type":"update","filePath":%q,"content":"b\n","originalFile":"a\n","structuredPatch":[{"oldStart":1,"oldLines":1,"newStart":1,"newLines":1,"lines":["-a","+b"]}]}`, wirePath), Valid: true},
+		resText: sql.NullString{String: "The file " + wirePath + " has been updated successfully.", Valid: true},
+	}
+	for name, old := range map[string]string{
+		"CRLF":   "a\r\n",
+		"UTF-16": "\xff\xfea\x00\n\x00",
+	} {
+		t.Run(name, func(t *testing.T) {
+			seed := SeedEvidence(path, []byte(old), time.Unix(1, 0), name)
+			written := fileToolEvidence(Evidence{Time: time.Unix(2, 0)}, row)
+			got := Rebuild(path, append([]Evidence{seed}, written...))
+			if got.Verdict != VerdictCompleteText || string(got.Content) != "b\n" {
+				t.Fatalf("got %s %q (%v)", got.Verdict, got.Content, got.Reasons)
+			}
+		})
+	}
+}
+
+func TestDisplayedTabsCannotHideChangedContext(t *testing.T) {
+	one := 1
+	two := 2
+	h := claudeHunk{OldStart: 1, OldLines: &two, NewStart: 1, NewLines: &two,
+		Lines: []string{"   same", "-  old", "+  new"}}
+	if !transition("\tsame\n\told\n", "\tsame\n\tnew\n", []claudeHunk{h}) {
+		t.Fatal("tabs expanded on both sides should match")
+	}
+	if transition("\tsame\n\told\n", "  same\n\tnew\n", []claudeHunk{h}) {
+		t.Fatal("display equivalence hid a change in a context line")
+	}
+	h = claudeHunk{OldStart: 2, OldLines: &one, NewStart: 2, NewLines: &one,
+		Lines: []string{"-  old", "+  new"}}
+	if transition("\tsame\n\told\n", "  same\n\tnew\n", []claudeHunk{h}) {
+		t.Fatal("display equivalence hid a change outside the hunk")
 	}
 }
