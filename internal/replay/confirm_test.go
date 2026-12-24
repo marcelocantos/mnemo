@@ -409,16 +409,24 @@ func TestQuotedNoticesDoNotCastDoubt(t *testing.T) {
 // The rule itself, over random histories: a call whose confirmation is
 // spoiled, in any of the ways above, claims no more than the history
 // without that call, and at most "partial" on its own account.
+//
+// Each way has transcripts of its own: some of them cast doubt on every
+// file in a transcript, which would hide an over-claim made by another.
 func TestUnconfirmedCallsClaimNothing(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("heredocs are recognised with POSIX paths only")
 	}
-	const files, kinds = 240, 16
+	for kind := range 16 {
+		t.Run(fmt.Sprintf("kind%02d", kind), func(t *testing.T) { spoiledClaimsNothing(t, kind) })
+	}
+}
+
+func spoiledClaimsNothing(t *testing.T, kind int) {
+	const files = 30
 	dir := t.TempDir()
 	name := func(i int) string { return filepath.Join(dir, fmt.Sprintf("f%03d", i)) }
 	plain, mixed := newTranscript(dir), newTranscript(dir)
-	rng := rand.New(rand.NewPCG(7, 8))
-	spoiledBy := make([]int, files)
+	rng := rand.New(rand.NewPCG(7, uint64(kind)))
 	for i := range files {
 		p := name(i)
 		content, known := "", false
@@ -447,7 +455,7 @@ func TestUnconfirmedCallsClaimNothing(t *testing.T) {
 		}
 		// spoil puts one unconfirmed call in the mixed transcript only.
 		// Its request bytes are WEAK.
-		spoil := func(kind int) {
+		spoil := func() {
 			first := "a"
 			if known {
 				first, _, _ = strings.Cut(content, "\n")
@@ -511,8 +519,7 @@ func TestUnconfirmedCallsClaimNothing(t *testing.T) {
 		for range rng.IntN(3) {
 			history()
 		}
-		spoiledBy[i] = rng.IntN(kinds)
-		spoil(spoiledBy[i])
+		spoil()
 		for range rng.IntN(3) {
 			history()
 		}
@@ -521,22 +528,22 @@ func TestUnconfirmedCallsClaimNothing(t *testing.T) {
 
 	seen := map[replay.Verdict]int{}
 	for i := range files {
-		key, kind := filepath.ToSlash(name(i)), spoiledBy[i]
+		key := filepath.ToSlash(name(i))
 		b, a := before[key], after[key]
 		seen[b.Verdict]++
 		if claims(a.Verdict) > max(claims(b.Verdict), claims(replay.VerdictPartial)) ||
 			a.Verdict == replay.VerdictDeleted && b.Verdict != replay.VerdictDeleted {
-			t.Errorf("f%03d kind %d: %q %q became %s %q %v", i, kind, b.Verdict, b.Content, a.Verdict, a.Content, a.Reasons)
+			t.Errorf("f%03d: %q %q became %s %q %v", i, b.Verdict, b.Content, a.Verdict, a.Content, a.Reasons)
 		}
 		// Kinds 7 to 9 report WEAK as applied, so it may be shown, but only
 		// in a file not called whole. No other kind reports it at all
 		// except 11, whose request no amendment flag disowns.
 		reported := kind >= 7 && kind <= 9 || kind == 11
 		if strings.Contains(string(a.Content), "WEAK") && (!reported || claims(a.Verdict) > claims(replay.VerdictPartial)) {
-			t.Errorf("f%03d kind %d: unconfirmed bytes: %s %q %v", i, kind, a.Verdict, a.Content, a.Reasons)
+			t.Errorf("f%03d: unconfirmed bytes: %s %q %v", i, a.Verdict, a.Content, a.Reasons)
 		}
 	}
-	if seen[replay.VerdictComplete] < 40 || seen[""] < 20 {
+	if seen[replay.VerdictComplete] < 5 || seen[""] < 3 {
 		t.Fatalf("thin histories: %v", seen)
 	}
 }
