@@ -571,7 +571,7 @@ hyphenate the rest.
 | `mnemo print-federated-addr` | Print the mTLS listen address |
 | `mnemo ping-peer` | Probe a federation peer |
 | `mnemo edge` | Manage federation edges |
-| `mnemo replay-files` | Re-ingest transcript files |
+| `mnemo replay-files` | Rebuild files from transcripts into a quarantine tree, with a verdict for each |
 | `mnemo dedupe-entries` | Remove duplicate rows while the daemon is stopped |
 
 ```bash

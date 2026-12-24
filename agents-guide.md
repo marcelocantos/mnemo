@@ -30,9 +30,13 @@ file-history, and stitched Read tool_results before applying patches.
 ```bash
 mnemo replay-files --session <id> --dry-run
 mnemo replay-files --session <id>
-mnemo replay-files --session <id> --seed-from HEAD
-mnemo replay-files --session <id> --no-seed   # Write/patch timeline only
-mnemo replay-files --since 2026-08-01T00:00:00Z --until 2026-08-26T00:00:00Z --source cursor
+mnemo replay-files --since 2026-12-23T08:45:00Z --path /abs/file   # one file
+mnemo replay-files --since 2026-12-23T08:45:00Z --until 2026-12-24T08:12:00Z \
+    --seed-from / --seed-time 2026-12-23T08:45:00Z    # replay onto a restored backup
+# Op-timeline engine, no verdicts: git seeds, --no-seed, --repo, --source
+mnemo replay-files --legacy --session <id> --seed-from HEAD
+mnemo replay-files --legacy --session <id> --no-seed
+mnemo replay-files --legacy --since 2026-08-01T00:00:00Z --until 2026-08-26T00:00:00Z --source cursor
 ```
 
 Design: `docs/design/transcript-file-replay.md`. Never writes into a live
