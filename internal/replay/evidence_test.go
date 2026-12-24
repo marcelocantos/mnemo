@@ -257,6 +257,7 @@ func TestTruncationAndMissingEditAreNotBases(t *testing.T) {
 	pathJSON, _ := json.Marshal(row.filePath)
 	row.input.String = strings.ReplaceAll(row.input.String, `"/home/u/.config/terms"`, string(pathJSON))
 	row.result.String = strings.ReplaceAll(row.result.String, `"/home/u/.config/terms"`, string(pathJSON))
+	row.resText = sql.NullString{String: "The file " + row.filePath + " has been updated successfully.", Valid: true}
 	if r := Rebuild(row.filePath, fileToolEvidence(evAt(1, Evidence{}), row)); r.Verdict != VerdictCompleteText || string(r.Content) != "bb" {
 		t.Fatal(r)
 	}
