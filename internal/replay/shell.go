@@ -163,6 +163,53 @@ var gitTreeWide = map[string]bool{
 	"restore": true, "apply": true, "am": true, "bisect": true,
 }
 
+// treeWideCommand reports whether the segment is a program that can
+// rewrite files under the directory it runs in without naming them: a
+// git command that moves the work tree, a formatter, a fixer, a
+// generator. The list is what has been seen to do so; a program not on
+// it is not thereby safe, which is why a rebuild with no recorded
+// evidence is never called complete on that ground alone.
+func (s segment) treeWideCommand() (what, dir string, ok bool) {
+	name, args := s.command()
+	sub := ""
+	for _, a := range args {
+		if !strings.HasPrefix(a, "-") {
+			sub = a
+			break
+		}
+	}
+	has := func(flags ...string) bool {
+		for _, a := range args {
+			for _, f := range flags {
+				if a == f {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	switch name {
+	case "git":
+		gsub, gdir := gitSub(args)
+		return "git " + gsub, gdir, gitTreeWide[gsub]
+	case "cargo":
+		return "cargo " + sub, "", sub == "fmt" || sub == "fix" || sub == "clippy" && has("--fix")
+	case "go":
+		return "go " + sub, "", sub == "fmt" || sub == "generate" || sub == "mod" || sub == "get" || sub == "work"
+	case "gofmt", "goimports":
+		return name + " -w", "", has("-w")
+	case "prettier":
+		return name + " --write", "", has("--write", "-w")
+	case "eslint", "biome", "ruff", "clang-tidy":
+		return name, "", has("--fix", "--write", "format") || sub == "format"
+	case "black", "swiftformat", "rustfmt", "dotnet", "npm", "pnpm", "yarn", "bun", "patch":
+		return name, "", true
+	case "clang-format":
+		return name + " -i", "", has("-i")
+	}
+	return "", "", false
+}
+
 // segment is one simple command of a command line.
 type segment struct {
 	words    []string
@@ -385,21 +432,46 @@ type ShellTouch struct {
 type ShellScan struct {
 	segs    []segment
 	scripts []string // heredoc bodies run as scripts
-	cd      string   // directory of a leading `cd <absolute>`
-	cwd     string
+	cd      string   // directory of the last `cd <absolute>` in the command
+	dirs    []string // every directory the command may be running in
 }
 
-// ScanShell prepares cmd, run from cwd (the session's directory; may be
-// empty or stale, which only makes tree-wide detection miss).
-func ScanShell(cmd, cwd string) *ShellScan {
+// ScanShell prepares cmd. dirs are the directories it may be running in
+// (the session's directory, the last `cd` seen in the session); they may
+// be empty or stale. More candidates only widen what counts as possibly
+// rewritten.
+func ScanShell(cmd string, dirs ...string) *ShellScan {
 	stripped, scripts := stripHeredocs(cmd)
-	s := &ShellScan{segs: segments(stripped), scripts: scripts, cwd: cwd}
-	if len(s.segs) > 0 {
-		if name, args := s.segs[0].command(); name == "cd" && len(args) == 1 && filepath.IsAbs(args[0]) {
+	s := &ShellScan{segs: segments(stripped), scripts: scripts}
+	for _, seg := range s.segs {
+		if name, args := seg.command(); name == "cd" && len(args) == 1 && filepath.IsAbs(args[0]) {
 			s.cd = filepath.Clean(args[0])
 		}
 	}
+	if s.cd != "" {
+		s.dirs = []string{s.cd}
+	} else {
+		for _, d := range dirs {
+			if d != "" && filepath.IsAbs(d) {
+				s.dirs = append(s.dirs, filepath.Clean(d))
+			}
+		}
+	}
 	return s
+}
+
+// LastCD is the absolute directory the command last changed to, if any.
+func (s *ShellScan) LastCD() string { return s.cd }
+
+// TreeWide reports whether any part of the command can rewrite files it
+// does not name.
+func (s *ShellScan) TreeWide() bool {
+	for _, seg := range s.segs {
+		if _, _, ok := seg.treeWideCommand(); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // Mutating reports whether any part of the command could change a file.
@@ -430,19 +502,15 @@ func (s *ShellScan) Touches(path string) ShellTouch {
 			continue
 		}
 		name, args := seg.command()
-		if name == "git" {
-			sub, dir := gitSub(args)
-			if gitTreeWide[sub] {
-				where := dir
-				if where == "" {
-					where = s.cd
-				}
-				if where == "" {
-					where = s.cwd
-				}
-				if where != "" && filepath.IsAbs(where) && under(path, where) {
+		if what, dir, ok := seg.treeWideCommand(); ok {
+			where := s.dirs
+			if dir != "" {
+				where = []string{dir}
+			}
+			for _, d := range where {
+				if filepath.IsAbs(d) && under(path, d) {
 					t.TreeWide = true
-					t.What = "git " + sub
+					t.What = what
 				}
 			}
 		}
@@ -541,4 +609,41 @@ func mentions(text, path, base string) bool {
 
 func isNameChar(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.'
+}
+
+// NamedPaths returns the absolute paths the command's writing parts name:
+// words that are absolute paths, or relative paths under a leading
+// `cd <absolute>` or the session directory. It is the list a recorder
+// would snapshot after the command ran. Inline scripts are not parsed.
+func (s *ShellScan) NamedPaths() []string {
+	dir := ""
+	if len(s.dirs) > 0 {
+		dir = s.dirs[0]
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, seg := range s.segs {
+		if seg.readOnly() {
+			continue
+		}
+		_, args := seg.command()
+		for _, w := range args {
+			if w == "" || strings.HasPrefix(w, "-") || strings.ContainsAny(w, "$`*?{}()<>|;&=\n ") {
+				continue
+			}
+			p := w
+			if !filepath.IsAbs(p) {
+				if dir == "" || !filepath.IsAbs(dir) || !strings.ContainsAny(p, "/.") {
+					continue
+				}
+				p = filepath.Join(dir, p)
+			}
+			p = filepath.Clean(p)
+			if !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	return out
 }

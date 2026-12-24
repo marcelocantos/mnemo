@@ -47,7 +47,7 @@ func (s *evidenceSource) rebuild(c evalCase, mode, dir string) evalResult {
 	}
 	r.Kinds = map[string]int{}
 	for _, e := range s.byPath[c.Abs] {
-		if e.Time.After(end) {
+		if e.Requested.After(end) {
 			continue
 		}
 		if mode == "seeded" && !start.IsZero() && !e.Time.After(start) {

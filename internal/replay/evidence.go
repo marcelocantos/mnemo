@@ -50,7 +50,13 @@ const (
 
 // Evidence is one observation about one absolute path.
 type Evidence struct {
+	// Time orders the evidence: when the tool finished, since that is
+	// when its effect is certain to have landed. Requested is when the
+	// tool was asked for. A command may change the file at any moment
+	// between the two, so a question about the file "as of T" must take
+	// in everything requested by T.
 	Time      time.Time
+	Requested time.Time
 	Seq       int64 // tie-break within a timestamp: transcript order
 	SessionID string
 	Source    string
@@ -58,6 +64,9 @@ type Evidence struct {
 	Path      string
 	Kind      EvidenceKind
 	Origin    string // human-readable: "Write", "Read (whole file)", "shell: git checkout"
+	// Seed marks a full image supplied by the operator, not seen in a
+	// transcript.
+	Seed bool
 
 	Content []byte // EvFull
 
@@ -81,6 +90,11 @@ const (
 	// VerdictComplete: a full image is known and every later change is
 	// accounted for. The content is the file as of AsOf.
 	VerdictComplete Verdict = "complete"
+	// VerdictSeedOnly: the content is the operator's seed and the
+	// transcripts record nothing about the file after it. That is not
+	// evidence the file stayed the same: programs change files without
+	// naming them (formatters, generators, tools with their own stores).
+	VerdictSeedOnly Verdict = "seed-only"
 	// VerdictPartial: content was produced but something is not
 	// accounted for. Compare it before using it; never apply it blind.
 	VerdictPartial Verdict = "partial"
@@ -134,6 +148,7 @@ func Rebuild(path string, evs []Evidence) FileResult {
 		content  string // current image
 		complete bool   // content is the file exactly, as of the last evidence
 		deleted  bool
+		seedOnly bool // content is a seed with nothing recorded after it
 		// pending collects partial reads taken with no change between
 		// them, which together may cover the whole file.
 		pending = newCoverage()
@@ -160,9 +175,11 @@ func Rebuild(path string, evs []Evidence) FileResult {
 
 	for _, e := range evs {
 		r.AsOf = e.Time
+		seedOnly = false
 		switch e.Kind {
 		case EvFull:
 			setFull(e, string(e.Content))
+			seedOnly = e.Seed
 
 		case EvAbsent:
 			have, complete, deleted = false, true, true
@@ -236,6 +253,9 @@ func Rebuild(path string, evs []Evidence) FileResult {
 	}
 
 	switch {
+	case have && complete && seedOnly:
+		r.Verdict = VerdictSeedOnly
+		r.Notes = append(r.Notes, "nothing about this file is recorded after the seed; files are also changed by programs that never name them")
 	case have && complete:
 		r.Verdict = VerdictComplete
 	case have:

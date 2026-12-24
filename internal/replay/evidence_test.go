@@ -154,3 +154,22 @@ func TestRebuildAppendAndDelete(t *testing.T) {
 		t.Fatalf("delete: verdict=%s", r.Verdict)
 	}
 }
+
+// A seed with nothing recorded after it is the seed, not a finding. In
+// the 2026-12-24 measurement 96 of 1,472 files changed between two
+// commits with no tool call or command ever naming them.
+func TestRebuildSeedAloneIsNotComplete(t *testing.T) {
+	seed := SeedEvidence(evPath, []byte("a\nb\n"), time.Date(2026, 12, 23, 8, 45, 0, 0, time.UTC), "backup")
+	r := Rebuild(evPath, []Evidence{seed})
+	if r.Verdict != VerdictSeedOnly || string(r.Content) != "a\nb\n" {
+		t.Fatalf("verdict=%s content=%q", r.Verdict, r.Content)
+	}
+	r = Rebuild(evPath, []Evidence{seed, delta(1, "b", "B")})
+	if r.Verdict != VerdictComplete || string(r.Content) != "a\nB\n" {
+		t.Fatalf("seed plus a recorded edit: verdict=%s content=%q", r.Verdict, r.Content)
+	}
+	r = Rebuild(evPath, []Evidence{seed, opaque(1)})
+	if r.Verdict != VerdictPartial {
+		t.Fatalf("seed then an unrecorded change: verdict=%s", r.Verdict)
+	}
+}

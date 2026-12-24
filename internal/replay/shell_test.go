@@ -68,6 +68,11 @@ func TestShellTouches(t *testing.T) {
 		{"tree-wide by session cwd", "git rebase origin/master", "/repo", false, true},
 		{"tree-wide elsewhere", "git -C /other checkout main", "/repo", false, false},
 		{"git commit is not tree-wide", "cd /repo && git commit -am x", "", false, false},
+		// Seen 2026-12-24: cargo fmt re-wrapped a line after the last recorded edit.
+		{"formatter names nothing", "cd /repo && cargo fmt && cargo test", "", false, true},
+		{"gofmt over a directory", "gofmt -w .", "/repo", false, true},
+		{"gofmt listing only", "gofmt -l .", "/repo", false, false},
+		{"formatter elsewhere", "cd /other && cargo fmt", "/repo", false, false},
 	}
 	for _, c := range cases {
 		got := ScanShell(c.cmd, c.cwd).Touches(path)

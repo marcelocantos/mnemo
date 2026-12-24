@@ -53,6 +53,7 @@ type evidenceRow struct {
 
 type shellEvent struct {
 	t       time.Time
+	req     time.Time
 	seq     int64
 	session string
 	source  string
@@ -144,6 +145,7 @@ ORDER BY m.id`, from, strings.Join(where, " AND "))
 	}
 	var shells []shellEvent
 	seen := map[int64]bool{}
+	lastCD := map[string]string{}
 
 	for rs.Next() {
 		var r evidenceRow
@@ -168,7 +170,7 @@ ORDER BY m.id`, from, strings.Join(where, " AND "))
 				at = t
 			}
 		}
-		base := Evidence{Time: at, Seq: r.id * 8, SessionID: r.session, Source: r.source, ToolUseID: r.toolUseID}
+		base := Evidence{Time: at, Requested: useT, Seq: r.id * 8, SessionID: r.session, Source: r.source, ToolUseID: r.toolUseID}
 
 		switch {
 		case isShell[r.tool]:
@@ -179,11 +181,17 @@ ORDER BY m.id`, from, strings.Join(where, " AND "))
 			if cmd == "" {
 				continue
 			}
-			scan := ScanShell(cmd, r.cwd)
+			// Where a command runs is rarely stated: the shell keeps
+			// its directory between calls. Remember the last absolute
+			// `cd` per session as one more place it may be running.
+			scan := ScanShell(cmd, r.cwd, lastCD[r.session])
+			if d := scan.LastCD(); d != "" {
+				lastCD[r.session] = d
+			}
 			if !scan.Mutating() {
 				continue
 			}
-			ev := shellEvent{t: at, seq: base.Seq, session: r.session, source: r.source, id: r.toolUseID,
+			ev := shellEvent{t: at, req: useT, seq: base.Seq, session: r.session, source: r.source, id: r.toolUseID,
 				scan: scan, raw: cmd, ok: r.isErr.Valid && r.isErr.Int64 == 0}
 			if ev.ok {
 				ev.writes = HeredocWrites(cmd)
@@ -260,7 +268,7 @@ ORDER BY m.id`, from, strings.Join(where, " AND "))
 				return
 			}
 			touched[p] = true
-			e := Evidence{Time: sh.t, Seq: sh.seq, SessionID: sh.session, Source: sh.source, ToolUseID: sh.id, Path: p}
+			e := Evidence{Time: sh.t, Requested: sh.req, Seq: sh.seq, SessionID: sh.session, Source: sh.source, ToolUseID: sh.id, Path: p}
 			if w, ok := certain[p]; ok && !multi[p] && !t.TreeWide && sh.scan.WritersNaming(p) == 1 {
 				if w.Append {
 					e.Kind, e.New, e.Append, e.Origin = EvDelta, w.Content, true, "shell heredoc append"
@@ -289,7 +297,7 @@ ORDER BY m.id`, from, strings.Join(where, " AND "))
 				consider(p)
 			}
 		}
-		if sh.scan.treeWide() {
+		if sh.scan.TreeWide() {
 			for p := range want {
 				consider(p)
 			}
@@ -318,19 +326,8 @@ func RebuildAll(byPath map[string][]Evidence) []FileResult {
 // SeedEvidence is a full image the operator vouches for: a backup of the
 // file as it stood at `at`.
 func SeedEvidence(path string, body []byte, at time.Time, detail string) Evidence {
-	return Evidence{Time: at, Seq: -1, Path: filepath.Clean(path), Kind: EvFull,
-		Content: body, Origin: "operator seed (" + detail + ")"}
-}
-
-func (s *ShellScan) treeWide() bool {
-	for _, seg := range s.segs {
-		if name, args := seg.command(); name == "git" {
-			if sub, _ := gitSub(args); gitTreeWide[sub] {
-				return true
-			}
-		}
-	}
-	return false
+	return Evidence{Time: at, Requested: at, Seq: -1, Path: filepath.Clean(path), Kind: EvFull,
+		Content: body, Origin: "operator seed (" + detail + ")", Seed: true}
 }
 
 func excerpt(cmd string) string {

@@ -47,6 +47,9 @@ and say for each file how far the result can be trusted:
   partial   content was produced, but something is unaccounted for: a
             shell command that may have changed the file, an edit that
             did not apply, a result that disagrees. Compare before use.
+  seed-only your --seed-from copy, with nothing recorded about the file
+            after it. Not evidence it stayed the same: formatters,
+            generators and tools change files without naming them.
   none      the transcripts mention the file but hold no full image.
   deleted   the last thing recorded is its removal.
 
@@ -334,8 +337,9 @@ func runJudgedReplay(rdb *replay.DB, o judgedOpts) int {
 		_ = enc.Encode(files)
 		return 0
 	}
-	fmt.Printf("replay-files: %d files: %d complete, %d partial, %d none, %d deleted\n", len(files),
-		counts[replay.VerdictComplete], counts[replay.VerdictPartial], counts[replay.VerdictNone], counts[replay.VerdictDeleted])
+	fmt.Printf("replay-files: %d files: %d complete, %d partial, %d seed-only, %d none, %d deleted\n", len(files),
+		counts[replay.VerdictComplete], counts[replay.VerdictPartial], counts[replay.VerdictSeedOnly],
+		counts[replay.VerdictNone], counts[replay.VerdictDeleted])
 	if o.dryRun {
 		fmt.Println("  dry run: nothing written")
 	} else {
