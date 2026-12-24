@@ -3,9 +3,23 @@
 
 package replay
 
-import "testing"
+import (
+	"runtime"
+	"testing"
+)
+
+// The shell reader knows POSIX paths only. On Windows it recognises
+// nothing, so every command counts as a possible writer, which can lower
+// a verdict but never raise one.
+func posixShellOnly(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX paths are not absolute on Windows")
+	}
+}
 
 func TestHeredocWrites(t *testing.T) {
+	posixShellOnly(t)
 	cases := []struct {
 		name, cmd string
 		want      []HeredocWrite
@@ -37,6 +51,7 @@ func TestHeredocWrites(t *testing.T) {
 }
 
 func TestShellTouches(t *testing.T) {
+	posixShellOnly(t)
 	const path = "/repo/cmd/main.go"
 	cases := []struct {
 		name, cmd, cwd  string
@@ -89,6 +104,7 @@ func TestShellTouches(t *testing.T) {
 }
 
 func TestShellWritersNaming(t *testing.T) {
+	posixShellOnly(t)
 	const path = "/tmp/x/a.txt"
 	if n := ScanShell("cat > /tmp/x/a.txt <<'EOF'\none\nEOF", "").WritersNaming(path); n != 1 {
 		t.Errorf("heredoc alone: %d writers, want 1", n)

@@ -4,6 +4,7 @@
 package replay
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -258,7 +259,7 @@ func TestPatchEvidenceNeverFlattensUpdates(t *testing.T) {
 	row.isErr.Valid = true
 	row.resText.String = "Success. Updated the following files:\nM new\nA blank"
 	got := fileToolEvidence(evAt(1, Evidence{}), row)
-	if len(got) != 3 || got[0].Kind != EvOpaque || got[1].Kind != EvOpaque || got[1].Path != "/repo/new" || got[2].Kind != EvFull || string(got[2].Content) != "\n" {
+	if len(got) != 3 || got[0].Kind != EvOpaque || got[1].Kind != EvOpaque || got[1].Path != filepath.FromSlash("/repo/new") || got[2].Kind != EvFull || string(got[2].Content) != "\n" {
 		t.Fatalf("%+v", got)
 	}
 	row.isErr.Valid = false

@@ -86,18 +86,22 @@ func TestCollectEvidenceJudgesEachFile(t *testing.T) {
 			"filePath": p("read-part"), "content": "x\ny", "numLines": 2, "startLine": 1, "totalLines": 20}})
 	tr.call("Edit", map[string]any{"file_path": p("read-part"), "old_string": "y", "new_string": "Y"}, nil)
 
-	// shell: a quoted heredoc is a certain write
-	tr.call("Bash", map[string]any{"command": "mkdir -p " + home + " && cat > " + p("heredoc") + " <<'EOF'\nhello\nEOF"}, nil)
+	// The commands below are recognised only with POSIX paths.
+	posix := runtime.GOOS != "windows"
+	if posix {
+		// shell: a quoted heredoc is a certain write
+		tr.call("Bash", map[string]any{"command": "mkdir -p " + home + " && cat > " + p("heredoc") + " <<'EOF'\nhello\nEOF"}, nil)
 
-	// shell: written by a tool, then changed by a command that says nothing of the result
-	tr.call("Write", map[string]any{"file_path": p("then-sed"), "content": "k=1\n"},
-		map[string]any{"type": "create", "filePath": p("then-sed"), "content": "k=1\n"})
-	tr.call("Bash", map[string]any{"command": "sed -i '' 's/1/2/' " + p("then-sed")}, nil)
+		// shell: written by a tool, then changed by a command that says nothing of the result
+		tr.call("Write", map[string]any{"file_path": p("then-sed"), "content": "k=1\n"},
+			map[string]any{"type": "create", "filePath": p("then-sed"), "content": "k=1\n"})
+		tr.call("Bash", map[string]any{"command": "sed -i '' 's/1/2/' " + p("then-sed")}, nil)
 
-	// shell: read-only commands cast no doubt
-	tr.call("Write", map[string]any{"file_path": p("then-cat"), "content": "k=1\n"},
-		map[string]any{"type": "create", "filePath": p("then-cat"), "content": "k=1\n"})
-	tr.call("Bash", map[string]any{"command": "cat " + p("then-cat") + " | wc -l && git -C " + cwd + " status"}, nil)
+		// shell: read-only commands cast no doubt
+		tr.call("Write", map[string]any{"file_path": p("then-cat"), "content": "k=1\n"},
+			map[string]any{"type": "create", "filePath": p("then-cat"), "content": "k=1\n"})
+		tr.call("Bash", map[string]any{"command": "cat " + p("then-cat") + " | wc -l && git -C " + cwd + " status"}, nil)
+	}
 
 	sid := "evidence-claude-001"
 	storetest.WriteJSONL(t, dir, "user--proj", sid, tr.entries)
@@ -120,20 +124,24 @@ func TestCollectEvidenceJudgesEachFile(t *testing.T) {
 		got[filepath.Base(r.Path)] = r
 	}
 
-	want := []struct {
+	type expect struct {
 		name    string
 		verdict replay.Verdict
 		content string
 		reason  string
-	}{
+	}
+	want := []expect{
 		{"written", replay.VerdictComplete, "one\nTWO\n", ""},
 		{"edit-only", replay.VerdictNone, "", "no base"},
 		{"pre-image", replay.VerdictCompleteText, "a\nB\nc\n", ""},
 		{"read-whole", replay.VerdictCompleteText, "x\nY\n", ""},
 		{"read-part", replay.VerdictNone, "", "no base"},
-		{"heredoc", replay.VerdictComplete, "hello\n", ""},
-		{"then-sed", replay.VerdictPartial, "k=1\n", "sed"},
-		{"then-cat", replay.VerdictComplete, "k=1\n", ""},
+	}
+	if posix {
+		want = append(want,
+			expect{"heredoc", replay.VerdictComplete, "hello\n", ""},
+			expect{"then-sed", replay.VerdictPartial, "k=1\n", "sed"},
+			expect{"then-cat", replay.VerdictComplete, "k=1\n", ""})
 	}
 	for _, w := range want {
 		r, ok := got[w.name]

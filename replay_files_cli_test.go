@@ -73,8 +73,9 @@ func TestReplayFilesManifest(t *testing.T) {
 	if err != nil || string(body) != "after\n" {
 		t.Fatalf("staged %q %v", body, err)
 	}
+	cell := func(p string) string { return strings.ReplaceAll(p, `\`, `\\`) }
 	manifest, err := os.ReadFile(filepath.Join(out, "manifest.tsv"))
-	if err != nil || !strings.Contains(string(manifest), "partial\t"+a+"\t") || !strings.Contains(string(manifest), "complete\t"+b+"\t") {
+	if err != nil || !strings.Contains(string(manifest), "partial\t"+cell(a)+"\t") || !strings.Contains(string(manifest), "complete\t"+cell(b)+"\t") {
 		t.Fatalf("manifest: %s %v", manifest, err)
 	}
 	clashOut := filepath.Join(home, "clash-out")

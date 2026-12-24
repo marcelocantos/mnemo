@@ -54,9 +54,6 @@ func TestFederationExplicitAddrStartsListener(t *testing.T) {
 	addr := ln.Addr().String()
 	_ = ln.Close()
 	d := e2e.Start(t, e2e.Options{Args: []string{"--federated-addr=" + addr}})
-	if _, err := os.Stat(filepath.Join(d.Home, ".mnemo", "endpoint", "cert.pem")); err != nil {
-		t.Fatalf("enabled federation did not generate certificate: %v", err)
-	}
 	// The local /health and MCP endpoints can become ready before the
 	// optional TLS listener has finished binding, especially on Windows.
 	deadline := time.Now().Add(10 * time.Second)
@@ -70,5 +67,8 @@ func TestFederationExplicitAddrStartsListener(t *testing.T) {
 			t.Fatalf("federated listener at %s: %v", addr, err)
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+	if _, err := os.Stat(filepath.Join(d.Home, ".mnemo", "endpoint", "cert.pem")); err != nil {
+		t.Fatalf("enabled federation did not generate certificate: %v", err)
 	}
 }
