@@ -1,0 +1,156 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+package replay
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+const evPath = "/home/u/.config/terms"
+
+func evAt(sec int, e Evidence) Evidence {
+	e.Time = time.Date(2026, 12, 24, 8, 0, sec, 0, time.UTC)
+	e.Seq = int64(sec)
+	e.Path = evPath
+	e.SessionID = "sess-0001"
+	return e
+}
+
+func full(sec int, body, origin string) Evidence {
+	return evAt(sec, Evidence{Kind: EvFull, Content: []byte(body), Origin: origin})
+}
+
+func delta(sec int, old, new string) Evidence {
+	return evAt(sec, Evidence{Kind: EvDelta, Old: old, New: new, Origin: "Edit"})
+}
+
+func opaque(sec int) Evidence {
+	return evAt(sec, Evidence{Kind: EvOpaque, Origin: "shell command may have changed the file (sed)"})
+}
+
+func TestRebuildCompleteNeedsBaseAndEveryEdit(t *testing.T) {
+	r := Rebuild(evPath, []Evidence{
+		full(1, "a\nb\nc\n", "Write"),
+		delta(2, "b", "B"),
+		delta(3, "c", "C"),
+	})
+	if r.Verdict != VerdictComplete || string(r.Content) != "a\nB\nC\n" {
+		t.Fatalf("verdict=%s content=%q reasons=%v", r.Verdict, r.Content, r.Reasons)
+	}
+	if r.DeltasApplied != 2 || r.Base != "Write" {
+		t.Fatalf("deltas=%d base=%q", r.DeltasApplied, r.Base)
+	}
+}
+
+// The 2026-12-24 mistake: one logged change, no observed base, staged as
+// complete. With no full image there is nothing to call complete.
+func TestRebuildEditWithoutBaseIsNeverComplete(t *testing.T) {
+	r := Rebuild(evPath, []Evidence{delta(1, "old line", "new line")})
+	if r.Verdict != VerdictNone || r.Content != nil {
+		t.Fatalf("verdict=%s content=%q", r.Verdict, r.Content)
+	}
+	if len(r.Reasons) != 1 || !strings.Contains(r.Reasons[0], "no base") {
+		t.Fatalf("reasons=%v", r.Reasons)
+	}
+}
+
+func TestRebuildPartialReadIsNotABase(t *testing.T) {
+	r := Rebuild(evPath, []Evidence{
+		evAt(1, Evidence{Kind: EvCheck, StartLine: 1, Lines: []string{"# header", "# more"}, TotalLines: 14, Origin: "Read (part of the file)"}),
+		delta(2, "# more", "# less"),
+	})
+	if r.Verdict == VerdictComplete || r.Verdict == VerdictPartial {
+		t.Fatalf("two of fourteen lines became a %s file: %q", r.Verdict, r.Content)
+	}
+}
+
+func TestRebuildShellChangeLowersVerdictUntilSeenWhole(t *testing.T) {
+	evs := []Evidence{
+		full(1, "a\nb\n", "Write"),
+		opaque(2),
+		delta(3, "a", "A"),
+	}
+	r := Rebuild(evPath, evs)
+	if r.Verdict != VerdictPartial {
+		t.Fatalf("verdict=%s after an unrecorded change", r.Verdict)
+	}
+	if len(r.Reasons) != 1 || !strings.Contains(r.Reasons[0], "sed") {
+		t.Fatalf("reasons=%v", r.Reasons)
+	}
+
+	evs = append(evs, full(4, "A\nb\nz\n", "Read (whole file)"), delta(5, "z", "Z"))
+	r = Rebuild(evPath, evs)
+	if r.Verdict != VerdictComplete || string(r.Content) != "A\nb\nZ\n" {
+		t.Fatalf("verdict=%s content=%q reasons=%v", r.Verdict, r.Content, r.Reasons)
+	}
+	if len(r.Notes) == 0 {
+		t.Fatal("the healed gap must stay on record as a note")
+	}
+}
+
+func TestRebuildAnchorProblems(t *testing.T) {
+	r := Rebuild(evPath, []Evidence{full(1, "a\nb\n", "Write"), delta(2, "zzz", "y")})
+	if r.Verdict != VerdictPartial || string(r.Content) != "a\nb\n" {
+		t.Fatalf("missing anchor: verdict=%s content=%q", r.Verdict, r.Content)
+	}
+
+	r = Rebuild(evPath, []Evidence{full(1, "x\nx\n", "Write"), delta(2, "x", "y")})
+	if r.Verdict != VerdictPartial {
+		t.Fatalf("an anchor the tool would have refused as ambiguous gave %s", r.Verdict)
+	}
+
+	all := delta(2, "x", "y")
+	all.ReplaceAll = true
+	r = Rebuild(evPath, []Evidence{full(1, "x\nx\n", "Write"), all})
+	if r.Verdict != VerdictComplete || string(r.Content) != "y\ny\n" {
+		t.Fatalf("replace_all: verdict=%s content=%q", r.Verdict, r.Content)
+	}
+}
+
+func TestRebuildCheckDisagreement(t *testing.T) {
+	hunk := evAt(3, Evidence{Kind: EvCheck, StartLine: 2, Lines: []string{"B", "c"}, Origin: "Edit result hunk"})
+	r := Rebuild(evPath, []Evidence{full(1, "a\nb\nc\n", "Write"), delta(2, "b", "B"), hunk})
+	if r.Verdict != VerdictComplete || r.ChecksPassed != 1 {
+		t.Fatalf("agreeing check: verdict=%s checks=%d reasons=%v", r.Verdict, r.ChecksPassed, r.Reasons)
+	}
+
+	hunk.Lines = []string{"B", "something else"}
+	r = Rebuild(evPath, []Evidence{full(1, "a\nb\nc\n", "Write"), delta(2, "b", "B"), hunk})
+	if r.Verdict != VerdictPartial {
+		t.Fatalf("a result that contradicts the replay gave %s", r.Verdict)
+	}
+}
+
+func TestRebuildJoinsPartialReadsOnlyWhenNothingChangedBetween(t *testing.T) {
+	first := evAt(1, Evidence{Kind: EvCheck, StartLine: 1, Lines: []string{"a", "b"}, TotalLines: 4, Origin: "Read (part of the file)"})
+	rest := evAt(3, Evidence{Kind: EvCheck, StartLine: 3, Lines: []string{"c", ""}, TotalLines: 4, Origin: "Read (part of the file)"})
+
+	r := Rebuild(evPath, []Evidence{first, rest})
+	if r.Verdict != VerdictComplete || string(r.Content) != "a\nb\nc\n" {
+		t.Fatalf("joined reads: verdict=%s content=%q", r.Verdict, r.Content)
+	}
+
+	r = Rebuild(evPath, []Evidence{first, opaque(2), rest})
+	if r.Verdict == VerdictComplete {
+		t.Fatal("reads either side of an unrecorded change were joined into a complete file")
+	}
+}
+
+func TestRebuildAppendAndDelete(t *testing.T) {
+	app := evAt(2, Evidence{Kind: EvDelta, New: "c\n", Append: true, Origin: "shell heredoc append"})
+	r := Rebuild(evPath, []Evidence{full(1, "a\nb\n", "shell heredoc write"), app})
+	if r.Verdict != VerdictComplete || string(r.Content) != "a\nb\nc\n" {
+		t.Fatalf("append: verdict=%s content=%q", r.Verdict, r.Content)
+	}
+	r = Rebuild(evPath, []Evidence{app})
+	if r.Verdict != VerdictNone {
+		t.Fatalf("an append with no base gave %s", r.Verdict)
+	}
+	r = Rebuild(evPath, []Evidence{full(1, "a\n", "Write"), evAt(2, Evidence{Kind: EvAbsent, Origin: "Delete"})})
+	if r.Verdict != VerdictDeleted || r.Content != nil {
+		t.Fatalf("delete: verdict=%s", r.Verdict)
+	}
+}
