@@ -601,3 +601,44 @@ func TestOpenReadOnlyLoadsDictionaries(t *testing.T) {
 		t.Fatalf("decoded text differs: %d bytes, want %d", len(got), len(want))
 	}
 }
+
+func TestOpenReadOnlyAlongsideWALWriter(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "live#%23.db")
+	// Create the literal file with a plain filename, without a file: URI.
+	writer, err := sql.Open(SQLiteDriverName, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if _, err := writer.Exec("PRAGMA journal_mode=WAL; CREATE TABLE probe (v INTEGER); INSERT INTO probe VALUES (1)"); err != nil {
+		t.Fatal(err)
+	}
+	ro, err := OpenReadOnly(path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	for _, stmt := range []string{"INSERT INTO probe VALUES (2)", "PRAGMA query_only=0", "ATTACH DATABASE ':memory:' AS other"} {
+		if _, err := ro.Exec(stmt); err == nil {
+			t.Fatalf("reader accepted %s", stmt)
+		}
+	}
+	rows, err := ro.Query("SELECT v FROM probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got int
+	if !rows.Next() || rows.Scan(&got) != nil || got != 1 {
+		t.Fatal("reader missed uncheckpointed row")
+	}
+	if _, err := writer.Exec("INSERT INTO probe VALUES (3)"); err != nil {
+		t.Fatalf("reader blocked writer: %v", err)
+	}
+	if rows.Next() || rows.Err() != nil {
+		t.Fatalf("unstable snapshot: %v", rows.Err())
+	}
+	if err := ro.QueryRow("SELECT COUNT(*) FROM probe").Scan(&got); err != nil || got != 2 {
+		t.Fatalf("fresh read: %d, %v", got, err)
+	}
+}

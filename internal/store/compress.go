@@ -28,6 +28,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -356,8 +358,18 @@ func LoadDictionaries(db *sql.DB) error {
 // daemon and loads the compression dictionaries, so every compressed
 // column decodes. It runs no migration and takes no write lock.
 func OpenReadOnly(dbPath string, busyTimeout time.Duration) (*sql.DB, error) {
-	dsn := fmt.Sprintf("file:%s?mode=ro&_busy_timeout=%d", dbPath, busyTimeout.Milliseconds())
-	db, err := sql.Open(writerDriverName, dsn)
+	// Keep path characters such as '?' and '#' out of SQLite's URI options.
+	// Use normal WAL snapshot isolation: immutable=1 would miss live commits.
+	if dbPath == "" || strings.ContainsRune(dbPath, 0) {
+		return nil, fmt.Errorf("invalid database path")
+	}
+	abs, err := filepath.Abs(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}
+	u.RawQuery = fmt.Sprintf("mode=ro&_query_only=1&_busy_timeout=%d", busyTimeout.Milliseconds())
+	db, err := sql.Open(readOnlyDriverName, u.String())
 	if err != nil {
 		return nil, err
 	}
