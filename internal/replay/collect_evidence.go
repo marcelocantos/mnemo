@@ -48,6 +48,9 @@ type evidenceRow struct {
 	isErr      sql.NullInt64
 	resText    sql.NullString
 	result     sql.NullString // toolUseResult JSON
+	// requests and results count the calls and results sharing this
+	// call's id in its session.
+	requests, results int
 }
 
 // Timeline stores unknown writers once, not once per file. A script can
@@ -185,13 +188,26 @@ SELECT m.id, COALESCE(m.timestamp,''), tr.timestamp, m.session_id, COALESCE(sm.s
        CASE WHEN m.tool_name = 'apply_patch' THEN mnemo_text(m.text, m.text_z) END,
        COALESCE(m.tool_file_path,''), COALESCE(m.tool_command,''),
        tr.is_error,
-       CASE WHEN m.tool_name IN ('read_file','read','apply_patch','exec_command') OR (m.tool_name = 'Read' AND tr.is_error = 1)
+       CASE WHEN m.tool_name IN ('read_file','read','apply_patch','exec_command','exec','functions.exec','wait','write_stdin',
+                                 'Bash','bash','Shell','shell','Write','Edit','MultiEdit') OR (m.tool_name = 'Read' AND tr.is_error = 1)
             THEN mnemo_text(tr.text, tr.text_z) END,
-       CASE WHEN m.tool_name IN ('Read','Edit','Write','MultiEdit') AND re.id IS NOT NULL THEN
-         (SELECT CASE WHEN json_extract(r, '$.toolUseResult.type') = 'image' THEN NULL
-                      WHEN json_type(r, '$.toolUseResult') = 'object' THEN json_extract(r, '$.toolUseResult') END
+       CASE WHEN m.tool_name IN ('Read','Edit','Write','MultiEdit','Bash') AND re.id IS NOT NULL THEN
+         (SELECT CASE WHEN COALESCE(json_type(r, '$.toolUseResult'), 'null') = 'null' THEN NULL
+                      -- One record beside several results is no one call's.
+                      WHEN (SELECT COUNT(*) FROM json_each(r, '$.message.content') c
+                            WHERE c.type = 'object' AND json_extract(c.value, '$.type') = 'tool_result') > 1 THEN '"shared"'
+                      WHEN json_type(r, '$.toolUseResult') != 'object' THEN '"unrecognised"'
+                      WHEN json_extract(r, '$.toolUseResult.type') = 'image' THEN NULL
+                      ELSE json_extract(r, '$.toolUseResult') END
           FROM (SELECT mnemo_raw(re.raw, re.raw_z) AS r))
-       END
+       END,
+       -- The unary + keeps the planner on the tool_use_id index.
+       CASE WHEN COALESCE(m.tool_use_id,'') = '' THEN 0 ELSE
+         (SELECT COUNT(*) FROM messages x WHERE x.tool_use_id = m.tool_use_id
+            AND +x.session_id = m.session_id AND +x.content_type = 'tool_use') END,
+       CASE WHEN COALESCE(m.tool_use_id,'') = '' THEN 0 ELSE
+         (SELECT COUNT(*) FROM messages x WHERE x.tool_use_id = m.tool_use_id
+            AND +x.session_id = m.session_id AND +x.content_type = 'tool_result') END
 FROM calls
 CROSS JOIN messages m ON m.id = calls.id
 JOIN entries e ON e.id = m.entry_id
@@ -276,7 +292,7 @@ func (d *DB) CollectTimeline(scope EvidenceScope) (*Timeline, error) {
 		var r evidenceRow
 		if err := rs.Scan(&r.id, &r.useTime, &r.resTime, &r.session, &r.source, &r.cwd, &r.sessionCWD, &r.repo,
 			&r.tool, &r.toolUseID, &r.input, &r.text, &r.filePath, &r.command,
-			&r.isErr, &r.resText, &r.result); err != nil {
+			&r.isErr, &r.resText, &r.result, &r.requests, &r.results); err != nil {
 			return nil, err
 		}
 		useT := parseStamp(r.useTime)
@@ -302,6 +318,20 @@ func (d *DB) CollectTimeline(scope EvidenceScope) (*Timeline, error) {
 			continue
 		}
 		prev = r.id
+		if ambiguous(r) {
+			// Nothing this call's "result" says is known to be its own.
+			// Where there are fewer results than calls, one never finished.
+			base.Unfinished = base.Unfinished || r.results < r.requests || leftRunning(r)
+			r.isErr.Valid, r.result.Valid, r.resText.String = false, false, ""
+			if isRead[r.tool] {
+				e := readEvidence(base, r)
+				if filepath.IsAbs(e.Path) {
+					e.Origin = "Read whose result cannot be told from another call's"
+					add(e)
+				}
+				continue
+			}
+		}
 		if isRead[r.tool] {
 			// A read with no result saw nothing and changed nothing.
 			if base.Unfinished {
@@ -348,25 +378,35 @@ func (d *DB) CollectTimeline(scope EvidenceScope) (*Timeline, error) {
 		if cmd == "" {
 			cmd = r.input.String
 		}
+		if leftRunning(r) {
+			base.Unfinished = true
+		}
 		if r.tool == "Bash" || r.tool == "bash" || r.tool == "exec_command" || r.tool == "Shell" || r.tool == "shell" {
 			if plainInspection(cmd) {
 				continue
 			}
-			if inputBool([]byte(r.input.String), "run_in_background") || strings.Contains(r.resText.String, "Process running with session ID") || strings.HasSuffix(strings.TrimSpace(cmd), "&") {
+			if inputBool([]byte(r.input.String), "run_in_background") || strings.HasSuffix(strings.TrimSpace(cmd), "&") {
 				base.Unfinished = true
 			}
-			if r.source == "claude" && r.tool == "Bash" && !base.Unfinished && r.isErr.Int64 == 0 {
+			if r.source == "claude" && r.tool == "Bash" {
 				if writes := HeredocWrites(cmd); len(writes) == 1 {
 					w := writes[0]
-					base.Path = w.Path
-					if w.Append {
-						base.Kind, base.New, base.Append, base.Origin = EvDelta, w.Content, true, "shell heredoc append"
-					} else {
-						base.Kind, base.Content, base.Origin = EvFull, []byte(w.Content), "shell heredoc write"
+					e := base
+					e.Path = w.Path
+					if succeeded(r) && !e.Unfinished && ranWhole(r) {
+						if w.Append {
+							e.Kind, e.New, e.Append, e.Origin = EvDelta, w.Content, true, "shell heredoc append"
+						} else {
+							e.Kind, e.Content, e.Origin = EvFull, []byte(w.Content), "shell heredoc write"
+						}
+						e.Link = true
+						add(e)
+						continue
 					}
-					base.Link = true
-					add(base)
-					continue
+					// List the file, and fall through: the command also
+					// counts as one that may have written anything.
+					e.Kind, e.Origin = EvOpaque, "shell heredoc not confirmed to have written the file and finished"
+					add(e)
 				}
 			}
 			if m := singleSubstitution.FindStringSubmatch(cmd); m != nil {
@@ -514,17 +554,25 @@ func resolvePath(p, cwd string) string {
 // tool result. It carries more than the model saw: the edit as applied,
 // the file before it, and exact line counts for a read.
 type claudeResult struct {
-	Type            string  `json:"type"`
-	FilePath        string  `json:"filePath"`
-	Content         *string `json:"content"`
-	OldString       *string `json:"oldString"`
-	NewString       *string `json:"newString"`
-	OriginalFile    *string `json:"originalFile"`
-	ReplaceAll      *bool   `json:"replaceAll"`
-	StructuredPatch []struct {
-		NewStart int      `json:"newStart"`
-		Lines    []string `json:"lines"`
-	} `json:"structuredPatch"`
+	Type            string            `json:"type"`
+	FilePath        string            `json:"filePath"`
+	Content         *string           `json:"content"`
+	OldString       *string           `json:"oldString"`
+	NewString       *string           `json:"newString"`
+	OriginalFile    *string           `json:"originalFile"`
+	ReplaceAll      *bool             `json:"replaceAll"`
+	StructuredPatch []claudeHunk      `json:"structuredPatch"`
+	Edits           []json.RawMessage `json:"edits"`
+	UserModified    bool              `json:"userModified"`
+	StaleRecovered  bool              `json:"staleRecovered"`
+
+	// Bash
+	BackgroundTaskID          string `json:"backgroundTaskId"`
+	BackgroundedByUser        bool   `json:"backgroundedByUser"`
+	AssistantAutoBackgrounded bool   `json:"assistantAutoBackgrounded"`
+	Interrupted               bool   `json:"interrupted"`
+	ReturnCodeInterpretation  string `json:"returnCodeInterpretation"`
+
 	File *struct {
 		FilePath   string  `json:"filePath"`
 		Content    *string `json:"content"`
@@ -587,7 +635,11 @@ func readEvidence(base Evidence, r evidenceRow) Evidence {
 		}
 		if f := cr.File; f != nil && cr.Type == "text" {
 			if f.FilePath != "" {
-				base.Path = resolvePath(f.FilePath, r.cwd)
+				reported := resolvePath(f.FilePath, r.cwd)
+				if !samePath(base.Path, reported) {
+					return as(EvOpaque, "Read result names a different file")
+				}
+				base.Path = reported
 			}
 			if f.Content == nil || f.StartLine < 1 || f.NumLines < 1 || f.TotalLines < f.NumLines || f.StartLine > f.TotalLines-f.NumLines+1 ||
 				len(strings.Split(*f.Content, "\n")) != f.NumLines {
@@ -657,6 +709,13 @@ func fileToolEvidence(base Evidence, r evidenceRow) []Evidence {
 		if cr := parseClaudeResult(r); cr != nil {
 			if cr.FilePath != "" {
 				actual := resolvePath(cr.FilePath, r.cwd)
+				if !samePath(base.Path, actual) {
+					// Neither file is known to have been written as asked.
+					asked, named := base, base
+					asked.Kind, asked.Origin = EvOpaque, r.tool+" result names a different file"
+					named.Kind, named.Origin, named.Path = EvOpaque, r.tool+" asked for another file reports this one", actual
+					return []Evidence{asked, named}
+				}
 				if actual != base.Path && base.Path != "" {
 					other := base
 					other.Kind, other.Origin = EvOpaque, "tool result names a different path"
@@ -673,8 +732,19 @@ func fileToolEvidence(base Evidence, r evidenceRow) []Evidence {
 			return []Evidence{base}
 		}
 	}
+	// With no structured result the bytes can only come from the request.
+	if amended(r, nil) {
+		base.Kind, base.Origin = EvOpaque, r.tool+" was amended and the result does not say what was written"
+		return []Evidence{base}
+	}
+	var out []Evidence
+	if staleOnDisk(r, nil) && r.tool != "Write" {
+		stale := base
+		stale.Kind, stale.Origin = EvOpaque, r.tool+" found the file changed on disk"
+		out = append(out, stale)
+	}
 	if r.tool == "MultiEdit" {
-		return multiEditEvidence(base, input)
+		return append(out, multiEditEvidence(base, input)...)
 	}
 
 	row := ToolRow{Timestamp: base.Time, SessionID: r.session, Source: r.source, ToolName: r.tool,
@@ -689,7 +759,6 @@ func fileToolEvidence(base Evidence, r evidenceRow) []Evidence {
 		return []Evidence{base}
 	}
 	replaceAll := inputBool(input, "replace_all")
-	var out []Evidence
 	for _, op := range ops {
 		e := base
 		e.Path = resolvePath(op.Path, op.CWD)
@@ -714,85 +783,127 @@ func fileToolEvidence(base Evidence, r evidenceRow) []Evidence {
 }
 
 func claudeFileEvidence(base Evidence, r evidenceRow, input []byte, cr *claudeResult) []Evidence {
-	var out []Evidence
+	doubt := func(why string) Evidence {
+		e := base
+		e.Kind, e.Origin = EvOpaque, r.tool+" "+why
+		return e
+	}
+	changed := amended(r, cr)
+	var pre *string
+	if cr.OriginalFile != nil && *cr.OriginalFile != "" {
+		// Claude leaves a large pre-image out, sometimes as "" beside a
+		// hunk far down the file, so an empty one says nothing.
+		pre = cr.OriginalFile
+	}
+
 	if r.tool == "Write" {
 		e := base
 		e.Kind, e.Origin, e.Link = EvFull, "Write", true
+		req, asked := writeBody(input)
 		switch {
 		case cr.Content != nil:
-			e.Content = []byte(*cr.Content)
-		default:
-			body, ok := writeBody(input)
-			if !ok {
-				e.Kind, e.Origin = EvOpaque, "Write whose content is not in the transcript"
+			if changed && asked && string(req) == *cr.Content {
+				return []Evidence{doubt("says it was amended but reports the requested bytes")}
 			}
-			e.Content = body
+			e.Content = []byte(*cr.Content)
+		case changed:
+			return []Evidence{doubt("was amended and the result does not say what was written")}
+		case asked:
+			e.Content = req
+		default:
+			return []Evidence{doubt("whose content is not in the transcript")}
 		}
-		return []Evidence{e}
+		out := []Evidence{e}
+		post := string(e.Content)
+		if why := contradiction(cr.StructuredPatch, pre, &post); why != "" {
+			out = append(out, doubt("result has "+why))
+		}
+		return out
 	}
-	// Claude leaves a large pre-image out, sometimes as "" beside a hunk
-	// far down the file, so an empty one says nothing.
-	if cr.OriginalFile != nil && *cr.OriginalFile != "" {
+
+	var out []Evidence
+	if pre != nil {
 		e := base
-		e.Kind, e.Content, e.Origin, e.Link = EvFull, []byte(*cr.OriginalFile), r.tool+" pre-image", true
+		e.Kind, e.Content, e.Origin, e.Link = EvFull, []byte(*pre), r.tool+" pre-image", true
 		// Recorded by the same reader as Read; assume the same loss.
 		e.TextOnly = true
 		out = append(out, e)
+	} else if staleOnDisk(r, cr) {
+		out = append(out, doubt("found the file changed on disk"))
 	}
 	if (cr.OldString == nil) != (cr.NewString == nil) {
-		base.Kind, base.Origin = EvOpaque, "incomplete Edit result"
-		return append(out, base)
+		return append(out, doubt("result is incomplete"))
 	}
+
+	var deltas []Evidence
 	if r.tool == "MultiEdit" || cr.OldString == nil {
-		var deltas []Evidence
+		if changed {
+			return append(out, doubt("was amended and the result does not say what was applied"))
+		}
 		if r.tool == "MultiEdit" {
 			deltas = multiEditEvidence(base, input)
-		} else {
-			if old, new, _, ok := strictPatch(input); ok {
-				d := base
-				d.Kind, d.Old, d.New, d.ReplaceAll, d.Origin = EvDelta, old, new, inputBool(input, "replace_all"), r.tool
-				d.Link = true
-				deltas = []Evidence{d}
-			}
+		} else if old, new, _, ok := strictPatch(input); ok {
+			d := base
+			d.Kind, d.Old, d.New, d.ReplaceAll, d.Origin = EvDelta, old, new, inputBool(input, "replace_all"), r.tool
+			d.Link = true
+			deltas = []Evidence{d}
 		}
 		if len(deltas) == 0 {
-			base.Kind, base.Origin = EvOpaque, "missing edit fields"
-			return append(out, base)
+			return append(out, doubt("is missing edit fields"))
 		}
-		out = append(out, deltas...)
+		if !agreesWithRequest(cr, deltas) {
+			return append(out, doubt("result disagrees with the request"))
+		}
 	} else {
-		d := base
-
 		// The result holds the edit as applied, which differs from the
 		// request when the user amended it at the prompt.
+		old, haveOld := stringField(input, "old_string")
+		new, haveNew := stringField(input, "new_string")
+		if changed && haveOld && haveNew && old == *cr.OldString && new == *cr.NewString {
+			return append(out, doubt("says it was amended but reports the requested bytes"))
+		}
+		d := base
 		d.Kind, d.Old, d.New, d.Origin, d.Link = EvDelta, *cr.OldString, *cr.NewString, r.tool, true
-		d.ReplaceAll = inputBool(input, "replace_all")
 		if cr.ReplaceAll != nil {
 			d.ReplaceAll = *cr.ReplaceAll
+		} else {
+			d.ReplaceAll = !changed && inputBool(input, "replace_all")
 		}
-		out = append(out, d)
+		deltas = []Evidence{d}
 	}
-	for _, h := range cr.StructuredPatch {
-		c := base
 
-		c.Kind, c.StartLine, c.Origin = EvCheck, h.NewStart, r.tool+" result hunk"
-		whole := h.NewStart >= 1
-		for _, l := range h.Lines {
-			switch {
-			case l == "":
-				whole = false
-			case l[0] == ' ' || l[0] == '+':
-				c.Lines = append(c.Lines, l[1:])
-			case l[0] != '-' && l[0] != '\\':
-				whole = false
-			}
-		}
+	// What the hunks say was there is compared before the edit, and what
+	// they say is there now, after it.
+	var after []Evidence
+	for _, h := range cr.StructuredPatch {
+		was, is, ok := h.sides()
+		c := base
+		c.Kind, c.StartLine, c.Lines, c.noEOL, c.Origin = EvCheck, is.start, is.lines, is.noEOL, r.tool+" result hunk"
 		// A hunk with no surviving line, or one that cannot be read, has
 		// nothing to compare. It does not show that the file is empty.
-		if !whole || len(c.Lines) == 0 {
+		if !ok || is.start < 1 || len(is.lines) == 0 {
 			c.Kind, c.Lines, c.Origin = EvOpaque, nil, r.tool+" result hunk that cannot be compared"
 		}
-		out = append(out, c)
+		after = append(after, c)
+		if ok && len(was.lines) > 0 {
+			b := base
+			b.Kind, b.StartLine, b.Lines, b.noEOL, b.Origin = EvCheck, was.start, was.lines, was.noEOL, r.tool+" result hunk, before the edit,"
+			b.asShown, b.beforeEdit = true, true
+			out = append(out, b)
+		}
+	}
+	out = append(append(out, deltas...), after...)
+
+	var post *string
+	if pre != nil && !slices.ContainsFunc(deltas, func(e Evidence) bool { return e.Kind != EvDelta }) {
+		got, ok := applied(*pre, deltas)
+		if !ok {
+			return append(out, doubt("result has an edit that does not apply to its pre-image"))
+		}
+		post = &got
+	}
+	if why := contradiction(cr.StructuredPatch, pre, post); why != "" {
+		out = append(out, doubt("result has "+why))
 	}
 	return out
 }
@@ -838,8 +949,7 @@ func multiEditEvidence(base Evidence, input []byte) []Evidence {
 // and partially applied failures. Only a confirmed Add has literal bytes.
 func patchEvidence(base Evidence, r evidenceRow) []Evidence {
 	lines := strings.Split(strings.TrimSpace(r.text.String), "\n")
-	valid := len(lines) >= 3 && lines[0] == "*** Begin Patch" && lines[len(lines)-1] == "*** End Patch" &&
-		r.isErr.Valid && r.isErr.Int64 == 0 && strings.HasPrefix(strings.TrimSpace(r.resText.String), "Success. Updated the following files:")
+	var ops []patchOp
 	var out []Evidence
 	for i, line := range lines {
 		for _, prefix := range []string{"*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "} {
@@ -847,29 +957,56 @@ func patchEvidence(base Evidence, r evidenceRow) []Evidence {
 			if !ok {
 				continue
 			}
+			path = resolvePath(strings.TrimSpace(path), r.cwd)
 			e := base
-			e.Path = resolvePath(strings.TrimSpace(path), r.cwd)
+			e.Path = path
 			e.Kind, e.Origin = EvOpaque, "apply_patch: update, move or unconfirmed result"
-			if valid && prefix == "*** Delete File: " {
-				e.Kind, e.Origin, e.Link = EvAbsent, "apply_patch delete", true
-			}
-			if valid && prefix == "*** Add File: " {
-				var body strings.Builder
-				j := i + 1
-				for ; j < len(lines) && strings.HasPrefix(lines[j], "+"); j++ {
-					body.WriteString(lines[j][1:])
-					body.WriteByte('\n')
-				}
-				if j > i+1 && j < len(lines) && strings.HasPrefix(lines[j], "*** ") {
-					e.Kind, e.Content, e.Origin, e.Link = EvFull, []byte(body.String()), "apply_patch add", true
-				}
-			}
 			out = append(out, e)
+			if prefix == "*** Move to: " && len(ops) > 0 {
+				ops[len(ops)-1].to = path
+				continue
+			}
+			op := byte('M')
+			switch prefix {
+			case "*** Add File: ":
+				op = 'A'
+			case "*** Delete File: ":
+				op = 'D'
+			}
+			ops = append(ops, patchOp{op: op, path: path, line: i})
 		}
 	}
 	if len(out) == 0 {
 		base.Kind, base.Origin = EvOpaque, "unreadable apply_patch"
 		return []Evidence{base}
+	}
+	whole := len(lines) >= 3 && lines[0] == "*** Begin Patch" && lines[len(lines)-1] == "*** End Patch"
+	if !whole || !patchConfirmed(r, ops) {
+		return out
+	}
+	// A confirmed patch names each path once, so evidence and operation
+	// pair by path.
+	for _, o := range ops {
+		for k := range out {
+			e := &out[k]
+			if e.Path != o.path {
+				continue
+			}
+			switch o.op {
+			case 'D':
+				e.Kind, e.Origin, e.Link = EvAbsent, "apply_patch delete", true
+			case 'A':
+				var body strings.Builder
+				j := o.line + 1
+				for ; j < len(lines) && strings.HasPrefix(lines[j], "+"); j++ {
+					body.WriteString(lines[j][1:])
+					body.WriteByte('\n')
+				}
+				if j > o.line+1 && j < len(lines) && strings.HasPrefix(lines[j], "*** ") {
+					e.Kind, e.Content, e.Origin, e.Link = EvFull, []byte(body.String()), "apply_patch add", true
+				}
+			}
+		}
 	}
 	return out
 }

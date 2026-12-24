@@ -38,10 +38,15 @@ func TestTimelineQueryDoesNotScan(t *testing.T) {
 	}
 	all := strings.Join(plan, "\n")
 	for _, step := range plan {
-		for _, table := range []string{"m", "e", "tr", "re", "sm"} {
+		for _, table := range []string{"m", "e", "tr", "re", "sm", "x"} {
 			if step == "SCAN "+table || strings.HasPrefix(step, "SCAN "+table+" ") {
 				t.Errorf("full scan: %q in\n%s", step, all)
 			}
+		}
+	}
+	for _, step := range plan {
+		if strings.HasPrefix(step, "SEARCH x ") && !strings.Contains(step, "idx_messages_tool_use_id") {
+			t.Errorf("calls are not paired through the tool_use_id index: %q", step)
 		}
 	}
 	if !strings.Contains(all, "idx_entries_timestamp") {

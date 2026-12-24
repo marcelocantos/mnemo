@@ -18,6 +18,7 @@ import (
 // transcript builds a Claude session one tool call at a time.
 type transcript struct {
 	entries []map[string]any
+	codex   []map[string]any // native Codex rollout lines, same clock
 	n       int
 }
 

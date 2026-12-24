@@ -41,7 +41,10 @@ import (
 // and only in three ways: a base (the whole file), an edit that applies
 // exactly to it, and a deletion. Everything else (no Link, or any other
 // kind) can lower a verdict and can neither raise one nor supply a byte.
-// Link is false by default, so evidence of a new sort starts there.
+// Link is false by default, so evidence of a new sort starts there. What a
+// transcript must show before a call may link is in confirm.go. Rebuild
+// keeps what the links establish apart from the doubt cast on it, and only
+// the former decides which bytes are kept.
 //
 // Complete is relative to the indexed transcript. Unobserved changes
 // (e.g. an external editor) cannot be diagnosed from this input.
@@ -107,6 +110,11 @@ type Evidence struct {
 
 	observed  bool   // from a read, which changes nothing
 	confirmed string // warning about a spelling whose call confirmed this path
+
+	// EvCheck from a result hunk.
+	asShown    bool // a hunk may show a leading tab as two spaces
+	noEOL      bool // the last line ends the file, without a newline
+	beforeEdit bool // the file before the call, so not counted as a check of it
 }
 
 // Verdict is the judgement on one rebuilt file.
@@ -177,20 +185,34 @@ func Rebuild(path string, evs []Evidence) FileResult {
 	var (
 		have     bool   // content holds some image of the file
 		content  string // current image
-		complete bool   // content is the file exactly, as of the last evidence
 		deleted  bool
 		seedOnly bool // content is a seed with nothing recorded after it
 		textOnly bool // the base is exact in lines, not necessarily in bytes
+		// What extends the chain reads and writes only what the chain
+		// itself established. Doubt is recorded apart, so evidence that
+		// only casts doubt can change what is claimed and nothing else.
+		chain   bool // content follows exactly from the links
+		doubted bool // something else says the file may differ
+		crlf    bool // the file had CR endings that a later Read cannot show
 	)
-	gap := func(e Evidence, format string, args ...any) {
-		complete = false
+	complete := func() bool { return chain && !doubted }
+	note := func(e Evidence, format string, args ...any) {
 		r.Reasons = append(r.Reasons, stamp(e)+" "+fmt.Sprintf(format, args...))
 	}
+	// gap: the links do not add up. unsure: something casts doubt on them.
+	gap := func(e Evidence, format string, args ...any) {
+		chain = false
+		note(e, format, args...)
+	}
+	unsure := func(e Evidence, format string, args ...any) {
+		doubted = true
+		note(e, format, args...)
+	}
 	setFull := func(e Evidence, body string) {
-		if have && complete && content != body && e.Origin != "" {
+		if have && complete() && content != body && e.Origin != "" {
 			r.Notes = append(r.Notes, stamp(e)+" "+e.Origin+" differs from the replayed content: an unrecorded change happened before this point")
 		}
-		have, complete, deleted = true, true, false
+		have, chain, doubted, deleted, crlf = true, true, false, false, false
 		content = body
 		textOnly = e.TextOnly
 		r.Base, r.BaseTime = e.Origin, e.Time
@@ -209,7 +231,7 @@ func Rebuild(path string, evs []Evidence) FileResult {
 	sawRemoved := func(e Evidence) {
 		if !have && deleted {
 			deleted = false
-			gap(e, "%s saw the file after it was removed", e.Origin)
+			unsure(e, "%s saw the file after it was removed", e.Origin)
 		}
 	}
 
@@ -227,7 +249,7 @@ func Rebuild(path string, evs []Evidence) FileResult {
 		}
 		if e.Old == "" {
 			// An insertion without a known empty base is not a full image.
-			if !have || !complete || content != "" {
+			if !have || !chain || content != "" {
 				gap(e, "%s with an empty anchor without a known empty file", e.Origin)
 				return
 			}
@@ -242,7 +264,7 @@ func Rebuild(path string, evs []Evidence) FileResult {
 		if textOnly && e.ReplaceAll && strings.ContainsAny(e.Old, "\r\n") {
 			gap(e, "%s replace_all depends on line endings not recorded by the base", e.Origin)
 		}
-		if strings.Contains(content, "\r") {
+		if crlf || strings.Contains(content, "\r") {
 			// Claude edits an LF copy and writes one line ending back.
 			gap(e, "%s may have rewritten the file's line endings", e.Origin)
 		}
@@ -277,19 +299,21 @@ func Rebuild(path string, evs []Evidence) FileResult {
 			switch {
 			case !have:
 			case linesAgree(content, e):
-				r.ChecksPassed++
+				if !e.beforeEdit {
+					r.ChecksPassed++
+				}
 			default:
-				gap(e, "%s disagrees with the replayed content", e.Origin)
+				unsure(e, "%s disagrees with the replayed content", e.Origin)
 			}
 		case EvSeen:
 			sawRemoved(e)
 		case EvMissing:
 			if !deleted {
-				gap(e, "%s", e.Origin)
+				unsure(e, "%s", e.Origin)
 			}
 		default:
 			deleted = false
-			gap(e, "%s", e.Origin)
+			unsure(e, "%s", e.Origin)
 		}
 	}
 
@@ -325,16 +349,22 @@ func Rebuild(path string, evs []Evidence) FileResult {
 				body := string(e.Content)
 				// A Read or pre-image that matches the chain adds
 				// nothing to it: keep the exact bytes, not the text.
-				if have && complete && e.TextOnly && (body == content || body == asRead(content)) {
+				// Where the chain is broken or doubted those bytes are
+				// no longer vouched for, and the Read's lines stand,
+				// still knowing that the file had CR endings.
+				match := have && e.TextOnly && (body == content || body == asRead(content))
+				if match && complete() {
 					r.ChecksPassed++
 					continue
 				}
+				lost := match && (crlf || strings.Contains(content, "\r"))
 				setFull(e, body)
+				crlf = lost
 				seedOnly = e.Seed
 			case e.Kind == EvDelta:
 				edit(e)
 			case e.Kind == EvAbsent:
-				have, complete, deleted = false, true, true
+				have, chain, doubted, deleted, crlf = false, true, false, true, false
 				content = ""
 				r.Base, r.BaseTime = e.Origin, e.Time
 				r.Reasons = nil
@@ -344,24 +374,24 @@ func Rebuild(path string, evs []Evidence) FileResult {
 		}
 		if overlap {
 			deleted = false
-			gap(start, "overlapping tool or seed times leave the order uncertain")
+			unsure(start, "overlapping tool or seed times leave the order uncertain")
 		}
 		prior = start.Time
 		i = end
 	}
-	if unfinished != nil && complete {
+	if unfinished != nil && complete() {
 		deleted = false
-		gap(*unfinished, "a tool with no known finish may still have changed the file")
+		unsure(*unfinished, "a tool with no known finish may still have changed the file")
 	}
 
 	switch {
-	case have && complete && seedOnly:
+	case have && complete() && seedOnly:
 		r.Verdict = VerdictSeedOnly
 		r.Notes = append(r.Notes, "no change to this file is recorded after the seed; files are also changed by programs that never name them")
-	case have && complete && textOnly:
+	case have && complete() && textOnly:
 		r.Verdict = VerdictCompleteText
 		r.Notes = append(r.Notes, "the base is a Read, which does not record carriage returns: the lines are exact, CRLF line endings are not")
-	case have && complete:
+	case have && complete():
 		r.Verdict = VerdictComplete
 	case have:
 		r.Verdict = VerdictPartial
@@ -401,11 +431,25 @@ func linesAgree(content string, e Evidence) bool {
 	if e.TotalLines > 0 && e.TotalLines != len(lines) {
 		return false
 	}
+	// Unterminated, the last of these lines is the last element.
+	if e.noEOL && e.StartLine-1+len(e.Lines) != len(lines) {
+		return false
+	}
 	for i, want := range e.Lines {
 		idx := e.StartLine - 1 + i
-		if idx < 0 || idx >= len(lines) || lines[idx] != want {
+		if idx < 0 || idx >= len(lines) {
+			return false
+		}
+		got := lines[idx]
+		if got != want && !(e.asShown && tabsShown(got) == want) {
 			return false
 		}
 	}
 	return true
+}
+
+// tabsShown is a line as Claude's result hunks show it.
+func tabsShown(line string) string {
+	rest := strings.TrimLeft(line, "\t")
+	return strings.Repeat("  ", len(line)-len(rest)) + rest
 }

@@ -309,7 +309,11 @@ func TestUnlinkedEvidenceNeverRaisesAVerdict(t *testing.T) {
 	rng := rand.New(rand.NewPCG(3, 4))
 	lines := []string{"a", "b", "c", ""}
 	pick := func() string { return lines[rng.IntN(len(lines))] }
-	text := func() string { return pick() + "\n" + pick() + "\n" }
+	// Some images have CRLF endings, which a Read shows as LF.
+	text := func() string {
+		nl := []string{"\n", "\r\n"}[rng.IntN(2)]
+		return pick() + nl + pick() + nl
+	}
 	kinds := []EvidenceKind{EvFull, EvDelta, EvCheck, EvOpaque, EvAbsent, EvSeen, EvMissing, "not-yet-invented"}
 	// at gives each piece of evidence its own call, at a time that may
 	// tie with or overlap another.
@@ -324,12 +328,19 @@ func TestUnlinkedEvidenceNeverRaisesAVerdict(t *testing.T) {
 		}
 		return e
 	}
+	written := ""
 	trusted := func() Evidence {
 		switch rng.IntN(7) {
 		case 0, 1:
-			return at(Evidence{Kind: EvFull, Link: true, Content: []byte(text()), Origin: "Write"})
+			written = text()
+			return at(Evidence{Kind: EvFull, Link: true, Content: []byte(written), Origin: "Write"})
 		case 2:
-			return at(Evidence{Kind: EvFull, Link: true, TextOnly: true, Content: []byte(text()), Origin: "Read"})
+			// Often the Read shows just what was written.
+			seen := written
+			if seen == "" || rng.IntN(3) == 0 {
+				seen = text()
+			}
+			return at(Evidence{Kind: EvFull, Link: true, TextOnly: true, Content: []byte(strings.ReplaceAll(seen, "\r", "")), Origin: "Read"})
 		case 3, 4:
 			return at(Evidence{Kind: EvDelta, Link: true, Old: pick(), New: pick(), Origin: "Edit"})
 		case 5:
@@ -345,14 +356,21 @@ func TestUnlinkedEvidenceNeverRaisesAVerdict(t *testing.T) {
 	}
 	lowered := 0
 	seen := map[Verdict]int{}
-	for trial := range 20000 {
+	for trial := range 100000 {
 		var history []Evidence
-		for range rng.IntN(5) {
-			history = append(history, trusted())
+		written = ""
+		for i := range rng.IntN(5) {
+			// Mostly in the order generated, so that a Read follows the
+			// write it shows.
+			e := trusted()
+			if rng.IntN(4) != 0 {
+				e.Time, e.Requested = evAt(9*(i+1), e).Time, time.Time{}
+			}
+			history = append(history, e)
 		}
 		b := Rebuild(evPath, append([]Evidence(nil), history...))
 		mixed := append([]Evidence(nil), history...)
-		for range 1 + rng.IntN(4) {
+		for range 1 + rng.IntN(4)*rng.IntN(2) {
 			mixed = append(mixed, unlinked())
 		}
 		a := Rebuild(evPath, mixed)

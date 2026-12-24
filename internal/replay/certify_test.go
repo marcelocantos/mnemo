@@ -134,6 +134,9 @@ func TestMatchingReadKeepsAnExactWrite(t *testing.T) {
 	})
 }
 
+// lf is content as a Read or a pre-image records it.
+func lf(content string) string { return strings.ReplaceAll(content, "\r\n", "\n") }
+
 // rank orders what a verdict claims. A deletion is a claim of its own.
 func rank(v replay.Verdict) int {
 	return map[replay.Verdict]int{replay.VerdictPartial: 1, replay.VerdictSeedOnly: 2,
@@ -143,8 +146,17 @@ func rank(v replay.Verdict) int {
 // Random histories of one file each, rebuilt with and without weak
 // evidence mixed in. Weak evidence never raises a verdict and none of its
 // text reaches the content.
+//
+// A write to a path that can only be guessed casts doubt on every file in
+// the transcript, so nothing could be seen to rise beside one. The check
+// runs without such writes, and again with them.
 func TestWeakTranscriptEvidenceNeverRaisesAVerdict(t *testing.T) {
-	const files = 150
+	t.Run("per-file", func(t *testing.T) { weakEvidenceNeverRaises(t, false) })
+	t.Run("unnamed-writers", func(t *testing.T) { weakEvidenceNeverRaises(t, true) })
+}
+
+func weakEvidenceNeverRaises(t *testing.T, unnamed bool) {
+	const files = 300
 	dir := t.TempDir()
 	name := func(i int) string { return filepath.Join(dir, fmt.Sprintf("f%03d", i)) }
 	plain, mixed := newTranscript(dir), newTranscript(dir)
@@ -157,7 +169,7 @@ func TestWeakTranscriptEvidenceNeverRaisesAVerdict(t *testing.T) {
 		weak := func() {
 			junk := "WEAK"
 			if rng.IntN(2) == 0 && known {
-				junk = content // agreement must not raise either
+				junk = lf(content) // agreement must not raise either
 			}
 			lines := strings.Count(junk, "\n") + 1
 			switch rng.IntN(12) {
@@ -182,38 +194,56 @@ func TestWeakTranscriptEvidenceNeverRaisesAVerdict(t *testing.T) {
 			case 9:
 				mixed.callSaying("Write", map[string]any{"file_path": p, "content": "WEAK"}, "denied", true, nil)
 			case 10:
-				mixed.write(filepath.Base(p), "WEAK") // path only guessable
+				if unnamed {
+					mixed.write(filepath.Base(p), "WEAK") // path only guessable
+				}
 			case 11:
 				mixed.grokRead(alias, "1→"+junk)
 			}
 		}
-		for range 1 + rng.IntN(5) {
+		for range 1 + rng.IntN(7) {
 			for rng.IntN(3) == 0 {
 				weak()
 			}
+			// A whole Read of what is there, then an edit: what a later
+			// doubt, or an earlier one, must not turn into a better base.
+			if known && rng.IntN(3) == 0 {
+				n := strings.Count(content, "\n") + 1
+				both(func(tr *transcript) { tr.read(p, lf(content), 1, n, n) })
+				first, rest, _ := strings.Cut(content, "\n")
+				first, crlf := strings.CutSuffix(first, "\r")
+				next := fmt.Sprintf("r%d", rng.IntN(100))
+				both(func(tr *transcript) { tr.edit(p, first, next, nil, 1, []any{"-" + first, "+" + next}) })
+				content = next + map[bool]string{false: "\n", true: "\r\n"}[crlf] + rest
+				continue
+			}
 			switch rng.IntN(6) {
 			case 0, 1:
-				content, known = fmt.Sprintf("a%d\nb%d\n", i, rng.IntN(100)), true
+				// Some files have CRLF endings, which no Read shows.
+				nl := []string{"\n", "\r\n"}[rng.IntN(2)]
+				content, known = fmt.Sprintf("a%d%sb%d%s", i, nl, rng.IntN(100), nl), true
 				both(func(tr *transcript) { tr.write(p, content) })
 			case 2:
 				if known {
 					n := strings.Count(content, "\n") + 1
-					both(func(tr *transcript) { tr.read(p, content, 1, n, n) })
+					both(func(tr *transcript) { tr.read(p, lf(content), 1, n, n) })
 				}
 			case 3, 4:
 				// An edit of the first line, with or without a pre-image
 				// and whether or not anything is known before it.
 				first, rest, _ := strings.Cut(content, "\n")
+				first, nl := strings.CutSuffix(first, "\r")
+				end := map[bool]string{false: "\n", true: "\r\n"}[nl]
 				if !known {
 					first, rest = fmt.Sprintf("a%d", i), "tail\n"
 				}
 				var original any
 				if rng.IntN(3) == 0 {
-					original = first + "\n" + rest
+					original = lf(first + end + rest)
 				}
 				next := fmt.Sprintf("e%d", rng.IntN(100))
 				both(func(tr *transcript) { tr.edit(p, first, next, original, 1, []any{"-" + first, "+" + next}) })
-				content, known = next+"\n"+rest, known || original != nil
+				content, known = next+end+rest, known || original != nil
 			case 5:
 				both(func(tr *transcript) { tr.call("Delete", map[string]any{"file_path": p}, nil) })
 				content, known = "", false
