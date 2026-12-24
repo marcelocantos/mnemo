@@ -165,10 +165,10 @@ func (d *DB) hasTextZ() bool {
 	return d.textZ
 }
 
-// OpenReadOnly opens mnemo.db read-only for replay CLI use.
+// OpenReadOnly opens mnemo.db read-only for replay CLI use, with the
+// compression dictionaries loaded so compressed rows decode.
 func OpenReadOnly(dbPath string) (*sql.DB, error) {
-	dsn := fmt.Sprintf("file:%s?mode=ro&_busy_timeout=5000", dbPath)
-	return sql.Open(store.SQLiteDriverName, dsn)
+	return store.OpenReadOnly(dbPath, 5*time.Second)
 }
 
 func (d *DB) resolveSessionID(id string) (string, error) {

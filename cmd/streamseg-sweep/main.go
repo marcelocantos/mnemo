@@ -19,7 +19,6 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"flag"
 	"fmt"
 	"os"
@@ -144,7 +143,7 @@ func defaultDB() string {
 // than store.New: opening the store would run migrations and could start
 // a pre-migration backup against a database the daemon is holding.
 func loadGold(dbPath string, n int) ([]streamseg.GoldSession, error) {
-	db, err := sql.Open(store.SQLiteDriverName, "file:"+dbPath+"?mode=ro")
+	db, err := store.OpenReadOnly(dbPath, 5*time.Second)
 	if err != nil {
 		return nil, err
 	}

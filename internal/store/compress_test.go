@@ -5,12 +5,14 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // longText builds a row comfortably over compressMinBytes with enough
@@ -533,5 +535,69 @@ func TestEntriesLegacyRowsMaterialisedThenCompressed(t *testing.T) {
 	}
 	if nullRaw != rows {
 		t.Fatalf("%d rows still hold plain raw", rows-nullRaw)
+	}
+}
+
+// TestOpenReadOnlyLoadsDictionaries is the regression test for
+// `mnemo replay-files` failing on the live database with "mnemo_text:
+// dictionary 516157145 not loaded" (2026-12-24). The CLI opened mnemo.db
+// with the mnemo_text driver but never filled the process-wide
+// dictionary registry, which only a Store did, so every
+// dictionary-compressed row was unreadable from outside the daemon.
+func TestOpenReadOnlyLoadsDictionaries(t *testing.T) {
+	projectDir := t.TempDir()
+	var entries []map[string]any
+	for i := 0; i < 50; i++ {
+		entries = append(entries, msg("assistant", longText(fmt.Sprintf("row%d", i), 5), fmt.Sprintf("2026-04-01T10:%02d:00Z", i)))
+	}
+	writeJSONL(t, projectDir, "proj", "sess-ro1", entries)
+	s := newTestStore(t, projectDir)
+	if err := s.IngestAll(); err != nil {
+		t.Fatal(err)
+	}
+	id, err := s.TrainDictionary(context.Background(), FamilyMessagesText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := longText("under-dict", 8)
+	writeJSONL(t, projectDir, "proj", "sess-ro2", []map[string]any{
+		msg("assistant", want, "2026-04-02T10:00:00Z"),
+	})
+	if err := s.IngestAll(); err != nil {
+		t.Fatal(err)
+	}
+	var z []byte
+	if err := s.readDB.QueryRow(`SELECT text_z FROM messages WHERE session_id = 'sess-ro2'`).Scan(&z); err != nil {
+		t.Fatal(err)
+	}
+	if frameDictID(z) != id {
+		t.Fatalf("row is not compressed under dictionary %d; the test would prove nothing", id)
+	}
+
+	// A fresh process: the registry knows no dictionaries.
+	saved := dictRegistry
+	dictRegistry = newDictRegistry()
+	t.Cleanup(func() { dictRegistry = saved })
+
+	bare, err := sql.Open(SQLiteDriverName, "file:"+s.DBPath()+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bare.Close()
+	var got string
+	if err := bare.QueryRow(`SELECT text FROM messages_v WHERE session_id = 'sess-ro2'`).Scan(&got); err == nil {
+		t.Fatal("a bare connection decoded a dictionary row; the test does not reproduce the bug")
+	}
+
+	ro, err := OpenReadOnly(s.DBPath(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	if err := ro.QueryRow(`SELECT text FROM messages_v WHERE session_id = 'sess-ro2'`).Scan(&got); err != nil {
+		t.Fatalf("OpenReadOnly connection: %v", err)
+	}
+	if got != want {
+		t.Fatalf("decoded text differs: %d bytes, want %d", len(got), len(want))
 	}
 }

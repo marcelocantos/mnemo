@@ -310,7 +310,12 @@ func (s *Store) CompressionReady() bool { return s.codec.ready.Load() }
 // loadDicts reads compression_dicts, registers every dictionary for
 // decoding and makes the newest per family the active encoder.
 func (s *Store) loadDicts() error {
-	rows, err := s.readDB.Query(`
+	return forEachDict(s.readDB, s.codec.activate)
+}
+
+// forEachDict calls fn for every row of compression_dicts, oldest first.
+func forEachDict(db *sql.DB, fn func(family string, id uint32, dict []byte) error) error {
+	rows, err := db.Query(`
 		SELECT dict_id, family, dict
 		FROM compression_dicts
 		ORDER BY id`)
@@ -325,11 +330,42 @@ func (s *Store) loadDicts() error {
 		if err := rows.Scan(&id, &family, &dict); err != nil {
 			return err
 		}
-		if err := s.codec.activate(family, uint32(id), dict); err != nil {
+		if err := fn(family, uint32(id), dict); err != nil {
 			return err
 		}
 	}
 	return missingTableIsEmpty(rows.Err())
+}
+
+// LoadDictionaries registers every dictionary in db's compression_dicts
+// for decoding. A connection opened with SQLiteDriverName has mnemo_text
+// and mnemo_raw, but those functions decode through a process-wide
+// registry that only a Store fills at startup. Any other process that
+// opens mnemo.db itself (replay-files, diagnose, one-off tools) must call
+// this before reading messages.text, docs.content or entries.raw, or
+// every dictionary-compressed row fails with "dictionary N not loaded".
+// Prefer OpenReadOnly, which cannot forget.
+func LoadDictionaries(db *sql.DB) error {
+	return forEachDict(db, func(_ string, id uint32, dict []byte) error {
+		dictRegistry.add(id, dict)
+		return nil
+	})
+}
+
+// OpenReadOnly opens mnemo.db read-only for a process that is not the
+// daemon and loads the compression dictionaries, so every compressed
+// column decodes. It runs no migration and takes no write lock.
+func OpenReadOnly(dbPath string, busyTimeout time.Duration) (*sql.DB, error) {
+	dsn := fmt.Sprintf("file:%s?mode=ro&_busy_timeout=%d", dbPath, busyTimeout.Milliseconds())
+	db, err := sql.Open(writerDriverName, dsn)
+	if err != nil {
+		return nil, err
+	}
+	if err := LoadDictionaries(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("load compression dictionaries: %w", err)
+	}
+	return db, nil
 }
 
 // missingTableIsEmpty maps "no such table" to success. A database
