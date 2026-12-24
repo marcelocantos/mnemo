@@ -23,9 +23,10 @@ ingests:
 Filter or inspect provenance via `session_meta.source` (`mnemo_query`).
 
 **Transcript file replay** (🎯T150 / 🎯T150.10) is a forensics recovery
-tool: reconstruct agent file activity into a quarantine directory, seeding
-pre-images from git (worktree/commit/stash), Grok rewind snapshots, Claude
-file-history, and stitched Read tool_results before applying patches.
+tool: rebuild files from the transcripts into an empty quarantine directory
+and judge each one. Read `manifest.tsv` first. Only `complete` and
+`complete-text` are the file as it stood; compare every other file before
+using it. Expect mostly `partial` where agents run many shell commands.
 
 ```bash
 mnemo replay-files --session <id> --dry-run
