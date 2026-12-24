@@ -6,6 +6,7 @@ package replay_test
 import (
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -190,5 +191,41 @@ func TestTimelineSpanningCallAndWorktreeAmbiguity(t *testing.T) {
 	r = replay.Rebuild(path, h.Window(path, &since, &until))
 	if r.Verdict != replay.VerdictComplete || string(r.Content) != "confirmed" {
 		t.Fatalf("after later Write: %+v", r)
+	}
+}
+
+func TestTimelineOtherSpellingOfThePath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("/tmp and /private paths are not absolute on Windows")
+	}
+	dir := t.TempDir()
+	tr := &transcript{entries: []map[string]any{storetest.MetaMsg("user", "go", "2026-12-24T08:00:00Z", dir, "master")}}
+	for _, p := range []string{"/tmp/replay/a", "/private/tmp/replay/a", "/tmp/replay/B", "/tmp/replay/b", "/tmp/replay/c"} {
+		tr.call("Write", map[string]any{"file_path": p, "content": p}, nil)
+	}
+	storetest.WriteJSONL(t, dir, "repo", "replay-spellings", tr.entries)
+	s := storetest.NewStore(t, dir)
+	if err := s.IngestAll(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := replay.OpenReadOnly(s.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	since := time.Date(2026, 12, 24, 8, 0, 0, 0, time.UTC)
+	for _, only := range [][]string{nil, {"/tmp/replay/a", "/private/tmp/replay/a", "/tmp/replay/B", "/tmp/replay/b", "/tmp/replay/c"}} {
+		got, err := replay.NewDB(db).CollectEvidence(replay.EvidenceScope{Since: &since, Paths: only})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for p, want := range map[string]replay.Verdict{
+			"/tmp/replay/a": replay.VerdictPartial, "/private/tmp/replay/a": replay.VerdictComplete,
+			"/tmp/replay/B": replay.VerdictPartial, "/tmp/replay/b": replay.VerdictComplete, "/tmp/replay/c": replay.VerdictComplete,
+		} {
+			if r := replay.Rebuild(p, got[p]); r.Verdict != want || string(r.Content) != p {
+				t.Errorf("%s: %s %q %v, want %s", p, r.Verdict, r.Content, r.Reasons, want)
+			}
+		}
 	}
 }

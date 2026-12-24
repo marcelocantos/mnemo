@@ -184,6 +184,8 @@ func (d *DB) CollectTimeline(scope EvidenceScope) (*Timeline, error) {
 	if len(filters) == 0 {
 		filters = append(filters, "1")
 	}
+	// CROSS JOIN pins calls as the outer loop. Left to itself the planner
+	// scans all of messages (tens of GB) and probes calls for each row.
 	q := fmt.Sprintf(`
 WITH endpoints AS (
 	SELECT m.id, m.session_id, m.tool_use_id, m.content_type
@@ -213,7 +215,7 @@ SELECT m.id, COALESCE(m.timestamp,''), tr.timestamp, m.session_id, COALESCE(sm.s
           FROM (SELECT mnemo_raw(re.raw, re.raw_z) AS r))
        END
 FROM calls
-JOIN messages m ON m.id = calls.id
+CROSS JOIN messages m ON m.id = calls.id
 JOIN entries e ON e.id = m.entry_id
 LEFT JOIN session_meta sm ON sm.session_id = m.session_id
 LEFT JOIN messages tr ON tr.tool_use_id = m.tool_use_id AND tr.session_id = m.session_id
@@ -367,17 +369,45 @@ ORDER BY m.id, tr.id`, strings.Join(bounds, " AND "), strings.Join(filters, " AN
 	if err := rs.Err(); err != nil {
 		return nil, err
 	}
-	if len(scope.Paths) > 0 {
-		selected := map[string][]Evidence{}
-		for _, p := range scope.Paths {
-			p = filepath.Clean(p)
-			selected[p] = byPath[p]
-		}
-		timeline.Paths = selected
+	// One file can be recorded under two spellings. A change through the
+	// other one is a change to this file, with content that is not ours to
+	// claim.
+	spellings := map[string][]string{}
+	for p := range byPath {
+		spellings[aliasKey(p)] = append(spellings[aliasKey(p)], p)
 	}
-	for p, evs := range timeline.Paths {
-		timeline.Paths[p] = append(evs, external[p]...)
-		SortEvidence(timeline.Paths[p])
+	for p := range external {
+		if _, ok := byPath[p]; !ok {
+			spellings[aliasKey(p)] = append(spellings[aliasKey(p)], p)
+		}
+	}
+	paths := scope.Paths
+	if len(paths) == 0 {
+		for p := range byPath {
+			paths = append(paths, p)
+		}
+	}
+	timeline.Paths = make(map[string][]Evidence, len(paths))
+	for _, p := range paths {
+		p = filepath.Clean(p)
+		evs := append(append([]Evidence(nil), byPath[p]...), external[p]...)
+		for _, other := range spellings[aliasKey(p)] {
+			if other == p {
+				continue
+			}
+			for _, group := range [][]Evidence{byPath[other], external[other]} {
+				for _, e := range group {
+					if e.Kind == EvCheck {
+						continue
+					}
+					e.Path, e.Kind, e.Origin = p, EvOpaque, "changed under another spelling of the path, "+other
+					e.Content, e.Old, e.New = nil, "", ""
+					evs = append(evs, e)
+				}
+			}
+		}
+		SortEvidence(evs)
+		timeline.Paths[p] = evs
 	}
 	SortEvidence(timeline.unknown)
 	sort.SliceStable(timeline.open, func(i, j int) bool { return timeline.open[i].Requested.Before(timeline.open[j].Requested) })
@@ -424,6 +454,19 @@ func toSet(names []string) map[string]bool {
 		m[n] = true
 	}
 	return m
+}
+
+// aliasKey is equal for spellings that can name one file: letter case,
+// which macOS and Windows ignore by default, and macOS's /tmp, /var and
+// /etc links into /private. Other symlinks are not visible here.
+func aliasKey(p string) string {
+	k := strings.ToLower(p)
+	for _, dir := range []string{"/tmp/", "/var/", "/etc/"} {
+		if strings.HasPrefix(k, "/private"+dir) {
+			return strings.TrimPrefix(k, "/private")
+		}
+	}
+	return k
 }
 
 func parseStamp(s string) time.Time {

@@ -106,7 +106,15 @@ a script ran, not what it wrote.
 - Commands outside the recognised literal subset can affect any path,
   even across worktrees. This sacrifices coverage. Consecutive unknown
   commands are represented by the last one between observations.
-- `Read` is the right text, not always the right bytes (`complete-text`).
+  Measured on 2026-12-23 (24 hours, 513 files, 16,489 `Bash` calls): 0
+  `complete`, 236 `partial` with content, 277 `none`. On a machine
+  where agents run commands all day, work from the `partial` rows.
+- `Read` is the right text, not always the right bytes (`complete-text`):
+  carriage returns and a byte-order mark are not recorded.
+- Two spellings of one path are matched only for letter case and macOS's
+  `/private` links. Other symlinks are not visible in a transcript.
+- A call that began before `--since` and never got a result is not
+  considered. Start the window early enough to include it.
 - Codex updates and moves lower confidence for each affected path.
   The legacy parser loses context and hunk boundaries. Judged replay
   accepts literal additions only with confirmation of success.

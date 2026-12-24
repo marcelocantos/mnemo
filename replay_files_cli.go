@@ -46,7 +46,8 @@ and say for each file how far the result can be trusted:
             that applied cleanly. This is the file as of the time shown.
   complete-text
             as complete, but the base is a Read, which records lines and
-            not carriage returns: a CRLF file comes back with LF.
+            not carriage returns: a CRLF file comes back with LF. A
+            byte-order mark is not recorded either.
   partial   content was produced, but something is unaccounted for: a
             shell command that may have changed the file, an edit that
             did not apply, a result that disagrees. Compare before use.
@@ -58,7 +59,8 @@ and say for each file how far the result can be trusted:
 
 Use an empty --out directory. Read <out>/manifest.tsv first.
 Verdicts cover indexed activity only. Unresolved commands can lower
-confidence for any path, even across sessions and worktrees.
+confidence for any path, even across sessions and worktrees. While other
+sessions run commands, expect partial for most files and complete for few.
 
   --since / --until    time window (required unless --session)
   --session <id>       use images from one session, check concurrent activity
@@ -335,10 +337,10 @@ func runJudgedReplay(rdb *replay.DB, o judgedOpts) int {
 		}
 	}
 
+	status := 0
 	counts := map[replay.Verdict]int{}
 	var files []judgedFile
 	for _, r := range results {
-		counts[r.Verdict]++
 		f := judgedFile{Verdict: r.Verdict, Path: r.Path, Bytes: len(r.Content), Base: r.Base,
 			Edits: r.DeltasApplied, Checks: r.ChecksPassed, Reasons: r.Reasons, Notes: r.Notes}
 		if len(r.Content) > 0 {
@@ -355,14 +357,21 @@ func runJudgedReplay(rdb *replay.DB, o judgedOpts) int {
 		}
 		if r.Content != nil && !o.dryRun {
 			key := filepath.Join("files", replayKey(r.Path))
-			if err := root.MkdirAll(filepath.Dir(key), 0o700); err != nil {
-				return fail("stage %s: %v", r.Path, err)
+			err := root.MkdirAll(filepath.Dir(key), 0o700)
+			if err == nil {
+				err = stageNew(root, key, r.Content)
 			}
-			if err := stageNew(root, key, r.Content); err != nil {
-				return fail("stage %s: %v", r.Path, err)
+			if err != nil {
+				// Two recorded paths can collide here (letter case, or a file
+				// later replaced by a directory). Keep the other files.
+				status = fail("stage %s: %v", r.Path, err)
+				f.Verdict = replay.VerdictPartial
+				f.Reasons = append([]string{"content was rebuilt but could not be staged: " + err.Error()}, f.Reasons...)
+			} else {
+				f.Staged = filepath.Join(outDir, key)
 			}
-			f.Staged = filepath.Join(outDir, key)
 		}
+		counts[f.Verdict]++
 		files = append(files, f)
 	}
 
@@ -393,7 +402,7 @@ func runJudgedReplay(rdb *replay.DB, o judgedOpts) int {
 		if err := enc.Encode(files); err != nil {
 			return fail("report: %v", err)
 		}
-		return 0
+		return status
 	}
 	fmt.Printf("replay-files: %d files: %d complete, %d complete-text, %d partial, %d seed-only, %d none, %d deleted\n", len(files),
 		counts[replay.VerdictComplete], counts[replay.VerdictCompleteText], counts[replay.VerdictPartial], counts[replay.VerdictSeedOnly],
@@ -420,7 +429,7 @@ func runJudgedReplay(rdb *replay.DB, o judgedOpts) int {
 	if counts[replay.VerdictPartial]+counts[replay.VerdictNone] > 0 {
 		fmt.Println("  only files marked complete (or complete-text) are the file as it stood; compare the rest before using them")
 	}
-	return 0
+	return status
 }
 
 func replayKey(path string) string {

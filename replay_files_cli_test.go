@@ -40,6 +40,10 @@ func TestReplayFilesManifest(t *testing.T) {
 	tr := append(entries("worktree-a"), call("a", "Write", "01", "02", map[string]any{"file_path": a, "content": "before\n"})...)
 	tr = append(tr, call("b", "Write", "05", "06", map[string]any{"file_path": b, "content": "after\n"})...)
 	storetest.WriteJSONL(t, project, "a", "replay-selected", tr)
+	// A path recorded first as a file, then as a directory.
+	clash := append(entries("worktree-a"), call("d", "Write", "11", "12", map[string]any{"file_path": filepath.Join(home, "clash"), "content": "file\n"})...)
+	clash = append(clash, call("e", "Write", "13", "14", map[string]any{"file_path": filepath.Join(home, "clash", "inner"), "content": "inner\n"})...)
+	storetest.WriteJSONL(t, project, "a", "replay-clash", clash)
 	storetest.WriteJSONL(t, project, "b", "replay-other", append(entries("worktree-b"), call("c", "Bash", "03", "04", map[string]any{"command": "make generate"})...))
 	dbDir := filepath.Join(home, ".mnemo")
 	if err := os.MkdirAll(dbDir, 0o700); err != nil {
@@ -72,6 +76,12 @@ func TestReplayFilesManifest(t *testing.T) {
 	manifest, err := os.ReadFile(filepath.Join(out, "manifest.tsv"))
 	if err != nil || !strings.Contains(string(manifest), "partial\t"+a+"\t") || !strings.Contains(string(manifest), "complete\t"+b+"\t") {
 		t.Fatalf("manifest: %s %v", manifest, err)
+	}
+	clashOut := filepath.Join(home, "clash-out")
+	data, err = exec.Command(os.Args[0], "-test.run=^TestReplayFilesManifest$", "--", "replay-files", "--session", "replay-clash", "--out", clashOut).CombinedOutput()
+	manifest, readErr := os.ReadFile(filepath.Join(clashOut, "manifest.tsv"))
+	if err == nil || readErr != nil || !strings.Contains(string(manifest), "could not be staged") || strings.Count(string(manifest), "\n") != 3 {
+		t.Fatalf("staging collision lost the report: %v %v %s\n%s", err, readErr, data, manifest)
 	}
 	if data, err := run(); err == nil || !strings.Contains(string(data), "empty directory") {
 		t.Fatalf("reused quarantine: %s %v", data, err)

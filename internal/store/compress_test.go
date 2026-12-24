@@ -602,6 +602,17 @@ func TestOpenReadOnlyLoadsDictionaries(t *testing.T) {
 	}
 }
 
+func TestReadOnlyDSNKeepsDriveInPath(t *testing.T) {
+	for path, want := range map[string]string{
+		"C:/Users/x/mnemo.db": "file:///C:/Users/x/mnemo.db?mode=ro&",
+		"/home/x/a?b#c.db":    "file:///home/x/a%3Fb%23c.db?mode=ro&",
+	} {
+		if got := readOnlyDSN(path, time.Second); !strings.HasPrefix(got, want) {
+			t.Errorf("%s: %s", path, got)
+		}
+	}
+}
+
 func TestOpenReadOnlyAlongsideWALWriter(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "live#%23.db")
 	// Create the literal file with a plain filename, without a file: URI.

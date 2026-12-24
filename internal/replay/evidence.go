@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Evidence-based rebuild (2026-12-24 recovery audit).
@@ -218,6 +219,9 @@ func Rebuild(path string, evs []Evidence) FileResult {
 			case EvFull:
 				setFull(e, string(e.Content))
 				seedOnly = e.Seed
+				if e.TextOnly && strings.ContainsRune(content, unicode.ReplacementChar) {
+					gap(e, "%s holds U+FFFD, which may stand for bytes that are not UTF-8", e.Origin)
+				}
 
 			case EvAbsent:
 				have, complete, deleted = false, true, true
@@ -256,6 +260,15 @@ func Rebuild(path string, evs []Evidence) FileResult {
 				if textOnly && e.ReplaceAll && strings.ContainsAny(e.Old, "\r\n") {
 					gap(e, "%s replace_all depends on line endings not recorded by the base", e.Origin)
 				}
+				if strings.Contains(content, "\r") {
+					// Claude edits an LF copy and writes one line ending back.
+					gap(e, "%s may have rewritten the file's line endings", e.Origin)
+				}
+				if e.New == "" && !strings.HasSuffix(e.Old, "\n") && strings.Contains(content, e.Old+"\n") {
+					// Claude's Edit then removes the newline as well, and
+					// other tools need not.
+					gap(e, "%s deletes text at a line end, and may have removed the newline too", e.Origin)
+				}
 				n := strings.Count(content, e.Old)
 				switch {
 				case n == 0:
@@ -275,6 +288,10 @@ func Rebuild(path string, evs []Evidence) FileResult {
 
 			case EvCheck:
 				if !have {
+					if deleted {
+						deleted = false
+						gap(e, "%s saw the file after it was removed", e.Origin)
+					}
 					if e.CheckOnly {
 						pending.reset()
 						continue

@@ -278,3 +278,27 @@ func TestRebuildTextOnlyMultilineReplaceAll(t *testing.T) {
 		t.Fatal(r)
 	}
 }
+
+// Each of these once produced a complete verdict over bytes the tool may
+// not have left behind.
+func TestRebuildInexactBytesAreNotComplete(t *testing.T) {
+	lossy := full(1, "caf\ufffd\n", "Read (whole file)")
+	lossy.TextOnly = true
+	for name, evs := range map[string][]Evidence{
+		"deletion at a line end":   {full(1, "a\nb\nc\n", "Write"), delta(2, "b", "")},
+		"edit of a CRLF file":      {full(1, "a\r\nb\r\n", "Write"), delta(2, "b", "B")},
+		"undecodable bytes":        {lossy},
+		"undecodable, then edited": {lossy, delta(2, "caf", "Caf")},
+	} {
+		if r := Rebuild(evPath, evs); r.Verdict != VerdictPartial || len(r.Reasons) == 0 {
+			t.Errorf("%s: verdict=%s reasons=%v", name, r.Verdict, r.Reasons)
+		}
+	}
+	if r := Rebuild(evPath, []Evidence{full(1, "a\nb\nc\n", "Write"), delta(2, "b\n", "")}); r.Verdict != VerdictComplete || string(r.Content) != "a\nc\n" {
+		t.Errorf("whole-line deletion: %+v", r)
+	}
+	seen := evAt(2, Evidence{Kind: EvCheck, StartLine: 1, Lines: []string{"a"}, Origin: "read_file"})
+	if r := Rebuild(evPath, []Evidence{evAt(1, Evidence{Kind: EvAbsent, Origin: "Delete"}), seen}); r.Verdict == VerdictDeleted {
+		t.Errorf("a file read after its removal is still called deleted")
+	}
+}

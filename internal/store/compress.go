@@ -367,9 +367,7 @@ func OpenReadOnly(dbPath string, busyTimeout time.Duration) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	u := url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}
-	u.RawQuery = fmt.Sprintf("mode=ro&_query_only=1&_busy_timeout=%d", busyTimeout.Milliseconds())
-	db, err := sql.Open(readOnlyDriverName, u.String())
+	db, err := sql.Open(readOnlyDriverName, readOnlyDSN(filepath.ToSlash(abs), busyTimeout))
 	if err != nil {
 		return nil, err
 	}
@@ -378,6 +376,18 @@ func OpenReadOnly(dbPath string, busyTimeout time.Duration) (*sql.DB, error) {
 		return nil, fmt.Errorf("load compression dictionaries: %w", err)
 	}
 	return db, nil
+}
+
+// readOnlyDSN takes an absolute path with forward slashes. A Windows path
+// starts with its drive, and without a slash before it SQLite reads the
+// drive as a URI host and refuses to open the file.
+func readOnlyDSN(abs string, busyTimeout time.Duration) string {
+	if !strings.HasPrefix(abs, "/") {
+		abs = "/" + abs
+	}
+	u := url.URL{Scheme: "file", Path: abs}
+	u.RawQuery = fmt.Sprintf("mode=ro&_query_only=1&_busy_timeout=%d", busyTimeout.Milliseconds())
+	return u.String()
 }
 
 // missingTableIsEmpty maps "no such table" to success. A database
