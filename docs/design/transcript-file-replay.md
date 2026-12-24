@@ -124,11 +124,14 @@ were stored, and at least 36 MB with one copy per distinct content. That
 is 20 to 45 MB a day against a 67 GB database, and 2.5 s of reading and
 hashing in total.
 
-Expected gain: 94.9% of the seeded test files were named by at least one
-tool call or writing command in their window, so a snapshot would have
-existed for them; today 3.1% rebuild exactly. It would not help the 5.1%
-changed by programs that never name the file. For those, a periodic
-snapshot of each active work tree's dirty files is the next step.
+Expected gain: at least 83.5% of the seeded test files (1,229 of 1,472)
+were named by a tool call or a writing command in their window, so a
+snapshot would have been taken after it; today 3.1% rebuild exactly.
+That is an upper bound on exact recovery, since the snapshot holds the
+file as it was after the last command that named it. The rest were
+changed only by programs that name no file: 5.1% by nothing recorded at
+all, the remainder by git and formatters. For those, a snapshot of the
+work tree's changed files after such a command is the next step.
 
 Two conditions for it to be worth having: snapshots must be taken at
 live ingest only (a backfill would record today's content against old
