@@ -234,7 +234,7 @@ func TestTruncationAndMissingEditAreNotBases(t *testing.T) {
 	row.isErr.Valid = true
 	row.result.Valid = true
 	row.result.String = `{"type":"text","file":{"numLines":1,"totalLines":1,"startLine":1,"content":"` + strings.Repeat("x", maxExactLine) + `"}}`
-	if r := Rebuild(evPath, readEvidence(evAt(1, Evidence{}), row)); r.Verdict != VerdictNone {
+	if r := Rebuild(evPath, []Evidence{readEvidence(evAt(1, Evidence{}), row)}); r.Verdict != VerdictNone {
 		t.Fatal(r.Verdict)
 	}
 	row.tool = "Edit"
@@ -301,5 +301,17 @@ func TestRebuildInexactBytesAreNotComplete(t *testing.T) {
 	seen := evAt(2, Evidence{Kind: EvCheck, StartLine: 1, Lines: []string{"a"}, Origin: "read_file"})
 	if r := Rebuild(evPath, []Evidence{evAt(1, Evidence{Kind: EvAbsent, Origin: "Delete"}), seen}); r.Verdict == VerdictDeleted {
 		t.Errorf("a file read after its removal is still called deleted")
+	}
+}
+
+// Lines without a total cannot complete a join, but one that disagrees
+// shows the reads around it were not of one file.
+func TestRebuildUntotalledReadSpoilsAJoin(t *testing.T) {
+	part := func(sec, start, total int, lines ...string) Evidence {
+		return evAt(sec, Evidence{Kind: EvCheck, StartLine: start, TotalLines: total, Lines: lines, Origin: "read"})
+	}
+	r := Rebuild(evPath, []Evidence{part(1, 1, 4, "a", "b"), part(2, 1, 0, "changed"), part(3, 3, 4, "c", "d")})
+	if r.Verdict != VerdictNone {
+		t.Fatalf("verdict=%s content=%q", r.Verdict, r.Content)
 	}
 }

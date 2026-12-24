@@ -8,9 +8,10 @@ import (
 	"testing"
 )
 
-// The shell reader knows POSIX paths only. On Windows it recognises
-// nothing, so every command counts as a possible writer, which can lower
-// a verdict but never raise one.
+// The shell reader knows POSIX paths only. On Windows no path in a
+// command is absolute, so no write is attributed to a file from a command.
+// Literal inspection commands (plainInspection) are still recognised there
+// and cast no doubt; every other command counts as a possible writer.
 func posixShellOnly(t *testing.T) {
 	t.Helper()
 	if runtime.GOOS == "windows" {

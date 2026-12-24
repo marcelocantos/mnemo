@@ -65,7 +65,11 @@ A later full image supersedes gaps only when its request follows their
 known finish. Ties, overlapping calls and calls spanning a cutoff lower
 confidence. An unanswered writer has no known finish. Session selection
 limits who supplies bytes. Other sessions can still cast doubt on them.
-Use an empty quarantine directory. Existing files are never replaced. Partial reads are joined into
+Every result of a read is evidence. One that carries no text to compare
+(an image, an unrecognised form, a failure) casts doubt, and one that
+found no file agrees only with a deletion. A read under another spelling
+of the path, or from another session, can contradict content but never
+supply it. Use an empty quarantine directory. Existing files are never replaced. Partial reads are joined into
 a full image only when they cover every line and nothing changed the
 file between them. Nothing guesses at content: an unrecognised command
 lowers a verdict and never raises one.

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -126,6 +127,82 @@ func (d *DB) CollectEvidence(scope EvidenceScope) (map[string][]Evidence, error)
 	return t.Paths, nil
 }
 
+// timelineQuery selects the tool calls, with their results, that can bear
+// on the scope's window.
+func timelineQuery(scope EvidenceScope) (string, []any) {
+	// Select by either endpoint so a call begun before a seed but
+	// finished after it cannot silently disappear. Use the indexed
+	// timestamps to bound the scan and parse the exact times below.
+	// A day's slack covers RFC3339 offsets. Results have no upper
+	// bound: a command may span BOTH boundaries of the window.
+	var args []any
+	var bounds []string
+	if scope.Since != nil {
+		bounds = append(bounds, "e.timestamp >= ?")
+		args = append(args, scope.Since.UTC().Add(-24*time.Hour).Format(time.RFC3339Nano))
+	}
+	if scope.Until != nil {
+		bounds = append(bounds, "(e.timestamp <= ? OR m.content_type = 'tool_result')")
+		args = append(args, scope.Until.UTC().Add(24*time.Hour).Format(time.RFC3339Nano))
+	}
+	if len(bounds) == 0 {
+		bounds = append(bounds, "1")
+	}
+	var filters []string
+	if scope.Since != nil {
+		filters = append(filters, "(julianday(COALESCE(tr.timestamp,m.timestamp)) >= julianday(?) OR julianday(m.timestamp) >= julianday(?) OR julianday(m.timestamp) IS NULL)")
+		lo := scope.Since.UTC().Format(time.RFC3339Nano)
+		args = append(args, lo, lo)
+	}
+	if scope.Until != nil {
+		filters = append(filters, "(julianday(m.timestamp) <= julianday(?) OR julianday(m.timestamp) IS NULL)")
+		args = append(args, scope.Until.UTC().Format(time.RFC3339Nano))
+	}
+	if len(filters) == 0 {
+		filters = append(filters, "1")
+	}
+	// CROSS JOIN pins calls as the outer loop. Left to itself the planner
+	// scans all of messages (tens of GB) and probes calls for each row.
+	return fmt.Sprintf(`
+WITH endpoints AS (
+	SELECT m.id, m.session_id, m.tool_use_id, m.content_type
+	FROM entries e INDEXED BY idx_entries_timestamp
+	JOIN messages m ON m.entry_id = e.id
+	WHERE %s AND m.content_type IN ('tool_use','tool_result')
+), calls AS (
+	SELECT id FROM endpoints WHERE content_type = 'tool_use'
+	UNION
+	SELECT m.id
+	FROM endpoints tr
+	JOIN messages m ON m.tool_use_id = tr.tool_use_id AND m.session_id = tr.session_id
+	WHERE tr.content_type = 'tool_result' AND tr.tool_use_id != '' AND m.content_type = 'tool_use'
+)
+
+SELECT m.id, COALESCE(m.timestamp,''), tr.timestamp, m.session_id, COALESCE(sm.source,''),
+       CASE WHEN m.tool_name IN ('Write','Edit','MultiEdit','Read','StrReplace','write','edit','search_replace','apply_patch','Delete','NotebookEdit','read','read_file')
+            THEN COALESCE(json_extract(mnemo_raw(e.raw,e.raw_z),'$.cwd'),'') ELSE '' END, COALESCE(sm.cwd,''), COALESCE(sm.repo,''),
+       COALESCE(m.tool_name,''), COALESCE(m.tool_use_id,''), json(m.tool_input),
+       CASE WHEN m.tool_name = 'apply_patch' THEN mnemo_text(m.text, m.text_z) END,
+       COALESCE(m.tool_file_path,''), COALESCE(m.tool_command,''),
+       tr.is_error,
+       CASE WHEN m.tool_name IN ('read_file','read','apply_patch','exec_command') OR (m.tool_name = 'Read' AND tr.is_error = 1)
+            THEN mnemo_text(tr.text, tr.text_z) END,
+       CASE WHEN m.tool_name IN ('Read','Edit','Write','MultiEdit') AND re.id IS NOT NULL THEN
+         (SELECT CASE WHEN json_extract(r, '$.toolUseResult.type') = 'image' THEN NULL
+                      WHEN json_type(r, '$.toolUseResult') = 'object' THEN json_extract(r, '$.toolUseResult') END
+          FROM (SELECT mnemo_raw(re.raw, re.raw_z) AS r))
+       END
+FROM calls
+CROSS JOIN messages m ON m.id = calls.id
+JOIN entries e ON e.id = m.entry_id
+LEFT JOIN session_meta sm ON sm.session_id = m.session_id
+LEFT JOIN messages tr ON tr.tool_use_id = m.tool_use_id AND tr.session_id = m.session_id
+  AND tr.content_type = 'tool_result' AND m.tool_use_id IS NOT NULL AND m.tool_use_id != ''
+LEFT JOIN entries re ON re.id = tr.entry_id
+WHERE %s
+ORDER BY m.id, tr.id`, strings.Join(bounds, " AND "), strings.Join(filters, " AND ")), args
+}
+
 // CollectTimeline reads tool calls including concurrent sessions. Only
 // the selected session supplies content, other sessions can lower trust.
 func (d *DB) CollectTimeline(scope EvidenceScope) (*Timeline, error) {
@@ -151,79 +228,10 @@ func (d *DB) CollectTimeline(scope EvidenceScope) (*Timeline, error) {
 			scope.Until = &hi
 		}
 	}
-	// Select by either endpoint so a call begun before a seed but
-	// finished after it cannot silently disappear. Use the indexed
-	// timestamps to bound the scan and parse the exact times below.
-	// A day's slack covers RFC3339 offsets. Results have no upper
-	// bound: a command may span BOTH boundaries of the window.
-	var args []any
-	var bounds []string
-	if scope.Since != nil {
-		bounds = append(bounds, "e.timestamp >= ?")
-		args = append(args, scope.Since.UTC().Add(-24*time.Hour).Format(time.RFC3339Nano))
-	}
-	if scope.Until != nil {
-		bounds = append(bounds, "(e.timestamp <= ? OR m.content_type = 'tool_result')")
-		args = append(args, scope.Until.UTC().Add(24*time.Hour).Format(time.RFC3339Nano))
-	}
-	if len(bounds) == 0 {
-		bounds = append(bounds, "1")
-	}
+	q, args := timelineQuery(scope)
+
 	isFile := toSet(append(ReplayToolNames(), "MultiEdit", "NotebookEdit"))
 	isRead := toSet(readTools)
-	var filters []string
-	if scope.Since != nil {
-		filters = append(filters, "(julianday(COALESCE(tr.timestamp,m.timestamp)) >= julianday(?) OR julianday(m.timestamp) >= julianday(?) OR julianday(m.timestamp) IS NULL)")
-		lo := scope.Since.UTC().Format(time.RFC3339Nano)
-		args = append(args, lo, lo)
-	}
-	if scope.Until != nil {
-		filters = append(filters, "(julianday(m.timestamp) <= julianday(?) OR julianday(m.timestamp) IS NULL)")
-		args = append(args, scope.Until.UTC().Format(time.RFC3339Nano))
-	}
-	if len(filters) == 0 {
-		filters = append(filters, "1")
-	}
-	// CROSS JOIN pins calls as the outer loop. Left to itself the planner
-	// scans all of messages (tens of GB) and probes calls for each row.
-	q := fmt.Sprintf(`
-WITH endpoints AS (
-	SELECT m.id, m.session_id, m.tool_use_id, m.content_type
-	FROM entries e INDEXED BY idx_entries_timestamp
-	JOIN messages m ON m.entry_id = e.id
-	WHERE %s AND m.content_type IN ('tool_use','tool_result')
-), calls AS (
-	SELECT id FROM endpoints WHERE content_type = 'tool_use'
-	UNION
-	SELECT m.id
-	FROM endpoints tr
-	JOIN messages m ON m.tool_use_id = tr.tool_use_id AND m.session_id = tr.session_id
-	WHERE tr.content_type = 'tool_result' AND tr.tool_use_id != '' AND m.content_type = 'tool_use'
-)
-
-SELECT m.id, COALESCE(m.timestamp,''), tr.timestamp, m.session_id, COALESCE(sm.source,''),
-       CASE WHEN m.tool_name IN ('Write','Edit','MultiEdit','Read','StrReplace','write','edit','search_replace','apply_patch','Delete','NotebookEdit','read','read_file')
-            THEN COALESCE(json_extract(mnemo_raw(e.raw,e.raw_z),'$.cwd'),'') ELSE '' END, COALESCE(sm.cwd,''), COALESCE(sm.repo,''),
-       COALESCE(m.tool_name,''), COALESCE(m.tool_use_id,''), json(m.tool_input),
-       CASE WHEN m.tool_name = 'apply_patch' THEN mnemo_text(m.text, m.text_z) END,
-       COALESCE(m.tool_file_path,''), COALESCE(m.tool_command,''),
-       tr.is_error,
-       CASE WHEN m.tool_name IN ('read_file','read','apply_patch','exec_command') THEN mnemo_text(tr.text, tr.text_z) END,
-       CASE WHEN m.tool_name IN ('Read','Edit','Write','MultiEdit') AND re.id IS NOT NULL THEN
-         (SELECT CASE WHEN json_extract(r, '$.toolUseResult.type') = 'image' THEN NULL
-                      WHEN json_type(r, '$.toolUseResult') = 'object' THEN json_extract(r, '$.toolUseResult') END
-          FROM (SELECT mnemo_raw(re.raw, re.raw_z) AS r))
-       END
-FROM calls
-CROSS JOIN messages m ON m.id = calls.id
-JOIN entries e ON e.id = m.entry_id
-LEFT JOIN session_meta sm ON sm.session_id = m.session_id
-LEFT JOIN messages tr ON tr.tool_use_id = m.tool_use_id AND tr.session_id = m.session_id
-  AND tr.content_type = 'tool_result' AND m.tool_use_id IS NOT NULL AND m.tool_use_id != ''
-LEFT JOIN entries re ON re.id = tr.entry_id
-WHERE %s
-ORDER BY m.id, tr.id`, strings.Join(bounds, " AND "), strings.Join(filters, " AND "))
-
 	rs, err := d.db.Query(q, args...)
 	if err != nil {
 		return nil, err
@@ -235,7 +243,10 @@ ORDER BY m.id, tr.id`, strings.Join(bounds, " AND "), strings.Join(filters, " AN
 	external := map[string][]Evidence{}
 	add := func(e Evidence) {
 		other := scope.SessionID != "" && e.SessionID != scope.SessionID
-		if other && e.Kind != EvCheck {
+		switch {
+		case other && (e.observed || e.Kind == EvCheck):
+			e = witness(e)
+		case other:
 			e.Kind, e.Origin, e.Content = EvOpaque, "another session may have changed the file", nil
 		}
 		if !filepath.IsAbs(e.Path) {
@@ -291,22 +302,20 @@ ORDER BY m.id, tr.id`, strings.Join(bounds, " AND "), strings.Join(filters, " AN
 		}
 		prev = r.id
 		if isRead[r.tool] {
-			if !base.Unfinished {
-				for _, e := range readEvidence(base, r) {
-					if filepath.IsAbs(e.Path) {
-						if scope.SessionID != "" && scope.SessionID != r.session {
-							// An outside observation can contradict a selected
-							// image but must never provide one.
-							if e.Kind == EvFull {
-								e.Kind, e.StartLine, e.Lines = EvCheck, 1, strings.Split(string(e.Content), "\n")
-								e.TotalLines = len(e.Lines)
-								e.Content = nil
-							}
-							e.CheckOnly = true
-						}
-						add(e)
-					}
-				}
+			// A read with no result saw nothing and changed nothing.
+			if base.Unfinished {
+				continue
+			}
+			e := readEvidence(base, r)
+			if !filepath.IsAbs(e.Path) {
+				// As for writes, the session directory gives a candidate.
+				// A guessed path may contradict content, not supply it.
+				e = witness(e)
+				e.Path = resolvePath(e.Path, r.sessionCWD)
+			}
+			// A read whose file cannot be named bears on no path.
+			if filepath.IsAbs(e.Path) {
+				add(e)
 			}
 			continue
 		}
@@ -383,8 +392,14 @@ ORDER BY m.id, tr.id`, strings.Join(bounds, " AND "), strings.Join(filters, " AN
 	}
 	paths := scope.Paths
 	if len(paths) == 0 {
-		for p := range byPath {
-			paths = append(paths, p)
+		for p, evs := range byPath {
+			// A file only ever looked at, with no text (an image, say),
+			// gives nothing to rebuild.
+			if slices.ContainsFunc(evs, func(e Evidence) bool {
+				return !e.observed || e.Kind == EvFull || e.Kind == EvCheck
+			}) {
+				paths = append(paths, p)
+			}
 		}
 	}
 	timeline.Paths = make(map[string][]Evidence, len(paths))
@@ -397,11 +412,17 @@ ORDER BY m.id, tr.id`, strings.Join(bounds, " AND "), strings.Join(filters, " AN
 			}
 			for _, group := range [][]Evidence{byPath[other], external[other]} {
 				for _, e := range group {
-					if e.Kind == EvCheck {
+					switch {
+					case e.confirmed == p:
 						continue
+					case e.observed || e.Kind == EvCheck:
+						e = witness(e)
+						e.Origin += " under another spelling of the path, " + other
+					default:
+						e.Kind, e.Origin = EvOpaque, "changed under another spelling of the path, "+other
+						e.Content, e.Old, e.New = nil, "", ""
 					}
-					e.Path, e.Kind, e.Origin = p, EvOpaque, "changed under another spelling of the path, "+other
-					e.Content, e.Old, e.New = nil, "", ""
+					e.Path = p
 					evs = append(evs, e)
 				}
 			}
@@ -519,62 +540,83 @@ func parseClaudeResult(r evidenceRow) *claudeResult {
 	return &cr
 }
 
-func readEvidence(base Evidence, r evidenceRow) []Evidence {
-	if !r.isErr.Valid || r.isErr.Int64 != 0 {
-		return nil
+// witness strips evidence of the power to supply content. What it says
+// can still contradict the content built from elsewhere.
+func witness(e Evidence) Evidence {
+	if e.Kind == EvFull {
+		e.Kind, e.StartLine, e.Lines = EvCheck, 1, strings.Split(string(e.Content), "\n")
+		e.TotalLines = len(e.Lines)
+		e.Content = nil
 	}
+	e.CheckOnly = true
+	return e
+}
+
+// readEvidence turns a finished read into exactly one piece of evidence.
+// A form it does not know is opaque: the file may not be what was
+// rebuilt, and no result of a read is ever dropped.
+func readEvidence(base Evidence, r evidenceRow) Evidence {
 	path := r.filePath
 	if path == "" && r.input.Valid {
 		path = pathFromInput([]byte(r.input.String))
 	}
 	base.Path = resolvePath(path, r.cwd)
-	base.Kind = EvCheck
+	base.observed = true
+	as := func(kind EvidenceKind, origin string) Evidence {
+		base.Kind, base.Origin = kind, origin
+		return base
+	}
+	if !r.isErr.Valid || r.isErr.Int64 != 0 {
+		msg := strings.ToLower(r.resText.String)
+		if strings.Contains(msg, "file does not exist") || strings.Contains(msg, "no such file") {
+			return as(EvMissing, "Read found no file")
+		}
+		return as(EvOpaque, "Read failed, so the file's state is unknown")
+	}
 
-	if cr := parseClaudeResult(r); cr != nil && cr.File != nil && cr.Type == "text" {
-		f := cr.File
-		if f.FilePath != "" {
-			base.Path = resolvePath(f.FilePath, r.cwd)
+	if cr := parseClaudeResult(r); cr != nil {
+		if cr.Type == "file_unchanged" {
+			return as(EvSeen, "Read (unchanged)")
 		}
-		if f.Content == nil || f.StartLine < 1 || f.NumLines < 1 || f.TotalLines < f.NumLines || f.StartLine > f.TotalLines-f.NumLines+1 {
-			base.Kind, base.Origin = EvOpaque, "incomplete or inconsistent Read result"
-			return []Evidence{base}
-		}
-		lines := strings.Split(*f.Content, "\n")
-		whole := f.StartLine == 1 && f.TotalLines > 0 && f.NumLines == f.TotalLines && len(lines) == f.TotalLines
-		for _, l := range lines {
-			if len(l) >= maxExactLine {
-				base.Kind, base.Origin = EvOpaque, "Read may contain truncated lines"
-				return []Evidence{base}
+		if f := cr.File; f != nil && cr.Type == "text" {
+			if f.FilePath != "" {
+				base.Path = resolvePath(f.FilePath, r.cwd)
 			}
+			if f.Content == nil || f.StartLine < 1 || f.NumLines < 1 || f.TotalLines < f.NumLines || f.StartLine > f.TotalLines-f.NumLines+1 {
+				return as(EvOpaque, "incomplete or inconsistent Read result")
+			}
+			lines := strings.Split(*f.Content, "\n")
+			for _, l := range lines {
+				if len(l) >= maxExactLine {
+					return as(EvOpaque, "Read may contain truncated lines")
+				}
+			}
+			if f.StartLine == 1 && f.NumLines == f.TotalLines && len(lines) == f.TotalLines {
+				base.Content, base.TextOnly = []byte(*f.Content), true
+				return as(EvFull, "Read (whole file)")
+			}
+			base.StartLine, base.Lines, base.TotalLines = f.StartLine, lines, f.TotalLines
+			if len(lines) != f.NumLines {
+				// content and line count disagree; keep it as a weak check
+				base.TotalLines = 0
+			}
+			return as(EvCheck, "Read (part of the file)")
 		}
-		if whole {
-			base.Kind, base.Content, base.Origin = EvFull, []byte(*f.Content), "Read (whole file)"
-			base.TextOnly = true
-			return []Evidence{base}
-		}
-		base.StartLine, base.Lines, base.TotalLines, base.Origin = f.StartLine, lines, f.TotalLines, "Read (part of the file)"
-		if len(lines) != f.NumLines {
-			// content and line count disagree; keep it as a weak check
-			base.TotalLines = 0
-		}
-		return []Evidence{base}
 	}
 
 	// Grok read_file: "N→first line\nsecond line…". No total, and the
 	// final newline is not recorded, so it can check but never be a base.
-	if r.resText.Valid {
-		if m := readChunkRe.FindStringSubmatchIndex(r.resText.String); m != nil && m[0] == 0 {
-			var n int
-			fmt.Sscanf(r.resText.String[m[2]:m[3]], "%d", &n)
-			lines := strings.Split(r.resText.String[m[1]:], "\n")
-			if len(lines) > 1 {
-				lines = lines[:len(lines)-1] // the last line may be cut or be the final newline
-			}
-			base.StartLine, base.Lines, base.Origin = n, lines, "read_file"
-			return []Evidence{base}
+	if m := readChunkRe.FindStringSubmatchIndex(r.resText.String); m != nil && m[0] == 0 {
+		var n int
+		fmt.Sscanf(r.resText.String[m[2]:m[3]], "%d", &n)
+		lines := strings.Split(r.resText.String[m[1]:], "\n")
+		if len(lines) > 1 {
+			lines = lines[:len(lines)-1] // the last line may be cut or be the final newline
 		}
+		base.StartLine, base.Lines = n, lines
+		return as(EvCheck, "read_file")
 	}
-	return nil
+	return as(EvOpaque, "Read returned no text to compare (an image or an unrecognised form)")
 }
 
 func fileToolEvidence(base Evidence, r evidenceRow) []Evidence {
@@ -611,6 +653,7 @@ func fileToolEvidence(base Evidence, r evidenceRow) []Evidence {
 				if actual != base.Path && base.Path != "" {
 					other := base
 					other.Kind, other.Origin = EvOpaque, "tool result names a different path"
+					other.confirmed = actual
 					base.Path = actual
 					return append([]Evidence{other}, claudeFileEvidence(base, r, input, cr)...)
 				}
@@ -656,7 +699,7 @@ func fileToolEvidence(base Evidence, r evidenceRow) []Evidence {
 		case KindDelete:
 			e.Kind = EvAbsent
 		default:
-			continue
+			e.Kind, e.Origin = EvOpaque, r.tool+" made a change of an unknown kind"
 		}
 		out = append(out, e)
 	}
@@ -730,9 +773,11 @@ func claudeFileEvidence(base Evidence, r evidenceRow, input []byte, cr *claudeRe
 			c.Lines = append(c.Lines, l[1:])
 		}
 
-		if len(c.Lines) > 0 {
-			out = append(out, c)
+		if len(c.Lines) == 0 {
+			// Nothing but removals: the edit left the file empty.
+			c.StartLine, c.Lines, c.TotalLines = 1, []string{""}, 1
 		}
+		out = append(out, c)
 	}
 	return out
 }

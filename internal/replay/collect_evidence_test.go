@@ -29,6 +29,11 @@ func (tr *transcript) stamp() string {
 // call records a tool_use and its result. result is the toolUseResult
 // object Claude Code stores beside the result, or nil.
 func (tr *transcript) call(tool string, input map[string]any, result map[string]any) {
+	tr.callSaying(tool, input, "ok", false, result)
+}
+
+// callSaying is call with the text and error flag of the tool result.
+func (tr *transcript) callSaying(tool string, input map[string]any, text string, isErr bool, result map[string]any) {
 	id := fmt.Sprintf("tu_%03d", len(tr.entries))
 	tr.entries = append(tr.entries, map[string]any{
 		"type": "assistant", "timestamp": tr.stamp(),
@@ -39,7 +44,7 @@ func (tr *transcript) call(tool string, input map[string]any, result map[string]
 	res := map[string]any{
 		"type": "user", "timestamp": tr.stamp(),
 		"message": map[string]any{"role": "user", "content": []any{
-			map[string]any{"type": "tool_result", "tool_use_id": id, "content": "ok"},
+			map[string]any{"type": "tool_result", "tool_use_id": id, "content": text, "is_error": isErr},
 		}},
 	}
 	if result != nil {
@@ -236,4 +241,158 @@ func TestTimelineOtherSpellingOfThePath(t *testing.T) {
 			}
 		}
 	}
+}
+
+// rebuildSessions ingests the sessions and judges every path, taking
+// content from scope only.
+func rebuildSessions(t *testing.T, scope string, sessions map[string]*transcript) map[string]replay.FileResult {
+	t.Helper()
+	dir := t.TempDir()
+	for sid, tr := range sessions {
+		storetest.WriteJSONL(t, dir, "repo", sid, tr.entries)
+	}
+	s := storetest.NewStore(t, dir)
+	if err := s.IngestAll(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := replay.OpenReadOnly(s.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	since := time.Date(2026, 12, 24, 8, 0, 0, 0, time.UTC)
+	es := replay.EvidenceScope{Since: &since}
+	if scope != "" {
+		es = replay.EvidenceScope{SessionID: scope}
+	}
+	byPath, err := replay.NewDB(db).CollectEvidence(es)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]replay.FileResult{}
+	for _, r := range replay.RebuildAll(byPath) {
+		got[filepath.ToSlash(r.Path)] = r
+	}
+	return got
+}
+
+func newTranscript(cwd string) *transcript {
+	return &transcript{entries: []map[string]any{storetest.MetaMsg("user", "go", "2026-12-24T08:00:00Z", cwd, "master")}}
+}
+
+func (tr *transcript) write(path, content string) {
+	tr.call("Write", map[string]any{"file_path": path, "content": content}, nil)
+}
+
+func (tr *transcript) read(path, content string, start, num, total int) {
+	tr.call("Read", map[string]any{"file_path": path}, map[string]any{"type": "text", "file": map[string]any{
+		"filePath": path, "content": content, "numLines": num, "startLine": start, "totalLines": total}})
+}
+
+func (tr *transcript) readImage(path string) {
+	tr.call("Read", map[string]any{"file_path": path}, map[string]any{"type": "image", "file": map[string]any{"base64": "AAAA"}})
+}
+
+func wantVerdicts(t *testing.T, got map[string]replay.FileResult, want map[string]replay.Verdict) {
+	t.Helper()
+	for p, v := range want {
+		r, ok := got[filepath.ToSlash(p)]
+		if !ok || r.Verdict != v {
+			t.Errorf("%s: %q %q %v, want %s", p, r.Verdict, r.Content, r.Reasons, v)
+		}
+	}
+}
+
+// No result of a read is dropped, whatever form it takes.
+func TestEveryReadIsEvidence(t *testing.T) {
+	dir := t.TempDir()
+	p := func(name string) string { return filepath.Join(dir, name) }
+	tr := newTranscript(dir)
+	tr.read(p("lossy-whole"), "caf\ufffd", 1, 1, 1)
+	tr.read(p("lossy-joined"), "caf\ufffd", 1, 1, 2)
+	tr.read(p("lossy-joined"), "two", 2, 1, 2)
+	for _, n := range []string{"deleted-image", "deleted-unknown", "deleted-grok", "deleted-gone"} {
+		tr.call("Delete", map[string]any{"file_path": p(n)}, nil)
+	}
+	tr.readImage(p("deleted-image"))
+	tr.call("Read", map[string]any{"file_path": p("deleted-unknown")}, map[string]any{"type": "hologram"})
+	tr.callSaying("read_file", map[string]any{"target_file": p("deleted-grok")}, `{"type":"ReadFile"}`, false, nil)
+	tr.callSaying("Read", map[string]any{"file_path": p("deleted-gone")}, "File does not exist.", true, nil)
+	for _, n := range []string{"gone", "failed", "image", "unchanged"} {
+		tr.write(p(n), "x\n")
+	}
+	tr.callSaying("Read", map[string]any{"file_path": p("gone")}, "File does not exist.", true, nil)
+	tr.callSaying("Read", map[string]any{"file_path": p("failed")}, "EACCES", true, nil)
+	tr.readImage(p("image"))
+	tr.call("Read", map[string]any{"file_path": p("unchanged")}, map[string]any{"type": "file_unchanged", "file": map[string]any{"filePath": p("unchanged")}})
+	tr.readImage(p("screenshot.png"))
+
+	got := rebuildSessions(t, "", map[string]*transcript{"replay-reads": tr})
+	wantVerdicts(t, got, map[string]replay.Verdict{
+		p("lossy-whole"): replay.VerdictPartial, p("lossy-joined"): replay.VerdictPartial,
+		p("deleted-image"): replay.VerdictNone, p("deleted-unknown"): replay.VerdictNone,
+		p("deleted-grok"): replay.VerdictNone, p("deleted-gone"): replay.VerdictDeleted,
+		p("gone"): replay.VerdictPartial, p("failed"): replay.VerdictPartial,
+		p("image"): replay.VerdictPartial, p("unchanged"): replay.VerdictComplete,
+	})
+	for _, n := range []string{"deleted-image", "deleted-unknown", "deleted-grok"} {
+		if r := got[filepath.ToSlash(p(n))]; !strings.Contains(strings.Join(r.Reasons, " "), "returned no text") {
+			t.Errorf("%s: reasons %v do not record the read", n, r.Reasons)
+		}
+	}
+	if _, ok := got[filepath.ToSlash(p("screenshot.png"))]; ok {
+		t.Error("a file only ever looked at is listed for rebuilding")
+	}
+}
+
+// Another spelling, or another session, cannot supply content but can
+// contradict it.
+func TestReadsThroughOtherSpellingsCanContradict(t *testing.T) {
+	dir := t.TempDir()
+	p := func(name string) string { return filepath.Join(dir, name) }
+	tr := newTranscript(dir)
+	for _, n := range []string{"part", "grok", "agree", "whole"} {
+		tr.write(p(n), "one\ntwo")
+	}
+	tr.read(p("PART"), "uno", 1, 1, 2)
+	tr.callSaying("read_file", map[string]any{"target_file": p("GROK")}, "1→uno\n2→dos", false, nil)
+	tr.read(p("AGREE"), "one", 1, 1, 2)
+	tr.call("Delete", map[string]any{"file_path": p("removed")}, nil)
+	tr.read(p("REMOVED"), "back", 1, 1, 2)
+	other := newTranscript(dir)
+	other.n = 100
+	other.read(p("WHOLE"), "uno\ndos", 1, 2, 2)
+	tr.n = 200
+	tr.write(p("last"), "end") // the selected session runs past the other's read
+
+	got := rebuildSessions(t, "replay-alias", map[string]*transcript{"replay-alias": tr, "replay-other": other})
+	wantVerdicts(t, got, map[string]replay.Verdict{
+		p("part"): replay.VerdictPartial, p("grok"): replay.VerdictPartial, p("whole"): replay.VerdictPartial,
+		p("agree"): replay.VerdictComplete, p("removed"): replay.VerdictNone,
+	})
+}
+
+// A call that names one file two ways has confirmed the one its result
+// names, and doubts only the other.
+func TestConfirmedPathIsNotDoubtedByItsOwnCall(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("/tmp and /private paths are not absolute on Windows")
+	}
+	tr := newTranscript("/tmp")
+	asked := func(n string) string { return "/tmp/replay/" + n }
+	actual := func(n string) string { return "/private/tmp/replay/" + n }
+	for _, n := range []string{"write", "edit", "multi"} {
+		tr.call("Write", map[string]any{"file_path": asked(n), "content": "a\n"},
+			map[string]any{"type": "create", "filePath": actual(n), "content": "a\n"})
+	}
+	tr.call("Edit", map[string]any{"file_path": asked("edit"), "old_string": "a", "new_string": "b"},
+		map[string]any{"filePath": actual("edit"), "oldString": "a", "newString": "b"})
+	tr.call("MultiEdit", map[string]any{"file_path": asked("multi"), "edits": []any{map[string]any{"old_string": "a", "new_string": "b"}}},
+		map[string]any{"filePath": actual("multi")})
+
+	got := rebuildSessions(t, "", map[string]*transcript{"replay-confirmed": tr})
+	wantVerdicts(t, got, map[string]replay.Verdict{
+		actual("write"): replay.VerdictComplete, actual("edit"): replay.VerdictComplete, actual("multi"): replay.VerdictComplete,
+		asked("write"): replay.VerdictNone, asked("edit"): replay.VerdictNone, asked("multi"): replay.VerdictNone,
+	})
 }

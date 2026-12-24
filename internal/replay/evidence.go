@@ -32,7 +32,15 @@ import (
 //	        does not record (a shell command that names it, a git
 //	        command that rewrites the work tree, a failed or unanswered
 //	        tool call)
+//	seen    a read found the file but recorded no text to compare
+//	missing a read found no file
 //	absent  the file was deleted
+//
+// One rule governs collection: whatever weakens a verdict is never
+// dropped. Every result of a read is evidence, and one that is not
+// recognised is opaque, not nothing. Under another spelling of the path,
+// or from another session, evidence loses the power to supply content and
+// keeps the power to contradict it.
 //
 // A file is Complete only when a full image is known and every later
 // piece of evidence is a delta that applied cleanly and agreed with
@@ -50,6 +58,12 @@ const (
 	EvCheck  EvidenceKind = "check"
 	EvOpaque EvidenceKind = "opaque"
 	EvAbsent EvidenceKind = "absent"
+	// EvSeen: the file existed, and its text was not compared because
+	// none was recorded and nothing suggests it differs.
+	EvSeen EvidenceKind = "seen"
+	// EvMissing: a read found no file. It agrees with a deletion and
+	// contradicts any image of the file.
+	EvMissing EvidenceKind = "missing"
 )
 
 // Evidence is one observation about one absolute path.
@@ -91,7 +105,10 @@ type Evidence struct {
 	Lines      []string
 	TotalLines int
 	AtEOF      bool
-	CheckOnly  bool // outside the selected session, cannot contribute a base
+	CheckOnly  bool // may contradict content, never supplies it
+
+	observed  bool   // from a read, which changes nothing
+	confirmed string // warning about a spelling whose call confirmed this path
 }
 
 // Verdict is the judgement on one rebuilt file.
@@ -188,6 +205,17 @@ func Rebuild(path string, evs []Evidence) FileResult {
 		}
 		r.DeltasApplied, r.ChecksPassed = 0, 0
 		pending.reset()
+		// Checked here so that no way of arriving at an image skips it.
+		if textOnly && strings.ContainsRune(content, unicode.ReplacementChar) {
+			gap(e, "%s holds U+FFFD, which may stand for bytes that are not UTF-8", e.Origin)
+		}
+	}
+	// sawRemoved records a sighting of a file held to be deleted.
+	sawRemoved := func(e Evidence) {
+		if !have && deleted {
+			deleted = false
+			gap(e, "%s saw the file after it was removed", e.Origin)
+		}
 	}
 
 	// The result order is not the effect order when intervals overlap.
@@ -212,16 +240,13 @@ func Rebuild(path string, evs []Evidence) FileResult {
 				copy := e
 				unfinished = &copy
 			}
-			if e.Kind != EvCheck {
+			if e.Kind != EvCheck && e.Kind != EvSeen {
 				seedOnly = false
 			}
 			switch e.Kind {
 			case EvFull:
 				setFull(e, string(e.Content))
 				seedOnly = e.Seed
-				if e.TextOnly && strings.ContainsRune(content, unicode.ReplacementChar) {
-					gap(e, "%s holds U+FFFD, which may stand for bytes that are not UTF-8", e.Origin)
-				}
 
 			case EvAbsent:
 				have, complete, deleted = false, true, true
@@ -288,17 +313,13 @@ func Rebuild(path string, evs []Evidence) FileResult {
 
 			case EvCheck:
 				if !have {
-					if deleted {
-						deleted = false
-						gap(e, "%s saw the file after it was removed", e.Origin)
-					}
+					sawRemoved(e)
 					if e.CheckOnly {
 						pending.reset()
 						continue
 					}
-					if e.TotalLines <= 0 && !e.AtEOF {
-						continue
-					}
+					// Lines without a total cannot complete a join, but
+					// they can spoil one by disagreeing with it.
 					if full, ok := pending.add(e); ok {
 						e.Origin += " (partial reads joined)"
 						e.TextOnly = true
@@ -310,6 +331,15 @@ func Rebuild(path string, evs []Evidence) FileResult {
 					r.ChecksPassed++
 				} else {
 					gap(e, "%s disagrees with the replayed content", e.Origin)
+				}
+
+			case EvSeen:
+				sawRemoved(e)
+
+			case EvMissing:
+				pending.reset()
+				if !deleted {
+					gap(e, "%s", e.Origin)
 				}
 
 			case EvOpaque:
