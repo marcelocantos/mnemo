@@ -36,15 +36,12 @@ import (
 //	missing a read found no file
 //	absent  the file was deleted
 //
-// One rule governs collection: whatever weakens a verdict is never
-// dropped. Every result of a read is evidence, and one that is not
-// recognised is opaque, not nothing. Under another spelling of the path,
-// or from another session, evidence loses the power to supply content and
-// keeps the power to contradict it.
-//
-// A file is Complete only when a full image is known and every later
-// piece of evidence is a delta that applied cleanly and agreed with
-// every check. Anything else is Partial or None, with the reasons.
+// The rule is positive: a claim is earned by a chain, never assembled
+// from what is missing. Only evidence marked Link may extend the chain,
+// and only in three ways: a base (the whole file), an edit that applies
+// exactly to it, and a deletion. Everything else (no Link, or any other
+// kind) can lower a verdict and can neither raise one nor supply a byte.
+// Link is false by default, so evidence of a new sort starts there.
 //
 // Complete is relative to the indexed transcript. Unobserved changes
 // (e.g. an external editor) cannot be diagnosed from this input.
@@ -83,6 +80,10 @@ type Evidence struct {
 	Path       string
 	Kind       EvidenceKind
 	Origin     string // human-readable: "Write", "Read (whole file)", "shell: git checkout"
+	// Link lets this evidence extend the chain: it names the file by the
+	// spelling being rebuilt, comes from the selected session, and a
+	// tool result confirms it. Without it the evidence only casts doubt.
+	Link bool
 	// Seed marks a full image supplied by the operator, not seen in a
 	// transcript.
 	Seed bool
@@ -99,13 +100,10 @@ type Evidence struct {
 	Append     bool // EvDelta: New is appended to the file; Old is unused
 
 	// EvCheck: Lines are the file's lines from StartLine (1-based).
-	// TotalLines > 0 means the file had that many lines; AtEOF means the
-	// observation ran to the end of the file.
+	// TotalLines > 0 means the file had that many lines.
 	StartLine  int
 	Lines      []string
 	TotalLines int
-	AtEOF      bool
-	CheckOnly  bool // may contradict content, never supplies it
 
 	observed  bool   // from a read, which changes nothing
 	confirmed string // warning about a spelling whose call confirmed this path
@@ -169,7 +167,8 @@ func SortEvidence(evs []Evidence) {
 	})
 }
 
-// Rebuild replays the evidence for one path. evs must all be for path;
+// Rebuild replays the evidence for one path and certifies the result.
+// It is the only place a verdict is earned. evs must all be for path;
 // they are sorted here.
 func Rebuild(path string, evs []Evidence) FileResult {
 	SortEvidence(evs)
@@ -182,9 +181,6 @@ func Rebuild(path string, evs []Evidence) FileResult {
 		deleted  bool
 		seedOnly bool // content is a seed with nothing recorded after it
 		textOnly bool // the base is exact in lines, not necessarily in bytes
-		// pending collects partial reads taken with no change between
-		// them, which together may cover the whole file.
-		pending = newCoverage()
 	)
 	gap := func(e Evidence, format string, args ...any) {
 		complete = false
@@ -204,7 +200,6 @@ func Rebuild(path string, evs []Evidence) FileResult {
 			r.Reasons = nil
 		}
 		r.DeltasApplied, r.ChecksPassed = 0, 0
-		pending.reset()
 		// Checked here so that no way of arriving at an image skips it.
 		if textOnly && strings.ContainsRune(content, unicode.ReplacementChar) {
 			gap(e, "%s holds U+FFFD, which may stand for bytes that are not UTF-8", e.Origin)
@@ -215,6 +210,86 @@ func Rebuild(path string, evs []Evidence) FileResult {
 		if !have && deleted {
 			deleted = false
 			gap(e, "%s saw the file after it was removed", e.Origin)
+		}
+	}
+
+	// edit extends the chain by one exact replacement, or says why not.
+	edit := func(e Evidence) {
+		deleted = false
+		if e.Append {
+			if !have {
+				gap(e, "%s appends to a file no full image of which is recorded", e.Origin)
+				return
+			}
+			content += e.New
+			r.DeltasApplied++
+			return
+		}
+		if e.Old == "" {
+			// An insertion without a known empty base is not a full image.
+			if !have || !complete || content != "" {
+				gap(e, "%s with an empty anchor without a known empty file", e.Origin)
+				return
+			}
+			content = e.New
+			r.DeltasApplied++
+			return
+		}
+		if !have {
+			gap(e, "%s has no base: no full image of the file is recorded before it", e.Origin)
+			return
+		}
+		if textOnly && e.ReplaceAll && strings.ContainsAny(e.Old, "\r\n") {
+			gap(e, "%s replace_all depends on line endings not recorded by the base", e.Origin)
+		}
+		if strings.Contains(content, "\r") {
+			// Claude edits an LF copy and writes one line ending back.
+			gap(e, "%s may have rewritten the file's line endings", e.Origin)
+		}
+		if e.New == "" && !strings.HasSuffix(e.Old, "\n") && strings.Contains(content, e.Old+"\n") {
+			// Claude's Edit then removes the newline as well, and
+			// other tools need not.
+			gap(e, "%s deletes text at a line end, and may have removed the newline too", e.Origin)
+		}
+		n := strings.Count(content, e.Old)
+		switch {
+		case n == 0:
+			gap(e, "%s does not apply: its anchor is not in the replayed content", e.Origin)
+		case e.ReplaceAll:
+			content = strings.ReplaceAll(content, e.Old, e.New)
+			r.DeltasApplied++
+		case n > 1 || strings.Index(content, e.Old) != strings.LastIndex(content, e.Old):
+			// The tool refuses a non-unique anchor, so the file it
+			// ran on was not this one.
+			content = strings.Replace(content, e.Old, e.New, 1)
+			gap(e, "%s anchor is ambiguous in the replayed content", e.Origin)
+		default:
+			content = strings.Replace(content, e.Old, e.New, 1)
+			r.DeltasApplied++
+		}
+	}
+	// doubt takes everything that is not a link. It may lower what is
+	// claimed. It never raises it and never touches content.
+	doubt := func(e Evidence) {
+		switch e.Kind {
+		case EvCheck:
+			sawRemoved(e)
+			switch {
+			case !have:
+			case linesAgree(content, e):
+				r.ChecksPassed++
+			default:
+				gap(e, "%s disagrees with the replayed content", e.Origin)
+			}
+		case EvSeen:
+			sawRemoved(e)
+		case EvMissing:
+			if !deleted {
+				gap(e, "%s", e.Origin)
+			}
+		default:
+			deleted = false
+			gap(e, "%s", e.Origin)
 		}
 	}
 
@@ -243,113 +318,31 @@ func Rebuild(path string, evs []Evidence) FileResult {
 			if e.Kind != EvCheck && e.Kind != EvSeen {
 				seedOnly = false
 			}
-			switch e.Kind {
-			case EvFull:
-				setFull(e, string(e.Content))
+			switch {
+			case !e.Link:
+				doubt(e)
+			case e.Kind == EvFull:
+				body := string(e.Content)
+				// A Read or pre-image that matches the chain adds
+				// nothing to it: keep the exact bytes, not the text.
+				if have && complete && e.TextOnly && (body == content || body == asRead(content)) {
+					r.ChecksPassed++
+					continue
+				}
+				setFull(e, body)
 				seedOnly = e.Seed
-
-			case EvAbsent:
+			case e.Kind == EvDelta:
+				edit(e)
+			case e.Kind == EvAbsent:
 				have, complete, deleted = false, true, true
 				content = ""
 				r.Base, r.BaseTime = e.Origin, e.Time
 				r.Reasons = nil
-				pending.reset()
-
-			case EvDelta:
-				pending.reset()
-				if deleted {
-					deleted = false
-				}
-				if e.Append {
-					if !have {
-						gap(e, "%s appends to a file no full image of which is recorded", e.Origin)
-						continue
-					}
-					content += e.New
-					r.DeltasApplied++
-					continue
-				}
-				if e.Old == "" {
-					// An insertion without a known empty base is not a full image.
-					if !have || !complete || content != "" {
-						gap(e, "%s with an empty anchor without a known empty file", e.Origin)
-						continue
-					}
-					setFull(e, e.New)
-					continue
-				}
-				if !have {
-					gap(e, "%s has no base: no full image of the file is recorded before it", e.Origin)
-					continue
-				}
-				if textOnly && e.ReplaceAll && strings.ContainsAny(e.Old, "\r\n") {
-					gap(e, "%s replace_all depends on line endings not recorded by the base", e.Origin)
-				}
-				if strings.Contains(content, "\r") {
-					// Claude edits an LF copy and writes one line ending back.
-					gap(e, "%s may have rewritten the file's line endings", e.Origin)
-				}
-				if e.New == "" && !strings.HasSuffix(e.Old, "\n") && strings.Contains(content, e.Old+"\n") {
-					// Claude's Edit then removes the newline as well, and
-					// other tools need not.
-					gap(e, "%s deletes text at a line end, and may have removed the newline too", e.Origin)
-				}
-				n := strings.Count(content, e.Old)
-				switch {
-				case n == 0:
-					gap(e, "%s does not apply: its anchor is not in the replayed content", e.Origin)
-				case e.ReplaceAll:
-					content = strings.ReplaceAll(content, e.Old, e.New)
-					r.DeltasApplied++
-				case n > 1 || strings.Index(content, e.Old) != strings.LastIndex(content, e.Old):
-					// The tool refuses a non-unique anchor, so the file it
-					// ran on was not this one.
-					content = strings.Replace(content, e.Old, e.New, 1)
-					gap(e, "%s anchor is ambiguous in the replayed content", e.Origin)
-				default:
-					content = strings.Replace(content, e.Old, e.New, 1)
-					r.DeltasApplied++
-				}
-
-			case EvCheck:
-				if !have {
-					sawRemoved(e)
-					if e.CheckOnly {
-						pending.reset()
-						continue
-					}
-					// Lines without a total cannot complete a join, but
-					// they can spoil one by disagreeing with it.
-					if full, ok := pending.add(e); ok {
-						e.Origin += " (partial reads joined)"
-						e.TextOnly = true
-						setFull(e, full)
-					}
-					continue
-				}
-				if linesAgree(content, e) {
-					r.ChecksPassed++
-				} else {
-					gap(e, "%s disagrees with the replayed content", e.Origin)
-				}
-
-			case EvSeen:
-				sawRemoved(e)
-
-			case EvMissing:
-				pending.reset()
-				if !deleted {
-					gap(e, "%s", e.Origin)
-				}
-
-			case EvOpaque:
-				pending.reset()
-				deleted = false
-				gap(e, "%s", e.Origin)
+			default:
+				doubt(e)
 			}
 		}
 		if overlap {
-			pending.reset()
 			deleted = false
 			gap(start, "overlapping tool or seed times leave the order uncertain")
 		}
@@ -391,10 +384,17 @@ func stamp(e Evidence) string {
 	return s
 }
 
+// asRead is content as Claude's Read reports it: without a byte-order
+// mark and with every line ending as LF.
+func asRead(content string) string {
+	s := strings.TrimPrefix(content, "\ufeff")
+	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+}
+
 // linesAgree reports whether the observed lines match content at their
 // position.
 func linesAgree(content string, e Evidence) bool {
-	if e.StartLine < 1 {
+	if e.StartLine < 1 || len(e.Lines) == 0 {
 		return false
 	}
 	lines := strings.Split(content, "\n")
@@ -408,58 +408,4 @@ func linesAgree(content string, e Evidence) bool {
 		}
 	}
 	return true
-}
-
-// coverage joins partial reads into a whole file when, and only when,
-// they cover every line and nothing changed the file between them.
-type coverage struct {
-	lines map[int]string
-	total int  // known line count, 0 when unknown
-	eof   int  // last line number when an observation ran to EOF
-	bad   bool // two observations disagreed
-}
-
-func newCoverage() *coverage { return &coverage{lines: map[int]string{}} }
-
-func (c *coverage) reset() { *c = coverage{lines: map[int]string{}} }
-
-func (c *coverage) add(e Evidence) (string, bool) {
-	if e.StartLine < 1 || len(e.Lines) == 0 {
-		return "", false
-	}
-	for i, l := range e.Lines {
-		n := e.StartLine + i
-		if old, ok := c.lines[n]; ok && old != l {
-			c.bad = true
-		}
-		c.lines[n] = l
-	}
-	if e.TotalLines > 0 {
-		if c.total != 0 && c.total != e.TotalLines {
-			c.bad = true
-		}
-		c.total = e.TotalLines
-	}
-	if e.AtEOF {
-		c.eof = e.StartLine + len(e.Lines) - 1
-	}
-	if c.bad {
-		return "", false
-	}
-	total := c.total
-	if total == 0 {
-		total = c.eof
-	}
-	if total == 0 || len(c.lines) != total {
-		return "", false
-	}
-	out := make([]string, total)
-	for i := 1; i <= total; i++ {
-		l, ok := c.lines[i]
-		if !ok {
-			return "", false
-		}
-		out[i-1] = l
-	}
-	return strings.Join(out, "\n"), true
 }

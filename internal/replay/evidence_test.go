@@ -4,6 +4,7 @@
 package replay
 
 import (
+	"math/rand/v2"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -21,11 +22,11 @@ func evAt(sec int, e Evidence) Evidence {
 }
 
 func full(sec int, body, origin string) Evidence {
-	return evAt(sec, Evidence{Kind: EvFull, Content: []byte(body), Origin: origin})
+	return evAt(sec, Evidence{Kind: EvFull, Content: []byte(body), Origin: origin, Link: true})
 }
 
 func delta(sec int, old, new string) Evidence {
-	return evAt(sec, Evidence{Kind: EvDelta, Old: old, New: new, Origin: "Edit"})
+	return evAt(sec, Evidence{Kind: EvDelta, Old: old, New: new, Origin: "Edit", Link: true})
 }
 
 func opaque(sec int) Evidence {
@@ -125,23 +126,19 @@ func TestRebuildCheckDisagreement(t *testing.T) {
 	}
 }
 
-func TestRebuildJoinsPartialReadsOnlyWhenNothingChangedBetween(t *testing.T) {
+// Partial reads are comparisons. However many lines they cover between
+// them, they are not an image of the file.
+func TestRebuildPartialReadsAreNeverJoined(t *testing.T) {
 	first := evAt(1, Evidence{Kind: EvCheck, StartLine: 1, Lines: []string{"a", "b"}, TotalLines: 4, Origin: "Read (part of the file)"})
 	rest := evAt(3, Evidence{Kind: EvCheck, StartLine: 3, Lines: []string{"c", ""}, TotalLines: 4, Origin: "Read (part of the file)"})
-
 	r := Rebuild(evPath, []Evidence{first, rest})
-	if r.Verdict != VerdictCompleteText || string(r.Content) != "a\nb\nc\n" {
-		t.Fatalf("joined reads: verdict=%s content=%q", r.Verdict, r.Content)
-	}
-
-	r = Rebuild(evPath, []Evidence{first, opaque(2), rest})
-	if r.Verdict == VerdictComplete || r.Verdict == VerdictCompleteText {
-		t.Fatal("reads either side of an unrecorded change were joined into a complete file")
+	if r.Verdict != VerdictNone || r.Content != nil {
+		t.Fatalf("verdict=%s content=%q", r.Verdict, r.Content)
 	}
 }
 
 func TestRebuildAppendAndDelete(t *testing.T) {
-	app := evAt(2, Evidence{Kind: EvDelta, New: "c\n", Append: true, Origin: "shell heredoc append"})
+	app := evAt(2, Evidence{Kind: EvDelta, New: "c\n", Append: true, Origin: "shell heredoc append", Link: true})
 	r := Rebuild(evPath, []Evidence{full(1, "a\nb\n", "shell heredoc write"), app})
 	if r.Verdict != VerdictComplete || string(r.Content) != "a\nb\nc\n" {
 		t.Fatalf("append: verdict=%s content=%q", r.Verdict, r.Content)
@@ -150,7 +147,7 @@ func TestRebuildAppendAndDelete(t *testing.T) {
 	if r.Verdict != VerdictNone {
 		t.Fatalf("an append with no base gave %s", r.Verdict)
 	}
-	r = Rebuild(evPath, []Evidence{full(1, "a\n", "Write"), evAt(2, Evidence{Kind: EvAbsent, Origin: "Delete"})})
+	r = Rebuild(evPath, []Evidence{full(1, "a\n", "Write"), evAt(2, Evidence{Kind: EvAbsent, Origin: "Delete", Link: true})})
 	if r.Verdict != VerdictDeleted || r.Content != nil {
 		t.Fatalf("delete: verdict=%s", r.Verdict)
 	}
@@ -299,19 +296,76 @@ func TestRebuildInexactBytesAreNotComplete(t *testing.T) {
 		t.Errorf("whole-line deletion: %+v", r)
 	}
 	seen := evAt(2, Evidence{Kind: EvCheck, StartLine: 1, Lines: []string{"a"}, Origin: "read_file"})
-	if r := Rebuild(evPath, []Evidence{evAt(1, Evidence{Kind: EvAbsent, Origin: "Delete"}), seen}); r.Verdict == VerdictDeleted {
+	if r := Rebuild(evPath, []Evidence{evAt(1, Evidence{Kind: EvAbsent, Origin: "Delete", Link: true}), seen}); r.Verdict == VerdictDeleted {
 		t.Errorf("a file read after its removal is still called deleted")
 	}
 }
 
-// Lines without a total cannot complete a join, but one that disagrees
-// shows the reads around it were not of one file.
-func TestRebuildUntotalledReadSpoilsAJoin(t *testing.T) {
-	part := func(sec, start, total int, lines ...string) Evidence {
-		return evAt(sec, Evidence{Kind: EvCheck, StartLine: start, TotalLines: total, Lines: lines, Origin: "read"})
+// The rule itself, over random histories: evidence that is not a link, of
+// any kind including one not yet invented, never raises a verdict and
+// never supplies a byte.
+func TestUnlinkedEvidenceNeverRaisesAVerdict(t *testing.T) {
+	rank := map[Verdict]int{VerdictPartial: 1, VerdictSeedOnly: 2, VerdictCompleteText: 3, VerdictComplete: 4}
+	rng := rand.New(rand.NewPCG(3, 4))
+	lines := []string{"a", "b", "c", ""}
+	pick := func() string { return lines[rng.IntN(len(lines))] }
+	text := func() string { return pick() + "\n" + pick() + "\n" }
+	kinds := []EvidenceKind{EvFull, EvDelta, EvCheck, EvOpaque, EvAbsent, EvSeen, EvMissing, "not-yet-invented"}
+	// at gives each piece of evidence its own call, at a time that may
+	// tie with or overlap another.
+	seq := int64(0)
+	at := func(e Evidence) Evidence {
+		seq++
+		sec := rng.IntN(40)
+		e = evAt(sec, e)
+		e.Seq = seq
+		if rng.IntN(8) == 0 {
+			e.Requested = e.Time.Add(-time.Duration(rng.IntN(10)) * time.Second)
+		}
+		return e
 	}
-	r := Rebuild(evPath, []Evidence{part(1, 1, 4, "a", "b"), part(2, 1, 0, "changed"), part(3, 3, 4, "c", "d")})
-	if r.Verdict != VerdictNone {
-		t.Fatalf("verdict=%s content=%q", r.Verdict, r.Content)
+	trusted := func() Evidence {
+		switch rng.IntN(7) {
+		case 0, 1:
+			return at(Evidence{Kind: EvFull, Link: true, Content: []byte(text()), Origin: "Write"})
+		case 2:
+			return at(Evidence{Kind: EvFull, Link: true, TextOnly: true, Content: []byte(text()), Origin: "Read"})
+		case 3, 4:
+			return at(Evidence{Kind: EvDelta, Link: true, Old: pick(), New: pick(), Origin: "Edit"})
+		case 5:
+			return at(Evidence{Kind: EvAbsent, Link: true, Origin: "Delete"})
+		}
+		return at(Evidence{Kind: EvFull, Link: true, Seed: true, Content: []byte(text()), Origin: "seed"})
+	}
+	unlinked := func() Evidence {
+		e := Evidence{Kind: kinds[rng.IntN(len(kinds))], Content: []byte("WEAK"), Old: pick(), New: "WEAK",
+			StartLine: 1 + rng.IntN(3), Lines: []string{pick()}, TotalLines: rng.IntN(4), Origin: "weak",
+			Unfinished: rng.IntN(10) == 0, TextOnly: rng.IntN(2) == 0}
+		return at(e)
+	}
+	lowered := 0
+	seen := map[Verdict]int{}
+	for trial := range 20000 {
+		var history []Evidence
+		for range rng.IntN(5) {
+			history = append(history, trusted())
+		}
+		b := Rebuild(evPath, append([]Evidence(nil), history...))
+		mixed := append([]Evidence(nil), history...)
+		for range 1 + rng.IntN(4) {
+			mixed = append(mixed, unlinked())
+		}
+		a := Rebuild(evPath, mixed)
+		seen[b.Verdict]++
+		if rank[a.Verdict] < rank[b.Verdict] {
+			lowered++
+		}
+		if rank[a.Verdict] > rank[b.Verdict] || a.Verdict == VerdictDeleted && b.Verdict != VerdictDeleted ||
+			b.Content == nil && a.Content != nil || strings.Contains(string(a.Content), "WEAK") {
+			t.Fatalf("trial %d: %s %q became %s %q\n%+v", trial, b.Verdict, b.Content, a.Verdict, a.Content, mixed)
+		}
+	}
+	if seen[VerdictComplete] < 500 || seen[VerdictCompleteText] < 100 || seen[VerdictDeleted] < 100 || seen[VerdictSeedOnly] < 100 || lowered < 1000 {
+		t.Fatalf("thin histories: %v, %d lowered", seen, lowered)
 	}
 }

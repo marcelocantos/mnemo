@@ -46,7 +46,7 @@ evidence, ordered by when the tool finished:
 
 | Evidence | From |
 |----------|------|
-| full | `Write`; a whole-file `Read` (Claude records the line count, so "whole" is known); the pre-image some `Edit` results carry; a `cat` heredoc with a quoted delimiter redirected to a certain path; an operator seed |
+| full | `Write`; a whole-file `Read` (Claude records the line count, so "whole" is known); the pre-image some `Edit` results carry; a `cat` heredoc with a quoted delimiter redirected to a certain path; a confirmed `apply_patch` add; an operator seed |
 | delta | `Edit`, `MultiEdit`, `search_replace`; a quoted heredoc append. The result's own old/new strings are used where recorded, and `replace_all` is honoured |
 | check | a partial `Read`; the hunk an `Edit` result reports |
 | opaque | an unverified command, an unresolved path, an unsupported patch or a failed or unanswered tool call |
@@ -55,24 +55,44 @@ evidence, ordered by when the tool finished:
 | Verdict | Meaning |
 |---------|---------|
 | `complete` | a full image, then only deltas that applied cleanly and agreed with every check. Byte-exact as of the time shown |
-| `complete-text` | the same, but the base is a `Read`, which records lines and not carriage returns |
+| `complete-text` | the same, but the base is a `Read` or an `Edit` pre-image, which record lines and not carriage returns |
 | `partial` | content was produced and something is unaccounted for; the reasons are listed |
 | `seed-only` | the operator's seed with nothing recorded after it |
 | `none` | the file is mentioned but no full image of it is recorded |
 | `deleted` | the last thing recorded is its removal |
 
-A later full image supersedes gaps only when its request follows their
+### The rule
+
+A verdict is earned by a chain and never assembled from what is missing.
+One loop, `Rebuild` in `evidence.go`, decides it. Only evidence marked
+`Link` may extend the chain, and in three ways only: a whole image, an
+edit that applies exactly to it, and a deletion. `Link` means the
+evidence names the file by the spelling being rebuilt, comes from the
+selected session and is confirmed by a tool result. It is false unless
+the collector sets it, so evidence of a new sort can only cast doubt.
+
+Everything else (partial and Grok reads, reads with no line total or an
+inconsistent one, images, unknown forms, `Edit` hunks, other spellings
+and sessions, paths guessed from the session directory, shell commands)
+can lower a verdict. It cannot raise one, fill a gap or supply a byte. In
+particular:
+
+- Partial reads are never joined into a file.
+- A hunk with no surviving line, or one that cannot be read, does not
+  show an empty file. It lowers the verdict.
+- An empty pre-image is ignored: Claude records `""` for some large
+  files it left out. A pre-image is otherwise the whole file (every one
+  in 30 days of local transcripts was under 10,000 characters, above
+  which it is omitted).
+- A `Read` or pre-image that matches the chain leaves a byte-exact
+  `complete` as it is. One that differs becomes the new base, as
+  `complete-text`.
+
+A later whole image supersedes gaps only when its request follows their
 known finish. Ties, overlapping calls and calls spanning a cutoff lower
-confidence. An unanswered writer has no known finish. Session selection
-limits who supplies bytes. Other sessions can still cast doubt on them.
-Every result of a read is evidence. One that carries no text to compare
-(an image, an unrecognised form, a failure) casts doubt, and one that
-found no file agrees only with a deletion. A read under another spelling
-of the path, or from another session, can contradict content but never
-supply it. Use an empty quarantine directory. Existing files are never replaced. Partial reads are joined into
-a full image only when they cover every line and nothing changed the
-file between them. Nothing guesses at content: an unrecognised command
-lowers a verdict and never raises one.
+confidence. An unanswered writer has no known finish. A read that found
+no file agrees only with a deletion. Use an empty quarantine directory.
+Existing files are never replaced.
 
 ### Historical measurements before the review fixes
 
@@ -122,8 +142,10 @@ a script ran, not what it wrote.
 - Codex updates and moves lower confidence for each affected path.
   The legacy parser loses context and hunk boundaries. Judged replay
   accepts literal additions only with confirmation of success.
-- Grok `read_file` results can check content but never serve as a base:
-  they carry no line total and no final newline.
+- Grok `read_file` results can contradict content but never serve as a
+  base: they carry no line total and no final newline. Grok also numbers
+  every tenth line, and only the first number is removed, so a read of
+  ten lines or more can mark a correct file `partial`.
 
 ### What to record going forward (proposed, not built)
 

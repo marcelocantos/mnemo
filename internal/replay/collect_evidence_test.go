@@ -198,7 +198,9 @@ func TestTimelineSpanningCallAndWorktreeAmbiguity(t *testing.T) {
 	}
 	end := at(10)
 	r := replay.Rebuild(path, h.Window(path, &since, &end))
-	if r.Verdict != replay.VerdictPartial || string(r.Content) != "possible" || !strings.Contains(strings.Join(r.Reasons, " "), "cutoff") {
+	// "possible" reached this path by a guess from the session directory,
+	// so it supplies nothing.
+	if r.Verdict != replay.VerdictNone || r.Content != nil || !strings.Contains(strings.Join(r.Reasons, " "), "cutoff") {
 		t.Fatalf("mid-call: %+v", r)
 	}
 	r = replay.Rebuild(path, h.Window(path, &since, &until))
@@ -329,7 +331,7 @@ func TestEveryReadIsEvidence(t *testing.T) {
 
 	got := rebuildSessions(t, "", map[string]*transcript{"replay-reads": tr})
 	wantVerdicts(t, got, map[string]replay.Verdict{
-		p("lossy-whole"): replay.VerdictPartial, p("lossy-joined"): replay.VerdictPartial,
+		p("lossy-whole"): replay.VerdictPartial, p("lossy-joined"): replay.VerdictNone,
 		p("deleted-image"): replay.VerdictNone, p("deleted-unknown"): replay.VerdictNone,
 		p("deleted-grok"): replay.VerdictNone, p("deleted-gone"): replay.VerdictDeleted,
 		p("gone"): replay.VerdictPartial, p("failed"): replay.VerdictPartial,

@@ -26,7 +26,7 @@ Filter or inspect provenance via `session_meta.source` (`mnemo_query`).
 tool: rebuild files from the transcripts into an empty quarantine directory
 and judge each one. Read `manifest.tsv` first. Only `complete` and
 `complete-text` are the file as it stood; compare every other file before
-using it. Expect mostly `partial` where agents run many shell commands.
+using it. Only a whole image followed by exact edits earns those two. Expect mostly `partial` where agents run many shell commands.
 
 ```bash
 mnemo replay-files --session <id> --dry-run

@@ -108,7 +108,7 @@ func (t *Timeline) Window(path string, since, until *time.Time) []Evidence {
 		}
 		if until != nil && e.Time.After(*until) {
 			e.Time, e.Kind, e.Origin, e.Unfinished = *until, EvOpaque, "tool still in progress at cutoff", true
-			e.Content = nil
+			e.Content, e.Link = nil, false
 		}
 		filtered = append(filtered, e)
 	}
@@ -247,6 +247,7 @@ func (d *DB) CollectTimeline(scope EvidenceScope) (*Timeline, error) {
 		case other && (e.observed || e.Kind == EvCheck):
 			e = witness(e)
 		case other:
+			e = witness(e)
 			e.Kind, e.Origin, e.Content = EvOpaque, "another session may have changed the file", nil
 		}
 		if !filepath.IsAbs(e.Path) {
@@ -254,7 +255,7 @@ func (d *DB) CollectTimeline(scope EvidenceScope) (*Timeline, error) {
 				if e.Path != "" {
 					e.Origin += " with unresolved path " + e.Path
 				}
-				e.Kind, e.Content = EvOpaque, nil
+				e.Kind, e.Content, e.Link = EvOpaque, nil, false
 				e.Old, e.New = "", ""
 				if e.Unfinished {
 					timeline.open = append(timeline.open, e)
@@ -326,12 +327,14 @@ func (d *DB) CollectTimeline(scope EvidenceScope) (*Timeline, error) {
 			for _, e := range fileToolEvidence(base, r) {
 				if e.Path != "" && !filepath.IsAbs(e.Path) {
 					// Session metadata gives a candidate, not proof of the
-					// directory used by a particular tool. Keep candidate
-					// bytes and also record uncertainty across worktrees.
+					// directory used by a particular tool. The candidate
+					// only casts doubt, and so does the unnamed writer
+					// across worktrees.
 					candidate := resolvePath(e.Path, r.sessionCWD)
 					if filepath.IsAbs(candidate) {
-						guess := e
+						guess := witness(e)
 						guess.Path = candidate
+						guess.Origin += " with a path resolved from the session directory"
 						add(guess)
 					}
 				}
@@ -361,6 +364,7 @@ func (d *DB) CollectTimeline(scope EvidenceScope) (*Timeline, error) {
 					} else {
 						base.Kind, base.Content, base.Origin = EvFull, []byte(w.Content), "shell heredoc write"
 					}
+					base.Link = true
 					add(base)
 					continue
 				}
@@ -419,6 +423,7 @@ func (d *DB) CollectTimeline(scope EvidenceScope) (*Timeline, error) {
 						e = witness(e)
 						e.Origin += " under another spelling of the path, " + other
 					default:
+						e = witness(e)
 						e.Kind, e.Origin = EvOpaque, "changed under another spelling of the path, "+other
 						e.Content, e.Old, e.New = nil, "", ""
 					}
@@ -465,7 +470,7 @@ func RebuildAll(byPath map[string][]Evidence) []FileResult {
 // SeedEvidence is a full image the operator vouches for: a backup of the
 // file as it stood at `at`.
 func SeedEvidence(path string, body []byte, at time.Time, detail string) Evidence {
-	return Evidence{Time: at, Requested: at, Seq: -1, Path: filepath.Clean(path), Kind: EvFull,
+	return Evidence{Time: at, Requested: at, Seq: -1, Path: filepath.Clean(path), Kind: EvFull, Link: true,
 		Content: body, Origin: "operator seed (" + detail + ")", Seed: true}
 }
 
@@ -526,6 +531,7 @@ type claudeResult struct {
 		NumLines   int     `json:"numLines"`
 		StartLine  int     `json:"startLine"`
 		TotalLines int     `json:"totalLines"`
+		Truncated  bool    `json:"truncatedByTokenCap"`
 	} `json:"file"`
 }
 
@@ -540,15 +546,16 @@ func parseClaudeResult(r evidenceRow) *claudeResult {
 	return &cr
 }
 
-// witness strips evidence of the power to supply content. What it says
-// can still contradict the content built from elsewhere.
+// witness strips evidence of the power to extend the chain. A whole
+// image becomes a comparison, which can still contradict the content
+// built from elsewhere.
 func witness(e Evidence) Evidence {
 	if e.Kind == EvFull {
 		e.Kind, e.StartLine, e.Lines = EvCheck, 1, strings.Split(string(e.Content), "\n")
 		e.TotalLines = len(e.Lines)
 		e.Content = nil
 	}
-	e.CheckOnly = true
+	e.Link = false
 	return e
 }
 
@@ -582,7 +589,8 @@ func readEvidence(base Evidence, r evidenceRow) Evidence {
 			if f.FilePath != "" {
 				base.Path = resolvePath(f.FilePath, r.cwd)
 			}
-			if f.Content == nil || f.StartLine < 1 || f.NumLines < 1 || f.TotalLines < f.NumLines || f.StartLine > f.TotalLines-f.NumLines+1 {
+			if f.Content == nil || f.StartLine < 1 || f.NumLines < 1 || f.TotalLines < f.NumLines || f.StartLine > f.TotalLines-f.NumLines+1 ||
+				len(strings.Split(*f.Content, "\n")) != f.NumLines {
 				return as(EvOpaque, "incomplete or inconsistent Read result")
 			}
 			lines := strings.Split(*f.Content, "\n")
@@ -591,27 +599,26 @@ func readEvidence(base Evidence, r evidenceRow) Evidence {
 					return as(EvOpaque, "Read may contain truncated lines")
 				}
 			}
-			if f.StartLine == 1 && f.NumLines == f.TotalLines && len(lines) == f.TotalLines {
-				base.Content, base.TextOnly = []byte(*f.Content), true
+			if f.StartLine == 1 && f.NumLines == f.TotalLines && !f.Truncated {
+				base.Content, base.TextOnly, base.Link = []byte(*f.Content), true, true
 				return as(EvFull, "Read (whole file)")
 			}
 			base.StartLine, base.Lines, base.TotalLines = f.StartLine, lines, f.TotalLines
-			if len(lines) != f.NumLines {
-				// content and line count disagree; keep it as a weak check
-				base.TotalLines = 0
-			}
 			return as(EvCheck, "Read (part of the file)")
 		}
 	}
 
 	// Grok read_file: "N→first line\nsecond line…". No total, and the
-	// final newline is not recorded, so it can check but never be a base.
+	// final newline is not recorded, so it can compare but never be a base.
 	if m := readChunkRe.FindStringSubmatchIndex(r.resText.String); m != nil && m[0] == 0 {
 		var n int
 		fmt.Sscanf(r.resText.String[m[2]:m[3]], "%d", &n)
+		// Every line is compared, the last one too: one that was cut
+		// short lowers the verdict, which is the safe mistake. Only the
+		// empty tail a final newline leaves is dropped.
 		lines := strings.Split(r.resText.String[m[1]:], "\n")
-		if len(lines) > 1 {
-			lines = lines[:len(lines)-1] // the last line may be cut or be the final newline
+		if len(lines) > 1 && lines[len(lines)-1] == "" {
+			lines = lines[:len(lines)-1]
 		}
 		base.StartLine, base.Lines = n, lines
 		return as(EvCheck, "read_file")
@@ -689,15 +696,15 @@ func fileToolEvidence(base Evidence, r evidenceRow) []Evidence {
 		e.Origin = r.tool
 		switch op.Kind {
 		case KindWrite:
-			e.Kind, e.Content = EvFull, op.Body
+			e.Kind, e.Content, e.Link = EvFull, op.Body, true
 		case KindPatch:
 			if _, _, _, ok := strictPatch(input); !ok {
 				e.Kind, e.Origin = EvOpaque, r.tool+" has incomplete edit fields"
 				break
 			}
-			e.Kind, e.Old, e.New, e.ReplaceAll = EvDelta, op.OldString, op.NewString, replaceAll
+			e.Kind, e.Old, e.New, e.ReplaceAll, e.Link = EvDelta, op.OldString, op.NewString, replaceAll, true
 		case KindDelete:
-			e.Kind = EvAbsent
+			e.Kind, e.Link = EvAbsent, true
 		default:
 			e.Kind, e.Origin = EvOpaque, r.tool+" made a change of an unknown kind"
 		}
@@ -710,7 +717,7 @@ func claudeFileEvidence(base Evidence, r evidenceRow, input []byte, cr *claudeRe
 	var out []Evidence
 	if r.tool == "Write" {
 		e := base
-		e.Kind, e.Origin = EvFull, "Write"
+		e.Kind, e.Origin, e.Link = EvFull, "Write", true
 		switch {
 		case cr.Content != nil:
 			e.Content = []byte(*cr.Content)
@@ -723,9 +730,11 @@ func claudeFileEvidence(base Evidence, r evidenceRow, input []byte, cr *claudeRe
 		}
 		return []Evidence{e}
 	}
-	if cr.OriginalFile != nil {
+	// Claude leaves a large pre-image out, sometimes as "" beside a hunk
+	// far down the file, so an empty one says nothing.
+	if cr.OriginalFile != nil && *cr.OriginalFile != "" {
 		e := base
-		e.Kind, e.Content, e.Origin = EvFull, []byte(*cr.OriginalFile), r.tool+" pre-image"
+		e.Kind, e.Content, e.Origin, e.Link = EvFull, []byte(*cr.OriginalFile), r.tool+" pre-image", true
 		// Recorded by the same reader as Read; assume the same loss.
 		e.TextOnly = true
 		out = append(out, e)
@@ -742,6 +751,7 @@ func claudeFileEvidence(base Evidence, r evidenceRow, input []byte, cr *claudeRe
 			if old, new, _, ok := strictPatch(input); ok {
 				d := base
 				d.Kind, d.Old, d.New, d.ReplaceAll, d.Origin = EvDelta, old, new, inputBool(input, "replace_all"), r.tool
+				d.Link = true
 				deltas = []Evidence{d}
 			}
 		}
@@ -755,7 +765,7 @@ func claudeFileEvidence(base Evidence, r evidenceRow, input []byte, cr *claudeRe
 
 		// The result holds the edit as applied, which differs from the
 		// request when the user amended it at the prompt.
-		d.Kind, d.Old, d.New, d.Origin = EvDelta, *cr.OldString, *cr.NewString, r.tool
+		d.Kind, d.Old, d.New, d.Origin, d.Link = EvDelta, *cr.OldString, *cr.NewString, r.tool, true
 		d.ReplaceAll = inputBool(input, "replace_all")
 		if cr.ReplaceAll != nil {
 			d.ReplaceAll = *cr.ReplaceAll
@@ -766,16 +776,21 @@ func claudeFileEvidence(base Evidence, r evidenceRow, input []byte, cr *claudeRe
 		c := base
 
 		c.Kind, c.StartLine, c.Origin = EvCheck, h.NewStart, r.tool+" result hunk"
+		whole := h.NewStart >= 1
 		for _, l := range h.Lines {
-			if l == "" || l[0] == '-' || l[0] == '\\' {
-				continue
+			switch {
+			case l == "":
+				whole = false
+			case l[0] == ' ' || l[0] == '+':
+				c.Lines = append(c.Lines, l[1:])
+			case l[0] != '-' && l[0] != '\\':
+				whole = false
 			}
-			c.Lines = append(c.Lines, l[1:])
 		}
-
-		if len(c.Lines) == 0 {
-			// Nothing but removals: the edit left the file empty.
-			c.StartLine, c.Lines, c.TotalLines = 1, []string{""}, 1
+		// A hunk with no surviving line, or one that cannot be read, has
+		// nothing to compare. It does not show that the file is empty.
+		if !whole || len(c.Lines) == 0 {
+			c.Kind, c.Lines, c.Origin = EvOpaque, nil, r.tool+" result hunk that cannot be compared"
 		}
 		out = append(out, c)
 	}
@@ -810,6 +825,7 @@ func multiEditEvidence(base Evidence, input []byte) []Evidence {
 			e.Kind, e.Origin = EvOpaque, "incomplete MultiEdit edit"
 		} else {
 			e.Kind, e.Old, e.New, e.ReplaceAll, e.Origin = EvDelta, old, new, inputBool(ed, "replace_all"), "MultiEdit"
+			e.Link = true
 		}
 		out = append(out, e)
 	}
@@ -835,7 +851,7 @@ func patchEvidence(base Evidence, r evidenceRow) []Evidence {
 			e.Path = resolvePath(strings.TrimSpace(path), r.cwd)
 			e.Kind, e.Origin = EvOpaque, "apply_patch: update, move or unconfirmed result"
 			if valid && prefix == "*** Delete File: " {
-				e.Kind, e.Origin = EvAbsent, "apply_patch delete"
+				e.Kind, e.Origin, e.Link = EvAbsent, "apply_patch delete", true
 			}
 			if valid && prefix == "*** Add File: " {
 				var body strings.Builder
@@ -845,7 +861,7 @@ func patchEvidence(base Evidence, r evidenceRow) []Evidence {
 					body.WriteByte('\n')
 				}
 				if j > i+1 && j < len(lines) && strings.HasPrefix(lines[j], "*** ") {
-					e.Kind, e.Content, e.Origin = EvFull, []byte(body.String()), "apply_patch add"
+					e.Kind, e.Content, e.Origin, e.Link = EvFull, []byte(body.String()), "apply_patch add", true
 				}
 			}
 			out = append(out, e)

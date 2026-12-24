@@ -40,14 +40,15 @@ func cmdReplayFiles(args []string) {
 Rebuild files from what the transcripts record, into a quarantine tree,
 and say for each file how far the result can be trusted:
 
-  complete  a full image of the file is recorded (a Write, a whole-file
-            Read, the pre-image an Edit result carries, a quoted heredoc,
-            or your --seed-from copy) and every later change is an edit
-            that applied cleanly. This is the file as of the time shown.
+  complete  a whole image of the file is recorded (a Write, a quoted
+            heredoc, an apply_patch add or your --seed-from copy) and every
+            later change is an edit that applied cleanly. This is the file
+            as of the time shown.
   complete-text
-            as complete, but the base is a Read, which records lines and
-            not carriage returns: a CRLF file comes back with LF. A
-            byte-order mark is not recorded either.
+            as complete, but the base is a whole-file Read or the pre-image
+            an Edit result carries, which record lines and not carriage
+            returns: a CRLF file comes back with LF. A byte-order mark is
+            not recorded either.
   partial   content was produced, but something is unaccounted for: a
             shell command that may have changed the file, an edit that
             did not apply, a result that disagrees. Compare before use.
@@ -56,6 +57,9 @@ and say for each file how far the result can be trusted:
             generators and tools change files without naming them.
   none      the transcripts mention the file but hold no full image.
   deleted   the last thing recorded is its removal.
+
+Partial reads, Grok reads, other spellings of the path and other sessions
+(with --session) can lower a verdict. They never raise one or add content.
 
 Use an empty --out directory. Read <out>/manifest.tsv first.
 Verdicts cover indexed activity only. Unresolved commands can lower
