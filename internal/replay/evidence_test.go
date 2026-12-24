@@ -81,7 +81,7 @@ func TestRebuildShellChangeLowersVerdictUntilSeenWhole(t *testing.T) {
 		t.Fatalf("reasons=%v", r.Reasons)
 	}
 
-	evs = append(evs, full(4, "A\nb\nz\n", "Read (whole file)"), delta(5, "z", "Z"))
+	evs = append(evs, full(4, "A\nb\nz\n", "Write"), delta(5, "z", "Z"))
 	r = Rebuild(evPath, evs)
 	if r.Verdict != VerdictComplete || string(r.Content) != "A\nb\nZ\n" {
 		t.Fatalf("verdict=%s content=%q reasons=%v", r.Verdict, r.Content, r.Reasons)
@@ -129,12 +129,12 @@ func TestRebuildJoinsPartialReadsOnlyWhenNothingChangedBetween(t *testing.T) {
 	rest := evAt(3, Evidence{Kind: EvCheck, StartLine: 3, Lines: []string{"c", ""}, TotalLines: 4, Origin: "Read (part of the file)"})
 
 	r := Rebuild(evPath, []Evidence{first, rest})
-	if r.Verdict != VerdictComplete || string(r.Content) != "a\nb\nc\n" {
+	if r.Verdict != VerdictCompleteText || string(r.Content) != "a\nb\nc\n" {
 		t.Fatalf("joined reads: verdict=%s content=%q", r.Verdict, r.Content)
 	}
 
 	r = Rebuild(evPath, []Evidence{first, opaque(2), rest})
-	if r.Verdict == VerdictComplete {
+	if r.Verdict == VerdictComplete || r.Verdict == VerdictCompleteText {
 		t.Fatal("reads either side of an unrecorded change were joined into a complete file")
 	}
 }
@@ -171,5 +171,22 @@ func TestRebuildSeedAloneIsNotComplete(t *testing.T) {
 	r = Rebuild(evPath, []Evidence{seed, opaque(1)})
 	if r.Verdict != VerdictPartial {
 		t.Fatalf("seed then an unrecorded change: verdict=%s", r.Verdict)
+	}
+}
+
+// Seen 2026-12-24: two files rebuilt from whole-file Reads differed from
+// disk by 29 and 30 carriage returns. A Read is the right text, not the
+// right bytes, and the verdict says which.
+func TestRebuildReadBaseIsTextComplete(t *testing.T) {
+	read := full(1, "a\nb\n", "Read (whole file)")
+	read.TextOnly = true
+	r := Rebuild(evPath, []Evidence{read, delta(2, "b", "B")})
+	if r.Verdict != VerdictCompleteText || string(r.Content) != "a\nB\n" {
+		t.Fatalf("verdict=%s content=%q", r.Verdict, r.Content)
+	}
+	// A later byte-exact image restores the stronger verdict.
+	r = Rebuild(evPath, []Evidence{read, full(3, "x\n", "Write")})
+	if r.Verdict != VerdictComplete {
+		t.Fatalf("after a Write: verdict=%s", r.Verdict)
 	}
 }

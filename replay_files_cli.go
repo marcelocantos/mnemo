@@ -44,6 +44,9 @@ and say for each file how far the result can be trusted:
             Read, the pre-image an Edit result carries, a quoted heredoc,
             or your --seed-from copy) and every later change is an edit
             that applied cleanly. This is the file as of the time shown.
+  complete-text
+            as complete, but the base is a Read, which records lines and
+            not carriage returns: a CRLF file comes back with LF.
   partial   content was produced, but something is unaccounted for: a
             shell command that may have changed the file, an edit that
             did not apply, a result that disagrees. Compare before use.
@@ -337,8 +340,8 @@ func runJudgedReplay(rdb *replay.DB, o judgedOpts) int {
 		_ = enc.Encode(files)
 		return 0
 	}
-	fmt.Printf("replay-files: %d files: %d complete, %d partial, %d seed-only, %d none, %d deleted\n", len(files),
-		counts[replay.VerdictComplete], counts[replay.VerdictPartial], counts[replay.VerdictSeedOnly],
+	fmt.Printf("replay-files: %d files: %d complete, %d complete-text, %d partial, %d seed-only, %d none, %d deleted\n", len(files),
+		counts[replay.VerdictComplete], counts[replay.VerdictCompleteText], counts[replay.VerdictPartial], counts[replay.VerdictSeedOnly],
 		counts[replay.VerdictNone], counts[replay.VerdictDeleted])
 	if o.dryRun {
 		fmt.Println("  dry run: nothing written")
@@ -360,7 +363,7 @@ func runJudgedReplay(rdb *replay.DB, o judgedOpts) int {
 		}
 	}
 	if counts[replay.VerdictPartial]+counts[replay.VerdictNone] > 0 {
-		fmt.Println("  only files marked complete are the file as it stood; compare the rest before using them")
+		fmt.Println("  only files marked complete (or complete-text) are the file as it stood; compare the rest before using them")
 	}
 	return 0
 }

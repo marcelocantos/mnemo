@@ -425,6 +425,7 @@ func readEvidence(base Evidence, r evidenceRow) []Evidence {
 		}
 		if whole {
 			base.Kind, base.Content, base.Origin = EvFull, []byte(f.Content), "Read (whole file)"
+			base.TextOnly = true
 			return []Evidence{base}
 		}
 		base.StartLine, base.Lines, base.TotalLines, base.Origin = f.StartLine, lines, f.TotalLines, "Read (part of the file)"
@@ -543,6 +544,8 @@ func claudeFileEvidence(base Evidence, r evidenceRow, input []byte, cr *claudeRe
 	if cr.OriginalFile != nil {
 		e := base
 		e.Kind, e.Content, e.Origin = EvFull, []byte(*cr.OriginalFile), r.tool+" pre-image"
+		// Recorded by the same reader as Read; assume the same loss.
+		e.TextOnly = true
 		out = append(out, e)
 	}
 	if r.tool == "MultiEdit" || cr.OldString == nil || cr.NewString == nil {

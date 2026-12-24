@@ -36,6 +36,12 @@ import (
 // A file is Complete only when a full image is known and every later
 // piece of evidence is a delta that applied cleanly and agreed with
 // every check. Anything else is Partial or None, with the reasons.
+//
+// Complete means consistent with everything recorded. It cannot mean
+// more: a program that changes a file without a tool call or command
+// naming it leaves no trace here. The shell reader lowers a verdict for
+// every such program it knows of (shell.go), and a seed with nothing
+// recorded after it is SeedOnly, never Complete.
 
 // EvidenceKind classifies one observation about a file.
 type EvidenceKind string
@@ -67,6 +73,11 @@ type Evidence struct {
 	// Seed marks a full image supplied by the operator, not seen in a
 	// transcript.
 	Seed bool
+	// TextOnly marks a full image that is exact in its lines but not
+	// necessarily in its bytes. Claude's Read returns LF where the file
+	// has CRLF or bare CR, so a file rebuilt from a Read is the right
+	// text with line endings that may differ from the original.
+	TextOnly bool
 
 	Content []byte // EvFull
 
@@ -90,6 +101,10 @@ const (
 	// VerdictComplete: a full image is known and every later change is
 	// accounted for. The content is the file as of AsOf.
 	VerdictComplete Verdict = "complete"
+	// VerdictCompleteText: as Complete, except that the base came from a
+	// Read, which does not record carriage returns. Every line is right;
+	// a file that used CRLF comes back with LF.
+	VerdictCompleteText Verdict = "complete-text"
 	// VerdictSeedOnly: the content is the operator's seed and the
 	// transcripts record nothing about the file after it. That is not
 	// evidence the file stayed the same: programs change files without
@@ -149,6 +164,7 @@ func Rebuild(path string, evs []Evidence) FileResult {
 		complete bool   // content is the file exactly, as of the last evidence
 		deleted  bool
 		seedOnly bool // content is a seed with nothing recorded after it
+		textOnly bool // the base is exact in lines, not necessarily in bytes
 		// pending collects partial reads taken with no change between
 		// them, which together may cover the whole file.
 		pending = newCoverage()
@@ -163,6 +179,7 @@ func Rebuild(path string, evs []Evidence) FileResult {
 		}
 		have, complete, deleted = true, true, false
 		content = body
+		textOnly = e.TextOnly
 		r.Base, r.BaseTime = e.Origin, e.Time
 		// A full image supersedes every earlier gap.
 		if len(r.Reasons) > 0 {
@@ -236,6 +253,7 @@ func Rebuild(path string, evs []Evidence) FileResult {
 			if !have {
 				if full, ok := pending.add(e); ok {
 					e.Origin += " (partial reads joined)"
+					e.TextOnly = true
 					setFull(e, full)
 				}
 				continue
@@ -256,6 +274,9 @@ func Rebuild(path string, evs []Evidence) FileResult {
 	case have && complete && seedOnly:
 		r.Verdict = VerdictSeedOnly
 		r.Notes = append(r.Notes, "nothing about this file is recorded after the seed; files are also changed by programs that never name them")
+	case have && complete && textOnly:
+		r.Verdict = VerdictCompleteText
+		r.Notes = append(r.Notes, "the base is a Read, which does not record carriage returns: the lines are exact, CRLF line endings are not")
 	case have && complete:
 		r.Verdict = VerdictComplete
 	case have:

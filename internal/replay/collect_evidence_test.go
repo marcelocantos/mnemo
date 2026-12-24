@@ -126,8 +126,8 @@ func TestCollectEvidenceJudgesEachFile(t *testing.T) {
 	}{
 		{"written", replay.VerdictComplete, "one\nTWO\n", ""},
 		{"edit-only", replay.VerdictNone, "", "no base"},
-		{"pre-image", replay.VerdictComplete, "a\nB\nc\n", ""},
-		{"read-whole", replay.VerdictComplete, "x\nY\n", ""},
+		{"pre-image", replay.VerdictCompleteText, "a\nB\nc\n", ""},
+		{"read-whole", replay.VerdictCompleteText, "x\nY\n", ""},
 		{"read-part", replay.VerdictNone, "", "no base"},
 		{"heredoc", replay.VerdictComplete, "hello\n", ""},
 		{"then-sed", replay.VerdictPartial, "k=1\n", "sed"},
@@ -145,7 +145,7 @@ func TestCollectEvidenceJudgesEachFile(t *testing.T) {
 		if w.reason != "" && !strings.Contains(strings.Join(r.Reasons, "\n"), w.reason) {
 			t.Errorf("%s: reasons %v do not mention %q", w.name, r.Reasons, w.reason)
 		}
-		if w.verdict == replay.VerdictComplete && len(r.Reasons) != 0 {
+		if (w.verdict == replay.VerdictComplete || w.verdict == replay.VerdictCompleteText) && len(r.Reasons) != 0 {
 			t.Errorf("%s: complete with reasons %v", w.name, r.Reasons)
 		}
 	}

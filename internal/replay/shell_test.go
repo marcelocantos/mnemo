@@ -58,6 +58,11 @@ func TestShellTouches(t *testing.T) {
 		{"script after and", "true && python3 -c \"open('main.go','w')\"", "", true, false},
 		{"git restore of the file", "git -C /repo checkout -- cmd/main.go", "", true, true},
 
+		// Seen 2026-12-24: sed -i on $S/live.cjs after a heredoc wrote it.
+		{"variable directory", "S=/repo/cmd; sed -i.bak 's/a/b/' $S/main.go", "", true, false},
+		{"braced variable directory", "sed -i '' 's/a/b/' \"${ROOT}/cmd/main.go\"", "", true, false},
+		{"home-relative", "sed -i '' 's/a/b/' ~/proj/cmd/main.go", "", true, false},
+
 		{"another main.go", "sed -i '' 's/a/b/' internal/other/main.go", "", false, false},
 		{"another absolute", "rm /elsewhere/cmd/main.go", "", false, false},
 		{"longer name", "rm notmain.go main.go.bak", "", false, false},

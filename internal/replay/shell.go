@@ -587,6 +587,11 @@ func mentions(text, path, base string) bool {
 		if start < i && text[i-1] != '/' {
 			continue // base is the tail of a longer name
 		}
+		if start > 0 && (text[start-1] == '$' || text[start-1] == '}' || text[start-1] == ')' || text[start-1] == '~') {
+			// $DIR/name, ${DIR}/name, $(cmd)/name, ~/name: the directory
+			// is not spelled out, so it may be the file's.
+			return true
+		}
 		for strings.HasPrefix(tok, "./") {
 			tok = tok[2:]
 		}
