@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/marcelocantos/mnemo/internal/replay"
 	"github.com/marcelocantos/mnemo/internal/storetest"
@@ -151,5 +152,43 @@ func TestCollectEvidenceJudgesEachFile(t *testing.T) {
 	}
 	if r := got["written"]; r.ChecksPassed != 1 {
 		t.Errorf("written: the edit result's hunk was not checked (checks=%d)", r.ChecksPassed)
+	}
+}
+
+func TestTimelineSpanningCallAndWorktreeAmbiguity(t *testing.T) {
+	dir := t.TempDir()
+	cwd := filepath.Join(dir, "worktree")
+	path := filepath.Join(cwd, "settings")
+	tr := &transcript{entries: []map[string]any{storetest.MetaMsg("user", "go", "2026-12-24T08:00:00Z", cwd, "master")}}
+	tr.call("Bash", map[string]any{"command": "python3 generate.py"}, nil)
+	tr.entries[2]["timestamp"] = "2026-12-24T08:00:20Z"
+	tr.call("Write", map[string]any{"file_path": "settings", "content": "possible"}, nil)
+	tr.call("Write", map[string]any{"file_path": path, "content": "confirmed"}, nil)
+	tr.entries[5]["timestamp"] = "2026-12-24T08:00:21Z"
+	tr.entries[6]["timestamp"] = "2026-12-24T08:00:22Z"
+	storetest.WriteJSONL(t, dir, "repo", "replay-spanning", tr.entries)
+	s := storetest.NewStore(t, dir)
+	if err := s.IngestAll(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := replay.OpenReadOnly(s.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	at := func(sec int) time.Time { return time.Date(2026, 12, 24, 8, 0, sec, 0, time.UTC) }
+	since, until := at(2), at(23)
+	h, err := replay.NewDB(db).CollectTimeline(replay.EvidenceScope{Since: &since, Until: &until, Paths: []string{path}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := at(10)
+	r := replay.Rebuild(path, h.Window(path, &since, &end))
+	if r.Verdict != replay.VerdictPartial || string(r.Content) != "possible" || !strings.Contains(strings.Join(r.Reasons, " "), "cutoff") {
+		t.Fatalf("mid-call: %+v", r)
+	}
+	r = replay.Rebuild(path, h.Window(path, &since, &until))
+	if r.Verdict != replay.VerdictComplete || string(r.Content) != "confirmed" {
+		t.Fatalf("after later Write: %+v", r)
 	}
 }

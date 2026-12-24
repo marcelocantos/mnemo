@@ -16,11 +16,12 @@
 //	unseeded  nothing is supplied; replay must find the whole file in
 //	          the transcripts.
 //
-// Scoring against the truth is left to the caller (scripts/replay-eval-score.py)
-// so the same outputs can be scored more than one way.
+// Supplied truth files are scored byte for byte and after normalising
+// line endings. A false complete verdict makes the run fail.
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -42,19 +43,21 @@ type evalCase struct {
 }
 
 type evalResult struct {
-	ID       string         `json:"id"`
-	Mode     string         `json:"mode"`
-	Produced bool           `json:"produced"`
-	OutFile  string         `json:"out_file,omitempty"`
-	Verdict  string         `json:"verdict"`
-	Reasons  []string       `json:"reasons,omitempty"`
-	Ops      int            `json:"ops"`
-	Applied  int            `json:"applied"`
-	Skipped  map[string]int `json:"skipped,omitempty"`
-	Keys     int            `json:"keys"`
-	Kinds    map[string]int `json:"kinds,omitempty"`
-	Base     string         `json:"base,omitempty"`
-	Err      string         `json:"err,omitempty"`
+	Exact     *bool          `json:"exact,omitempty"`
+	TextExact *bool          `json:"text_exact,omitempty"`
+	ID        string         `json:"id"`
+	Mode      string         `json:"mode"`
+	Produced  bool           `json:"produced"`
+	OutFile   string         `json:"out_file,omitempty"`
+	Verdict   string         `json:"verdict"`
+	Reasons   []string       `json:"reasons,omitempty"`
+	Ops       int            `json:"ops"`
+	Applied   int            `json:"applied"`
+	Skipped   map[string]int `json:"skipped,omitempty"`
+	Keys      int            `json:"keys"`
+	Kinds     map[string]int `json:"kinds,omitempty"`
+	Base      string         `json:"base,omitempty"`
+	Err       string         `json:"err,omitempty"`
 }
 
 func main() {
@@ -83,6 +86,15 @@ func main() {
 	must(err)
 	var maxEnd time.Time
 	for _, c := range cases {
+		if !filepath.IsLocal(c.ID) || c.ID == "." || filepath.Base(c.ID) != c.ID || !filepath.IsAbs(c.Abs) || filepath.Clean(c.Abs) != c.Abs || c.End == "" {
+			must(fmt.Errorf("invalid case %q", c.ID))
+		}
+		if c.BaseFile != "" && (c.Start == "" || parseTime(c.Start).After(parseTime(c.End))) {
+			must(fmt.Errorf("invalid base time for %q", c.ID))
+		}
+		if c.BaseFile != "" && parseTime(c.Start).Before(floorT) {
+			floorT = parseTime(c.Start)
+		}
 		if t := parseTime(c.End); t.After(maxEnd) {
 			maxEnd = t
 		}
@@ -107,20 +119,58 @@ func main() {
 		floorT.Format(time.RFC3339), maxEnd.Format(time.RFC3339), time.Since(t0).Round(time.Second))
 
 	var results []evalResult
+	failed := false
 	for _, c := range cases {
 		for _, mode := range []string{"seeded", "unseeded"} {
 			dir := filepath.Join(*work, c.ID+"-"+mode)
-			must(os.MkdirAll(dir, 0o755))
+			if mode == "seeded" && c.BaseFile == "" {
+				continue
+			}
+			must(os.Mkdir(dir, 0o700))
 			r := src.rebuild(c, mode, dir)
 			r.ID, r.Mode = c.ID, mode
+			if r.Err != "" {
+				failed = true
+			}
+			if r.Produced && c.TruthFile != "" {
+				got, err := os.ReadFile(r.OutFile)
+				must(err)
+				want, err := os.ReadFile(c.TruthFile)
+				must(err)
+				if !r.score(got, want) {
+					failed = true
+				}
+			}
 			results = append(results, r)
 		}
 	}
 	sort.SliceStable(results, func(i, j int) bool { return results[i].ID < results[j].ID })
 	enc, err := json.MarshalIndent(results, "", " ")
 	must(err)
-	must(os.WriteFile(*out, enc, 0o644))
+	f, err := os.OpenFile(*out, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	must(err)
+	_, err = f.Write(enc)
+	must(err)
+	must(f.Close())
 	fmt.Fprintf(os.Stderr, "%d results -> %s\n", len(results), *out)
+	if failed {
+		must(fmt.Errorf("rebuild errors or incorrect complete verdicts, see results"))
+	}
+}
+
+func (r *evalResult) score(got, want []byte) bool {
+	normalize := func(b []byte) []byte {
+		return bytes.ReplaceAll(bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n")), []byte("\r"), []byte("\n"))
+	}
+	exact, textExact := bytes.Equal(got, want), bytes.Equal(normalize(got), normalize(want))
+	r.Exact, r.TextExact = &exact, &textExact
+	switch replay.Verdict(r.Verdict) {
+	case replay.VerdictComplete:
+		return exact
+	case replay.VerdictCompleteText:
+		return textExact
+	}
+	return true
 }
 
 type rebuilder interface {

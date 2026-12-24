@@ -9,21 +9,9 @@ import (
 	"strings"
 )
 
-// Shell commands are where most file changes happen (in the two days
-// before 2026-12-24, Claude sessions ran about 27,000 shell commands
-// against 337 Write and Edit calls), and a shell command does not say
-// what it changed. This file reads a command for the two things that can
-// be said about it without running it:
-//
-//   - a quoted heredoc redirected to a file is a full write (or an
-//     append) whose bytes are in the command;
-//   - any other command that names a file and is not plainly read-only
-//     may have changed it, as may a git command that rewrites the work
-//     tree. Those do not tell us the new content; they tell us that what
-//     we had is no longer certain.
-//
-// Nothing here guesses at content. An unrecognised command lowers a
-// verdict; it never raises one.
+// ShellScan is a heuristic for finding paths worth snapshotting. It cannot
+// prove absence of writes. Only a small literal subset of shell syntax can
+// be trusted by replay. Everything else may change even an unnamed file.
 
 // HeredocWrite is a file write whose content is spelled out in a command.
 type HeredocWrite struct {
@@ -34,11 +22,13 @@ type HeredocWrite struct {
 
 var (
 	// cat > path <<'EOF'   or   cat <<'EOF' > path
-	heredocA = regexp.MustCompile(`^(.*?)\bcat\s*(>>?)\s*(\S+)\s*<<-?\s*(?:'(\w+)'|"(\w+)")\s*$`)
-	heredocB = regexp.MustCompile(`^(.*?)\bcat\s*<<-?\s*(?:'(\w+)'|"(\w+)")\s*(>>?)\s*(\S+)\s*$`)
+	heredocA = regexp.MustCompile(`^(.*?)\bcat\s*(>>?)\s*(\S+)\s*<<\s*(?:'(\w+)'|"(\w+)")\s*$`)
+	heredocB = regexp.MustCompile(`^(.*?)\bcat\s*<<\s*(?:'(\w+)'|"(\w+)")\s*(>>?)\s*(\S+)\s*$`)
 	// any heredoc opener, quoted or not
-	heredocAny = regexp.MustCompile(`<<-?\s*['"]?(\w+)['"]?`)
-	cdPrefix   = regexp.MustCompile(`^\s*cd\s+(\S+)\s*&&\s*$`)
+	heredocAny    = regexp.MustCompile(`<<-?\s*['"]?(\w+)['"]?`)
+	cdPrefix      = regexp.MustCompile(`^\s*cd\s+([a-zA-Z0-9_./-]+)\s*&&\s*$`)
+	mkdirPrefix   = regexp.MustCompile(`^\s*mkdir -p /[a-zA-Z0-9_./-]+\s*&&\s*$`)
+	literalTarget = regexp.MustCompile(`^[a-zA-Z0-9_./-]+$`)
 )
 
 // HeredocWrites returns the writes in cmd that are certain: `cat` with a
@@ -46,54 +36,45 @@ var (
 // that is absolute, or relative to a `cd <absolute> &&` on the same line.
 // Everything else is left to ShellTouches.
 func HeredocWrites(cmd string) []HeredocWrite {
-	var out []HeredocWrite
-	lines := strings.Split(cmd, "\n")
-	for i := 0; i < len(lines); i++ {
-		var prefix, redir, target, delim string
-		if m := heredocA.FindStringSubmatch(lines[i]); m != nil {
-			prefix, redir, target, delim = m[1], m[2], m[3], m[4]+m[5]
-		} else if m := heredocB.FindStringSubmatch(lines[i]); m != nil {
-			prefix, delim, redir, target = m[1], m[2]+m[3], m[4], m[5]
-		} else {
-			continue
-		}
-		end := -1
-		for j := i + 1; j < len(lines); j++ {
-			if lines[j] == delim {
-				end = j
-				break
-			}
-		}
-		if end < 0 {
-			continue
-		}
-		body := strings.Join(lines[i+1:end], "\n")
-		if end > i+1 {
-			body += "\n"
-		}
-		i = end
-		path, ok := certainPath(prefix, target)
-		if !ok {
-			continue
-		}
-		out = append(out, HeredocWrite{Path: path, Content: body, Append: redir == ">>"})
+	lines := strings.Split(strings.TrimSuffix(cmd, "\n"), "\n")
+	if len(lines) < 2 {
+		return nil
 	}
-	return out
+	var prefix, redir, target, delim string
+	if m := heredocA.FindStringSubmatch(lines[0]); m != nil {
+		prefix, redir, target, delim = m[1], m[2], m[3], m[4]+m[5]
+	} else if m := heredocB.FindStringSubmatch(lines[0]); m != nil {
+		prefix, delim, redir, target = m[1], m[2]+m[3], m[4], m[5]
+	} else {
+		return nil
+	}
+	path, ok := certainPath(prefix, target)
+	if !ok || lines[len(lines)-1] != delim {
+		return nil
+	}
+	var body strings.Builder
+	for _, line := range lines[1 : len(lines)-1] {
+		if line == delim {
+			return nil
+		}
+		body.WriteString(line)
+		body.WriteByte('\n')
+	}
+	return []HeredocWrite{{Path: path, Content: body.String(), Append: redir == ">>"}}
 }
 
 // certainPath resolves a redirect target only when the command itself
 // fixes where it points.
 func certainPath(prefix, target string) (string, bool) {
-	target = strings.Trim(target, `"'`)
-	if target == "" || strings.ContainsAny(target, "$`*?~{}()<>|;&\\") {
+	if !literalTarget.MatchString(target) || strings.Contains(target, "..") {
 		return "", false
 	}
-	if filepath.IsAbs(target) {
+	if filepath.IsAbs(target) && (strings.TrimSpace(prefix) == "" || mkdirPrefix.MatchString(prefix) || cdPrefix.MatchString(prefix)) {
 		return filepath.Clean(target), true
 	}
 	if m := cdPrefix.FindStringSubmatch(prefix); m != nil {
 		dir := strings.Trim(m[1], `"'`)
-		if filepath.IsAbs(dir) && !strings.ContainsAny(dir, "$`*?~{}()<>|;&\\") {
+		if filepath.IsAbs(dir) && !strings.Contains(dir, "..") {
 			return filepath.Clean(filepath.Join(dir, target)), true
 		}
 	}
@@ -651,4 +632,38 @@ func (s *ShellScan) NamedPaths() []string {
 		}
 	}
 	return out
+}
+
+// plainInspection recognises only literal, non-writing pipelines. Shell
+// expansion, redirection, hooks, builds and arbitrary programs are unknown.
+// A literal substitution with one explicit absolute target cannot run
+// another program or write a second file via sed's w command.
+var singleSubstitution = regexp.MustCompile(`^sed -i '' 's/[a-zA-Z0-9_=.-]+/[a-zA-Z0-9_=.-]*/g?' (/[a-zA-Z0-9_./-]+)$`)
+
+var inspectionSyntax = regexp.MustCompile(`^[a-zA-Z0-9_./= :\t,|&-]+$`)
+var inspectionSeparator = regexp.MustCompile(`&&|\|\|?\s*`)
+
+func plainInspection(cmd string) bool {
+	if !inspectionSyntax.MatchString(cmd) || strings.Contains(strings.ReplaceAll(cmd, "&&", ""), "&") {
+		return false
+	}
+	for _, part := range inspectionSeparator.Split(cmd, -1) {
+		w := strings.Fields(part)
+		if len(w) == 0 {
+			return false
+		}
+		switch w[0] {
+		case "cat", "wc", "head", "tail", "pwd", "ls", "grep", "echo", "true", "false":
+		case "git":
+			if len(w) > 2 && w[1] == "-C" {
+				w = w[2:]
+			}
+			if len(w) != 2 || w[1] != "status" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }

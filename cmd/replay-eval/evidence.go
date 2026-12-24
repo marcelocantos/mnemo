@@ -14,7 +14,7 @@ import (
 
 // evidenceSource is the judged rebuild.
 type evidenceSource struct {
-	byPath map[string][]replay.Evidence
+	timeline *replay.Timeline
 }
 
 func loadEvidence(db *sql.DB, since, until time.Time, cases []evalCase) (*evidenceSource, error) {
@@ -26,11 +26,11 @@ func loadEvidence(db *sql.DB, since, until time.Time, cases []evalCase) (*eviden
 			paths = append(paths, c.Abs)
 		}
 	}
-	byPath, err := replay.NewDB(db).CollectEvidence(replay.EvidenceScope{Since: &since, Until: &until, Paths: paths})
+	timeline, err := replay.NewDB(db).CollectTimeline(replay.EvidenceScope{Since: &since, Until: &until, Paths: paths})
 	if err != nil {
 		return nil, err
 	}
-	return &evidenceSource{byPath: byPath}, nil
+	return &evidenceSource{timeline: timeline}, nil
 }
 
 func (s *evidenceSource) rebuild(c evalCase, mode, dir string) evalResult {
@@ -46,13 +46,11 @@ func (s *evidenceSource) rebuild(c evalCase, mode, dir string) evalResult {
 		evs = append(evs, replay.SeedEvidence(c.Abs, body, start, "eval base"))
 	}
 	r.Kinds = map[string]int{}
-	for _, e := range s.byPath[c.Abs] {
-		if e.Requested.After(end) {
-			continue
-		}
-		if mode == "seeded" && !start.IsZero() && !e.Time.After(start) {
-			continue
-		}
+	var since *time.Time
+	if mode == "seeded" && !start.IsZero() {
+		since = &start
+	}
+	for _, e := range s.timeline.Window(c.Abs, since, &end) {
 		evs = append(evs, e)
 		r.Kinds[string(e.Kind)]++
 	}
@@ -67,7 +65,7 @@ func (s *evidenceSource) rebuild(c evalCase, mode, dir string) evalResult {
 	}
 	if res.Content != nil {
 		out := filepath.Join(dir, "out")
-		if err := os.WriteFile(out, res.Content, 0o644); err != nil {
+		if err := os.WriteFile(out, res.Content, 0o600); err != nil {
 			r.Err = err.Error()
 			return r
 		}

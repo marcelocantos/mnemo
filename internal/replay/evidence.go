@@ -24,7 +24,7 @@ import (
 //
 //	full    the whole file was seen or written (Write, a whole-file
 //	        Read, the pre-image an Edit result carries, a quoted heredoc)
-//	delta   an exact replacement (Edit, search_replace, apply_patch)
+//	delta   an exact replacement (Edit, search_replace, heredoc append)
 //	check   some lines were seen (a partial Read, the hunk an Edit
 //	        result reports)
 //	opaque  something may have changed the file in a way the transcript
@@ -37,11 +37,8 @@ import (
 // piece of evidence is a delta that applied cleanly and agreed with
 // every check. Anything else is Partial or None, with the reasons.
 //
-// Complete means consistent with everything recorded. It cannot mean
-// more: a program that changes a file without a tool call or command
-// naming it leaves no trace here. The shell reader lowers a verdict for
-// every such program it knows of (shell.go), and a seed with nothing
-// recorded after it is SeedOnly, never Complete.
+// Complete is relative to the indexed transcript. Unobserved changes
+// (e.g. an external editor) cannot be diagnosed from this input.
 
 // EvidenceKind classifies one observation about a file.
 type EvidenceKind string
@@ -61,15 +58,16 @@ type Evidence struct {
 	// tool was asked for. A command may change the file at any moment
 	// between the two, so a question about the file "as of T" must take
 	// in everything requested by T.
-	Time      time.Time
-	Requested time.Time
-	Seq       int64 // tie-break within a timestamp: transcript order
-	SessionID string
-	Source    string
-	ToolUseID string
-	Path      string
-	Kind      EvidenceKind
-	Origin    string // human-readable: "Write", "Read (whole file)", "shell: git checkout"
+	Time       time.Time
+	Requested  time.Time
+	Seq        int64 // one value per tool call, including all of its hunks
+	Unfinished bool  // no trustworthy end to the write interval
+	SessionID  string
+	Source     string
+	ToolUseID  string
+	Path       string
+	Kind       EvidenceKind
+	Origin     string // human-readable: "Write", "Read (whole file)", "shell: git checkout"
 	// Seed marks a full image supplied by the operator, not seen in a
 	// transcript.
 	Seed bool
@@ -92,6 +90,7 @@ type Evidence struct {
 	Lines      []string
 	TotalLines int
 	AtEOF      bool
+	CheckOnly  bool // outside the selected session, cannot contribute a base
 }
 
 // Verdict is the judgement on one rebuilt file.
@@ -190,90 +189,135 @@ func Rebuild(path string, evs []Evidence) FileResult {
 		pending.reset()
 	}
 
-	for _, e := range evs {
-		r.AsOf = e.Time
-		seedOnly = false
-		switch e.Kind {
-		case EvFull:
-			setFull(e, string(e.Content))
-			seedOnly = e.Seed
-
-		case EvAbsent:
-			have, complete, deleted = false, true, true
-			content = ""
-			r.Base, r.BaseTime = e.Origin, e.Time
-			r.Reasons = nil
-			pending.reset()
-
-		case EvDelta:
-			pending.reset()
-			if deleted {
-				deleted = false
-			}
-			if e.Append {
-				if !have {
-					gap(e, "%s appends to a file no full image of which is recorded", e.Origin)
-					continue
-				}
-				content += e.New
-				r.DeltasApplied++
-				continue
-			}
-			if e.Old == "" {
-				// An empty anchor creates the file (Grok search_replace).
-				if have && content != "" {
-					gap(e, "%s with an empty anchor on a file that already had content", e.Origin)
-					continue
-				}
-				setFull(e, e.New)
-				continue
-			}
-			if !have {
-				gap(e, "%s has no base: no full image of the file is recorded before it", e.Origin)
-				continue
-			}
-			n := strings.Count(content, e.Old)
-			switch {
-			case n == 0:
-				gap(e, "%s does not apply: its anchor is not in the replayed content", e.Origin)
-			case e.ReplaceAll:
-				content = strings.ReplaceAll(content, e.Old, e.New)
-				r.DeltasApplied++
-			case n > 1:
-				// The tool refuses a non-unique anchor, so the file it
-				// ran on was not this one.
-				content = strings.Replace(content, e.Old, e.New, 1)
-				gap(e, "%s anchor occurs %d times in the replayed content, so the base is not the file it ran on", e.Origin, n)
-			default:
-				content = strings.Replace(content, e.Old, e.New, 1)
-				r.DeltasApplied++
-			}
-
-		case EvCheck:
-			if !have {
-				if full, ok := pending.add(e); ok {
-					e.Origin += " (partial reads joined)"
-					e.TextOnly = true
-					setFull(e, full)
-				}
-				continue
-			}
-			if linesAgree(content, e) {
-				r.ChecksPassed++
-			} else {
-				gap(e, "%s disagrees with the replayed content", e.Origin)
-			}
-
-		case EvOpaque:
-			pending.reset()
-			gap(e, "%s", e.Origin)
+	// The result order is not the effect order when intervals overlap.
+	// Keep a tool's pre-image, edits and checks together. Apply doubt AFTER
+	// the whole call, so none of its own full images can clear it.
+	var prior time.Time
+	var unfinished *Evidence
+	for i := 0; i < len(evs); {
+		start := evs[i]
+		end := i + 1
+		for end < len(evs) && start.Seq != 0 && evs[end].Seq == start.Seq && evs[end].SessionID == start.SessionID && evs[end].ToolUseID == start.ToolUseID && evs[end].Time.Equal(start.Time) {
+			end++
 		}
+		req := start.Requested
+		if req.IsZero() {
+			req = start.Time
+		}
+		overlap := !prior.IsZero() && !req.After(prior)
+		for _, e := range evs[i:end] {
+			r.AsOf = e.Time
+			if e.Unfinished {
+				copy := e
+				unfinished = &copy
+			}
+			if e.Kind != EvCheck {
+				seedOnly = false
+			}
+			switch e.Kind {
+			case EvFull:
+				setFull(e, string(e.Content))
+				seedOnly = e.Seed
+
+			case EvAbsent:
+				have, complete, deleted = false, true, true
+				content = ""
+				r.Base, r.BaseTime = e.Origin, e.Time
+				r.Reasons = nil
+				pending.reset()
+
+			case EvDelta:
+				pending.reset()
+				if deleted {
+					deleted = false
+				}
+				if e.Append {
+					if !have {
+						gap(e, "%s appends to a file no full image of which is recorded", e.Origin)
+						continue
+					}
+					content += e.New
+					r.DeltasApplied++
+					continue
+				}
+				if e.Old == "" {
+					// An insertion without a known empty base is not a full image.
+					if !have || !complete || content != "" {
+						gap(e, "%s with an empty anchor without a known empty file", e.Origin)
+						continue
+					}
+					setFull(e, e.New)
+					continue
+				}
+				if !have {
+					gap(e, "%s has no base: no full image of the file is recorded before it", e.Origin)
+					continue
+				}
+				if textOnly && e.ReplaceAll && strings.ContainsAny(e.Old, "\r\n") {
+					gap(e, "%s replace_all depends on line endings not recorded by the base", e.Origin)
+				}
+				n := strings.Count(content, e.Old)
+				switch {
+				case n == 0:
+					gap(e, "%s does not apply: its anchor is not in the replayed content", e.Origin)
+				case e.ReplaceAll:
+					content = strings.ReplaceAll(content, e.Old, e.New)
+					r.DeltasApplied++
+				case n > 1 || strings.Index(content, e.Old) != strings.LastIndex(content, e.Old):
+					// The tool refuses a non-unique anchor, so the file it
+					// ran on was not this one.
+					content = strings.Replace(content, e.Old, e.New, 1)
+					gap(e, "%s anchor is ambiguous in the replayed content", e.Origin)
+				default:
+					content = strings.Replace(content, e.Old, e.New, 1)
+					r.DeltasApplied++
+				}
+
+			case EvCheck:
+				if !have {
+					if e.CheckOnly {
+						pending.reset()
+						continue
+					}
+					if e.TotalLines <= 0 && !e.AtEOF {
+						continue
+					}
+					if full, ok := pending.add(e); ok {
+						e.Origin += " (partial reads joined)"
+						e.TextOnly = true
+						setFull(e, full)
+					}
+					continue
+				}
+				if linesAgree(content, e) {
+					r.ChecksPassed++
+				} else {
+					gap(e, "%s disagrees with the replayed content", e.Origin)
+				}
+
+			case EvOpaque:
+				pending.reset()
+				deleted = false
+				gap(e, "%s", e.Origin)
+			}
+		}
+		if overlap {
+			pending.reset()
+			deleted = false
+			gap(start, "overlapping tool or seed times leave the order uncertain")
+		}
+		prior = start.Time
+		i = end
+	}
+	if unfinished != nil && complete {
+		deleted = false
+		gap(*unfinished, "a tool with no known finish may still have changed the file")
 	}
 
 	switch {
 	case have && complete && seedOnly:
 		r.Verdict = VerdictSeedOnly
-		r.Notes = append(r.Notes, "nothing about this file is recorded after the seed; files are also changed by programs that never name them")
+		r.Notes = append(r.Notes, "no change to this file is recorded after the seed; files are also changed by programs that never name them")
 	case have && complete && textOnly:
 		r.Verdict = VerdictCompleteText
 		r.Notes = append(r.Notes, "the base is a Read, which does not record carriage returns: the lines are exact, CRLF line endings are not")
@@ -304,7 +348,7 @@ func stamp(e Evidence) string {
 // position.
 func linesAgree(content string, e Evidence) bool {
 	if e.StartLine < 1 {
-		return true
+		return false
 	}
 	lines := strings.Split(content, "\n")
 	if e.TotalLines > 0 && e.TotalLines != len(lines) {
@@ -312,7 +356,7 @@ func linesAgree(content string, e Evidence) bool {
 	}
 	for i, want := range e.Lines {
 		idx := e.StartLine - 1 + i
-		if idx >= len(lines) || lines[idx] != want {
+		if idx < 0 || idx >= len(lines) || lines[idx] != want {
 			return false
 		}
 	}

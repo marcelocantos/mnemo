@@ -97,3 +97,16 @@ func TestShellWritersNaming(t *testing.T) {
 		t.Errorf("heredoc then sed: %d writers, want 2", n)
 	}
 }
+
+func TestNoSpeculativeShellWrites(t *testing.T) {
+	for _, cmd := range []string{
+		"false && cat > /tmp/x <<'E'\nwrong\nE",
+		"cat > /tmp/x <<-'E'\n\twrong\nE",
+		"cat > /tmp/x <<'E'\nwrong\nE\ntrue",
+		"echo $(generate)", "go test ./...", "git commit -am update", "make", "python3 generate.py", "sort -o file file", "git -C ../other checkout branch",
+	} {
+		if plainInspection(cmd) || len(HeredocWrites(cmd)) != 0 {
+			t.Errorf("trusted %q", cmd)
+		}
+	}
+}

@@ -47,9 +47,9 @@ evidence, ordered by when the tool finished:
 | Evidence | From |
 |----------|------|
 | full | `Write`; a whole-file `Read` (Claude records the line count, so "whole" is known); the pre-image some `Edit` results carry; a `cat` heredoc with a quoted delimiter redirected to a certain path; an operator seed |
-| delta | `Edit`, `MultiEdit`, `search_replace`, `apply_patch`; a quoted heredoc append. The result's own old/new strings are used where recorded, and `replace_all` is honoured |
+| delta | `Edit`, `MultiEdit`, `search_replace`; a quoted heredoc append. The result's own old/new strings are used where recorded, and `replace_all` is honoured |
 | check | a partial `Read`; the hunk an `Edit` result reports |
-| opaque | a shell command, not plainly read-only, that names the file; a program that rewrites files under its directory without naming them (git checkout/reset/stash/merge/rebase, formatters, fixers, package managers); a tool call that failed in the shell or has no recorded result |
+| opaque | an unverified command, an unresolved path, an unsupported patch or a failed or unanswered tool call |
 | absent | a delete |
 
 | Verdict | Meaning |
@@ -61,12 +61,19 @@ evidence, ordered by when the tool finished:
 | `none` | the file is mentioned but no full image of it is recorded |
 | `deleted` | the last thing recorded is its removal |
 
-A later full image supersedes earlier gaps. Partial reads are joined into
+A later full image supersedes gaps only when its request follows their
+known finish. Ties, overlapping calls and calls spanning a cutoff lower
+confidence. An unanswered writer has no known finish. Session selection
+limits who supplies bytes. Other sessions can still cast doubt on them.
+Use an empty quarantine directory. Existing files are never replaced. Partial reads are joined into
 a full image only when they cover every line and nothing changed the
 file between them. Nothing guesses at content: an unrecognised command
 lowers a verdict and never raises one.
 
-### Measured
+### Historical measurements before the review fixes
+
+These counts describe the initial implementation. The stricter verdict
+rules below have not been measured against this corpus.
 
 Test set: 1,524 files in 148 work trees, each as committed between
 2026-12-22T13:00Z and 2026-12-24T13:00Z, with git as the truth
@@ -96,13 +103,13 @@ a script ran, not what it wrote.
 
 - A program that changes a file without a tool call or command naming it
   leaves no trace. `complete` means consistent with everything recorded.
-- Where a shell command runs is inferred (`cd` in the command, the
-  session's last `cd`, the session directory). A formatter run from an
-  unknown directory is missed.
+- Commands outside the recognised literal subset can affect any path,
+  even across worktrees. This sacrifices coverage. Consecutive unknown
+  commands are represented by the last one between observations.
 - `Read` is the right text, not always the right bytes (`complete-text`).
-- Codex `apply_patch` updates are still collapsed into one replacement
-  per file (`codex.go`); a multi-hunk patch usually fails its anchor and
-  the file is marked `partial`.
+- Codex updates and moves lower confidence for each affected path.
+  The legacy parser loses context and hunk boundaries. Judged replay
+  accepts literal additions only with confirmation of success.
 - Grok `read_file` results can check content but never serve as a base:
   they carry no line total and no final newline.
 

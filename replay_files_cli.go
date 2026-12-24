@@ -56,10 +56,12 @@ and say for each file how far the result can be trusted:
   none      the transcripts mention the file but hold no full image.
   deleted   the last thing recorded is its removal.
 
-Nothing is ever written outside --out. Read <out>/manifest.tsv first.
+Use an empty --out directory. Read <out>/manifest.tsv first.
+Verdicts cover indexed activity only. Unresolved commands can lower
+confidence for any path, even across sessions and worktrees.
 
   --since / --until    time window (required unless --session)
-  --session <id>       one session
+  --session <id>       use images from one session, check concurrent activity
   --path <abs>         rebuild only this file (repeatable)
   --seed-from <dir>    a tree holding earlier copies at their absolute
                        paths: "/" for the live disk after a restore, or
@@ -69,9 +71,9 @@ Nothing is ever written outside --out. Read <out>/manifest.tsv first.
   --out <dir>          quarantine root (default ~/.mnemo/replay/<run-id>)
   --dry-run            judge without writing files
   --json               print the report as JSON
-  --legacy             op-timeline engine (git/stash/rewind seeding, no
-                       verdicts); also --repo --source --no-seed
-                       --allow-live-tree
+  --allow-live-tree    allow an empty output directory inside a git work tree
+  --legacy             op-timeline engine with git/stash/rewind seeding
+                       and no verdicts. Supports --repo --source --no-seed
 
 Examples:
   mnemo replay-files --since 2026-12-23T08:45:00Z --until 2026-12-24T08:12:00Z \
@@ -81,6 +83,10 @@ Examples:
 	}
 	_ = fs.Parse(args)
 
+	if (*legacy && (len(paths) > 0 || *seedTime != "")) || (!*legacy && *noSeed) || fs.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "replay-files: unexpected arguments or flags for the selected engine")
+		os.Exit(2)
+	}
 	if *session == "" && *since == "" && *until == "" {
 		fmt.Fprintln(os.Stderr, "replay-files: specify --session and/or --since/--until")
 		os.Exit(2)
@@ -119,10 +125,15 @@ Examples:
 
 	rdb := replay.NewDB(db)
 	if !*legacy {
-		os.Exit(runJudgedReplay(rdb, judgedOpts{
+		status := runJudgedReplay(rdb, judgedOpts{
 			scope: scope, paths: paths, seedFrom: *seedFrom, seedTime: *seedTime,
 			out: *out, home: home, dryRun: *dryRun, allowLive: *allowLive, jsonOut: *jsonOut,
-		}))
+		})
+		if err := db.Close(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			status = 1
+		}
+		os.Exit(status)
 	}
 	ops, warns, err := rdb.CollectOps(scope)
 	if err != nil {
@@ -234,6 +245,12 @@ func runJudgedReplay(rdb *replay.DB, o judgedOpts) int {
 		}
 		es.Paths = append(es.Paths, abs)
 	}
+	if es.Since != nil && es.Until != nil && es.Since.After(*es.Until) {
+		return fail("--since is after --until")
+	}
+	if o.seedFrom == "" && o.seedTime != "" {
+		return fail("--seed-time requires --seed-from")
+	}
 	var seedAt time.Time
 	if o.seedFrom != "" {
 		fi, err := os.Stat(o.seedFrom)
@@ -246,22 +263,42 @@ func runJudgedReplay(rdb *replay.DB, o judgedOpts) int {
 		if seedAt, err = time.Parse(time.RFC3339, o.seedTime); err != nil {
 			return fail("--seed-time: %v", err)
 		}
+		if es.Until != nil && seedAt.After(*es.Until) {
+			return fail("--seed-time is after --until")
+		}
+		if es.Since != nil && seedAt.Before(*es.Since) {
+			return fail("--seed-time precedes --since, leaving a gap")
+		}
+		if es.Since == nil && es.SessionID != "" {
+			es.Since = &seedAt
+		}
 	}
 
 	byPath, err := rdb.CollectEvidence(es)
 	if err != nil {
 		return fail("collect: %v", err)
 	}
-	for _, p := range es.Paths {
-		if _, ok := byPath[p]; !ok {
-			byPath[p] = nil // asked for; report it even with no evidence
-		}
-	}
 	if o.seedFrom != "" {
+		root, err := os.OpenRoot(o.seedFrom)
+		if err != nil {
+			return fail("seed: %v", err)
+		}
+		defer root.Close()
 		for p := range byPath {
-			body, err := os.ReadFile(filepath.Join(o.seedFrom, p))
-			if err != nil {
+			key := replayKey(p)
+			info, err := root.Stat(key)
+			if os.IsNotExist(err) {
 				continue
+			}
+			if err != nil {
+				return fail("seed %s: %v", p, err)
+			}
+			if !info.Mode().IsRegular() {
+				return fail("seed %s is not a regular file", p)
+			}
+			body, err := root.ReadFile(key)
+			if err != nil {
+				return fail("seed %s: %v", p, err)
 			}
 			byPath[p] = append(byPath[p], replay.SeedEvidence(p, body, seedAt, o.seedFrom+" as of "+o.seedTime))
 		}
@@ -272,11 +309,28 @@ func runJudgedReplay(rdb *replay.DB, o judgedOpts) int {
 	if outDir == "" {
 		outDir = filepath.Join(o.home, ".mnemo", "replay", time.Now().UTC().Format("20060102T150405Z"))
 	}
+	var root *os.Root
 	if !o.dryRun {
-		if err := os.MkdirAll(outDir, 0o755); err != nil {
+		if err := os.MkdirAll(outDir, 0o700); err != nil {
 			return fail("mkdir out: %v", err)
 		}
-		if inside, root := replay.IsInsideGitWorkTree(outDir); inside && !o.allowLive {
+		resolved, err := filepath.EvalSymlinks(outDir)
+		if err != nil {
+			return fail("out: %v", err)
+		}
+		resolved, err = filepath.Abs(resolved)
+		if err != nil {
+			return fail("out: %v", err)
+		}
+		if entries, err := os.ReadDir(resolved); err != nil || len(entries) != 0 {
+			return fail("--out must be an empty directory: %s", outDir)
+		}
+		root, err = os.OpenRoot(resolved)
+		if err != nil {
+			return fail("out: %v", err)
+		}
+		defer root.Close()
+		if inside, root := replay.IsInsideGitWorkTree(resolved); inside && !o.allowLive {
 			return fail("%s is inside the git work tree %s; choose another --out", outDir, root)
 		}
 	}
@@ -289,47 +343,46 @@ func runJudgedReplay(rdb *replay.DB, o judgedOpts) int {
 			Edits: r.DeltasApplied, Checks: r.ChecksPassed, Reasons: r.Reasons, Notes: r.Notes}
 		if len(r.Content) > 0 {
 			f.Lines = strings.Count(string(r.Content), "\n")
+			if r.Content[len(r.Content)-1] != '\n' {
+				f.Lines++
+			}
 		}
 		if !r.AsOf.IsZero() {
-			f.AsOf = r.AsOf.UTC().Format(time.RFC3339)
+			f.AsOf = r.AsOf.UTC().Format(time.RFC3339Nano)
 		}
 		if !r.BaseTime.IsZero() {
-			f.BaseTime = r.BaseTime.UTC().Format(time.RFC3339)
+			f.BaseTime = r.BaseTime.UTC().Format(time.RFC3339Nano)
 		}
 		if r.Content != nil && !o.dryRun {
-			// The absolute path under <out>/files cannot collide with
-			// another file and cannot leave the quarantine.
-			full, err := replay.QuarantinePath(filepath.Join(outDir, "files"), strings.TrimPrefix(filepath.ToSlash(r.Path), "/"))
-			if err == nil {
-				err = os.MkdirAll(filepath.Dir(full), 0o755)
-			}
-			if err == nil {
-				err = os.WriteFile(full, r.Content, 0o600)
-			}
-			if err != nil {
+			key := filepath.Join("files", replayKey(r.Path))
+			if err := root.MkdirAll(filepath.Dir(key), 0o700); err != nil {
 				return fail("stage %s: %v", r.Path, err)
 			}
-			f.Staged = full
+			if err := stageNew(root, key, r.Content); err != nil {
+				return fail("stage %s: %v", r.Path, err)
+			}
+			f.Staged = filepath.Join(outDir, key)
 		}
 		files = append(files, f)
 	}
 
 	if !o.dryRun {
 		var tsv strings.Builder
+		cell := strings.NewReplacer("\t", "\\t", "\n", "\\n", "\r", "\\r", "\\", "\\\\")
 		tsv.WriteString("verdict\tpath\tbytes\tlines\tas_of\tbase\tedits_applied\tchecks_passed\tfirst_reason\n")
 		for _, f := range files {
 			first := ""
 			if len(f.Reasons) > 0 {
 				first = fmt.Sprintf("%s (%d in all)", f.Reasons[0], len(f.Reasons))
 			}
-			fmt.Fprintf(&tsv, "%s\t%s\t%d\t%d\t%s\t%s\t%d\t%d\t%s\n", f.Verdict, f.Path, f.Bytes, f.Lines,
-				f.AsOf, f.Base, f.Edits, f.Checks, strings.ReplaceAll(first, "\t", " "))
+			fmt.Fprintf(&tsv, "%s\t%s\t%d\t%d\t%s\t%s\t%d\t%d\t%s\n", f.Verdict, cell.Replace(f.Path), f.Bytes, f.Lines,
+				f.AsOf, cell.Replace(f.Base), f.Edits, f.Checks, cell.Replace(first))
 		}
-		if err := os.WriteFile(filepath.Join(outDir, "manifest.tsv"), []byte(tsv.String()), 0o600); err != nil {
+		if err := stageNew(root, "manifest.tsv", []byte(tsv.String())); err != nil {
 			return fail("manifest: %v", err)
 		}
 		enc, _ := json.MarshalIndent(files, "", "  ")
-		if err := os.WriteFile(filepath.Join(outDir, "report.json"), enc, 0o600); err != nil {
+		if err := stageNew(root, "report.json", enc); err != nil {
 			return fail("report: %v", err)
 		}
 	}
@@ -337,7 +390,9 @@ func runJudgedReplay(rdb *replay.DB, o judgedOpts) int {
 	if o.jsonOut {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(files)
+		if err := enc.Encode(files); err != nil {
+			return fail("report: %v", err)
+		}
 		return 0
 	}
 	fmt.Printf("replay-files: %d files: %d complete, %d complete-text, %d partial, %d seed-only, %d none, %d deleted\n", len(files),
@@ -366,4 +421,20 @@ func runJudgedReplay(rdb *replay.DB, o judgedOpts) int {
 		fmt.Println("  only files marked complete (or complete-text) are the file as it stood; compare the rest before using them")
 	}
 	return 0
+}
+
+func replayKey(path string) string {
+	return strings.TrimLeft(strings.TrimPrefix(path, filepath.VolumeName(path)), string(filepath.Separator))
+}
+
+func stageNew(root *os.Root, key string, data []byte) error {
+	f, err := root.OpenFile(key, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }

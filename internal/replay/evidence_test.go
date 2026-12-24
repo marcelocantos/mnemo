@@ -190,3 +190,91 @@ func TestRebuildReadBaseIsTextComplete(t *testing.T) {
 		t.Fatalf("after a Write: verdict=%s", r.Verdict)
 	}
 }
+
+func TestRebuildUncertainIntervals(t *testing.T) {
+	late := full(4, "stale", "Read")
+	late.Requested = full(1, "", "").Time
+	late.SessionID = "other"
+	open := opaque(1)
+	open.Unfinished = true
+	tied := full(2, "other", "Write")
+	tied.SessionID = "other"
+	for _, evs := range [][]Evidence{
+		{full(2, "new", "Write"), late},
+		{full(2, "one", "Write"), tied},
+		{open, full(2, "later", "Write")},
+		{full(1, "", "Write"), opaque(2), delta(3, "", "lost")},
+		{SeedEvidence(evPath, []byte("base"), full(2, "", "").Time, "backup"), late},
+	} {
+		if r := Rebuild(evPath, evs); r.Verdict != VerdictPartial {
+			t.Errorf("%+v became %s", evs, r.Verdict)
+		}
+	}
+	if r := Rebuild(evPath, []Evidence{opaque(2), late, full(5, "verified", "Write")}); r.Verdict != VerdictComplete {
+		t.Errorf("later full observation did not restore confidence: %+v", r)
+	}
+}
+
+func TestWindowCutoff(t *testing.T) {
+	late := full(5, "future", "Write")
+	late.Requested = full(2, "", "").Time
+	first := full(1, "base", "Write")
+	first.Requested = first.Time
+	history := Timeline{Paths: map[string][]Evidence{evPath: {first, late}}}
+	end := full(3, "", "").Time
+	r := Rebuild(evPath, history.Window(evPath, nil, &end))
+	if r.Verdict != VerdictPartial || string(r.Content) != "base" || r.AsOf.After(end) {
+		t.Fatalf("future result leaked: %+v", r)
+	}
+}
+
+func TestTruncationAndMissingEditAreNotBases(t *testing.T) {
+	row := evidenceRow{tool: "Read", filePath: evPath}
+	row.isErr.Valid = true
+	row.result.Valid = true
+	row.result.String = `{"type":"text","file":{"numLines":1,"totalLines":1,"startLine":1,"content":"` + strings.Repeat("x", maxExactLine) + `"}}`
+	if r := Rebuild(evPath, readEvidence(evAt(1, Evidence{}), row)); r.Verdict != VerdictNone {
+		t.Fatal(r.Verdict)
+	}
+	row.tool = "Edit"
+	row.result.String = `{"originalFile":"before"}`
+	if r := Rebuild(evPath, fileToolEvidence(evAt(1, Evidence{}), row)); r.Verdict != VerdictPartial {
+		t.Fatal(r.Verdict)
+	}
+	row.input.String = `{"old_string":"a","new_string":"b","replace_all":true}`
+	row.result.String = `{"originalFile":"aa","oldString":"a","newString":"b","replaceAll":false}`
+	if r := Rebuild(evPath, fileToolEvidence(evAt(1, Evidence{}), row)); r.Verdict != VerdictPartial {
+		t.Fatal(r.Verdict)
+	}
+	row.result.String = `{"originalFile":"aa","oldString":"a","newString":"b","replaceAll":true}`
+	if r := Rebuild(evPath, fileToolEvidence(evAt(1, Evidence{}), row)); r.Verdict != VerdictCompleteText || string(r.Content) != "bb" {
+		t.Fatal(r)
+	}
+}
+
+func TestPatchEvidenceNeverFlattensUpdates(t *testing.T) {
+	row := evidenceRow{tool: "apply_patch", cwd: "/repo"}
+	row.text.String = "*** Begin Patch\n*** Update File: old\n*** Move to: new\n@@\n-a\n+b\n@@\n-c\n+d\n*** Add File: blank\n+\n*** End Patch"
+	row.isErr.Valid = true
+	row.resText.String = "Success. Updated the following files:\nM new\nA blank"
+	got := fileToolEvidence(evAt(1, Evidence{}), row)
+	if len(got) != 3 || got[0].Kind != EvOpaque || got[1].Kind != EvOpaque || got[1].Path != "/repo/new" || got[2].Kind != EvFull || string(got[2].Content) != "\n" {
+		t.Fatalf("%+v", got)
+	}
+	row.isErr.Valid = false
+	for _, e := range fileToolEvidence(evAt(1, Evidence{}), row) {
+		if e.Kind != EvOpaque {
+			t.Fatal(e)
+		}
+	}
+}
+
+func TestRebuildTextOnlyMultilineReplaceAll(t *testing.T) {
+	read := full(1, "x\nx\n", "Read")
+	read.TextOnly = true
+	change := delta(2, "x\n", "new\n")
+	change.ReplaceAll = true
+	if r := Rebuild(evPath, []Evidence{read, change}); r.Verdict != VerdictPartial {
+		t.Fatal(r)
+	}
+}
