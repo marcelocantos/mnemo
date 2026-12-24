@@ -1,8 +1,8 @@
 # Transcript File Replay
 
-*Status: evolving — 2026-08-29 (🎯T150 + 🎯T150.10 forensics sources).
-MVP Write/patch timeline landed 2026-08-26; pre-image seeding is the
-forensics completion.*
+*Status: evolving — 2026-12-24 (judged rebuild is the default; see
+"Judged rebuild"). MVP Write/patch timeline landed 2026-08-26;
+pre-image seeding (🎯T150.10) 2026-08-29. Both are now `--legacy`.*
 
 **Tracking.** Design source for 🎯T150 (parent), children T150.1–T150.9,
 and 🎯T150.10 (multi-source pre-images). Product intent: an
@@ -21,6 +21,119 @@ git worktree/commit/stash → provider snapshots → stitched Read results).
 Only then does `patch_no_base` fire.
 
 Shell-only mutations remain out of MVP fidelity (skip+warn).
+
+---
+
+## Judged rebuild (2026-12-24)
+
+On 2026-12-24 a home folder was deleted and restored from a backup a day
+old. Two attempts to recover the day's changes from mnemo found that
+`replay-files` did not run at all (it never loaded the compression
+dictionaries), and that the engine above, once it ran, said nothing
+about whether a file it wrote was the file that had been on disk. One
+file was staged as complete after a single logged command was replayed
+onto a base nobody had observed; applying it would have deleted twelve
+of its fourteen lines.
+
+`replay-files` now runs the **judged rebuild** by default
+(`internal/replay/evidence.go`, `collect_evidence.go`, `shell.go`). The
+op engine described in the rest of this note remains behind `--legacy`.
+
+### What it does
+
+Every tool call that says something about a file becomes one piece of
+evidence, ordered by when the tool finished:
+
+| Evidence | From |
+|----------|------|
+| full | `Write`; a whole-file `Read` (Claude records the line count, so "whole" is known); the pre-image some `Edit` results carry; a `cat` heredoc with a quoted delimiter redirected to a certain path; an operator seed |
+| delta | `Edit`, `MultiEdit`, `search_replace`, `apply_patch`; a quoted heredoc append. The result's own old/new strings are used where recorded, and `replace_all` is honoured |
+| check | a partial `Read`; the hunk an `Edit` result reports |
+| opaque | a shell command, not plainly read-only, that names the file; a program that rewrites files under its directory without naming them (git checkout/reset/stash/merge/rebase, formatters, fixers, package managers); a tool call that failed in the shell or has no recorded result |
+| absent | a delete |
+
+| Verdict | Meaning |
+|---------|---------|
+| `complete` | a full image, then only deltas that applied cleanly and agreed with every check. Byte-exact as of the time shown |
+| `complete-text` | the same, but the base is a `Read`, which records lines and not carriage returns |
+| `partial` | content was produced and something is unaccounted for; the reasons are listed |
+| `seed-only` | the operator's seed with nothing recorded after it |
+| `none` | the file is mentioned but no full image of it is recorded |
+| `deleted` | the last thing recorded is its removal |
+
+A later full image supersedes earlier gaps. Partial reads are joined into
+a full image only when they cover every line and nothing changed the
+file between them. Nothing guesses at content: an unrecognised command
+lowers a verdict and never raises one.
+
+### Measured
+
+Test set: 1,524 files in 148 work trees, each as committed between
+2026-12-22T13:00Z and 2026-12-24T13:00Z, with git as the truth
+(`cmd/replay-eval`). "Seeded" supplies the file as of the previous commit
+that touched it; "unseeded" supplies nothing.
+
+| | Exact | Produced but not exact | Nothing |
+|---|---|---|---|
+| As shipped (v0.121.0) | 0: the command failed on the dictionary | | |
+| Op engine, dictionary fixed, seeded (n=1,472) | 23 (1.6%) | 38, none flagged | 1,411 |
+| Op engine, dictionary fixed, unseeded (n=1,524) | 17 (1.1%) | 185, none flagged | 1,322 |
+| Judged rebuild, seeded | 45 (3.1%) | 1,350, all flagged | 77 |
+| Judged rebuild, unseeded | 33 (2.2%) | 259, all flagged | 1,232 |
+
+Every file the judged rebuild called `complete` or `complete-text` was
+byte-exact (18 of 18 seeded, 14 of 14 unseeded). It called a further 27
+and 19 exact files `partial`, which is the cautious direction.
+
+The low ceiling is not a replay defect. Of the 1,472 seeded files, 86.8%
+were changed only by shell commands (mostly inline scripts), 7.1% by
+file tools and shell, 0.9% by file tools alone, and 5.1% by nothing that
+names the file. In those two days Claude sessions ran about 27,000 shell
+commands against 337 `Write` and `Edit` calls. A transcript records that
+a script ran, not what it wrote.
+
+### Limits
+
+- A program that changes a file without a tool call or command naming it
+  leaves no trace. `complete` means consistent with everything recorded.
+- Where a shell command runs is inferred (`cd` in the command, the
+  session's last `cd`, the session directory). A formatter run from an
+  unknown directory is missed.
+- `Read` is the right text, not always the right bytes (`complete-text`).
+- Codex `apply_patch` updates are still collapsed into one replacement
+  per file (`codex.go`); a multi-hunk patch usually fails its anchor and
+  the file is marked `partial`.
+- Grok `read_file` results can check content but never serve as a base:
+  they carry no line total and no final newline.
+
+### What to record going forward (proposed, not built)
+
+Transcripts cannot say what a shell command wrote, so mnemo has to look
+at the file. The proposal is **snapshot on touch**: when the daemon
+ingests a tool result live, it reads each file the call names (the
+file-tool path; for a shell command, `ShellScan.NamedPaths` and heredoc
+targets), and stores the content, zstd-compressed and keyed by SHA-256,
+in a new `file_snapshots` table with the path, the time mnemo read it,
+its mtime and the prompting tool call. Files over 1 MiB and files that
+no longer exist are skipped. Replay reads snapshots as full evidence at
+the time they were taken.
+
+Cost, measured on the same two days (43 hours): 3,968 snapshot events
+over 1,730 distinct paths; 193 MB raw, 80 MB compressed if every event
+were stored, and at least 36 MB with one copy per distinct content. That
+is 20 to 45 MB a day against a 67 GB database, and 2.5 s of reading and
+hashing in total.
+
+Expected gain: 94.9% of the seeded test files were named by at least one
+tool call or writing command in their window, so a snapshot would have
+existed for them; today 3.1% rebuild exactly. It would not help the 5.1%
+changed by programs that never name the file. For those, a periodic
+snapshot of each active work tree's dirty files is the next step.
+
+Two conditions for it to be worth having: snapshots must be taken at
+live ingest only (a backfill would record today's content against old
+tool calls), and the database must not live only under the home folder
+it is meant to help recover. `~/.mnemo/mnemo.db` is inside `$HOME`.
 
 ---
 
