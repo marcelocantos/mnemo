@@ -33,7 +33,6 @@ import (
 //	        tool call)
 //	seen    a read found the file but recorded no text to compare
 //	missing a read found no file
-//	absent  the file was deleted
 //
 // Only confirmed links can certify a chain. A candidate supplies useful
 // comparison bytes but caps the chain at partial. Other observations
@@ -50,12 +49,11 @@ const (
 	EvDelta  EvidenceKind = "delta"
 	EvCheck  EvidenceKind = "check"
 	EvOpaque EvidenceKind = "opaque"
-	EvAbsent EvidenceKind = "absent"
 	// EvSeen: the file existed, and its text was not compared because
 	// none was recorded and nothing suggests it differs.
 	EvSeen EvidenceKind = "seen"
-	// EvMissing: a read found no file. It agrees with a deletion and
-	// contradicts any image of the file.
+	// EvMissing: a read found no file. It contradicts any image of
+	// the file.
 	EvMissing EvidenceKind = "missing"
 )
 
@@ -128,12 +126,13 @@ const (
 	// VerdictPartial: content was produced but something is not
 	// accounted for. Compare it before using it; never apply it blind.
 	VerdictPartial Verdict = "partial"
-	// VerdictDeleted: the last thing known is that the file was removed.
-	VerdictDeleted Verdict = "deleted"
 	// VerdictNone: the transcripts mention the file but hold no image
 	// of it to build on.
 	VerdictNone Verdict = "none"
 )
+
+// Verdicts lists every verdict, strongest claim first.
+var Verdicts = []Verdict{VerdictComplete, VerdictCompleteText, VerdictSeedOnly, VerdictPartial, VerdictNone}
 
 // FileResult is the rebuild of one path.
 type FileResult struct {
@@ -199,9 +198,8 @@ func rebuild(path string, evs []Evidence, comparison bool) (FileResult, bool) {
 	var (
 		have     bool   // content holds some image of the file
 		content  string // current image
-		deleted  bool
-		seedOnly bool // content is a seed with nothing recorded after it
-		textOnly bool // the base is exact in lines, not necessarily in bytes
+		seedOnly bool   // content is a seed with nothing recorded after it
+		textOnly bool   // the base is exact in lines, not necessarily in bytes
 		// What extends the chain reads and writes only what the chain
 		// itself established. Doubt is recorded apart, so evidence that
 		// only casts doubt can change what is claimed and nothing else.
@@ -225,7 +223,7 @@ func rebuild(path string, evs []Evidence, comparison bool) (FileResult, bool) {
 		if have && complete() && content != body && e.Origin != "" && e.link {
 			r.Notes = append(r.Notes, stamp(e)+" "+e.Origin+" differs from the replayed content: an unrecorded change happened before this point")
 		}
-		have, chain, doubted, deleted = true, true, false, false
+		have, chain, doubted = true, true, false
 		content = body
 		textOnly = e.TextOnly
 		r.Base, r.BaseTime = e.Origin, e.Time
@@ -240,17 +238,9 @@ func rebuild(path string, evs []Evidence, comparison bool) (FileResult, bool) {
 			gap(e, "%s holds U+FFFD, which may stand for bytes that are not UTF-8", e.Origin)
 		}
 	}
-	// sawRemoved records a sighting of a file held to be deleted.
-	sawRemoved := func(e Evidence) {
-		if !have && deleted {
-			deleted = false
-			unsure(e, "%s saw the file after it was removed", e.Origin)
-		}
-	}
 
 	// edit extends the chain by one exact replacement, or says why not.
 	edit := func(e Evidence) {
-		deleted = false
 		if e.Append {
 			if !have {
 				gap(e, "%s appends to a file no full image of which is recorded", e.Origin)
@@ -308,7 +298,6 @@ func rebuild(path string, evs []Evidence, comparison bool) (FileResult, bool) {
 	doubt := func(e Evidence) {
 		switch e.Kind {
 		case EvCheck:
-			sawRemoved(e)
 			switch {
 			case !have:
 			case linesAgree(content, e):
@@ -317,13 +306,7 @@ func rebuild(path string, evs []Evidence, comparison bool) (FileResult, bool) {
 				unsure(e, "%s disagrees with the replayed content", e.Origin)
 			}
 		case EvSeen:
-			sawRemoved(e)
-		case EvMissing:
-			if !deleted {
-				unsure(e, "%s", e.Origin)
-			}
 		default:
-			deleted = false
 			unsure(e, "%s", e.Origin)
 		}
 	}
@@ -357,11 +340,9 @@ func rebuild(path string, evs []Evidence, comparison bool) (FileResult, bool) {
 			switch {
 			case invalid && e.link:
 				pending = true
-				deleted = false
 				unsure(e, "%s hunks do not explain the entire change", e.Origin)
 			case e.candidate && !comparison:
 				pending = true
-				deleted = false
 				why := e.rejection
 				if why == "" {
 					why = "no matching structured success record"
@@ -392,25 +373,17 @@ func rebuild(path string, evs []Evidence, comparison bool) (FileResult, bool) {
 				if !comparison {
 					r.ChecksPassed += len(e.hunks)
 				}
-			case e.Kind == EvAbsent:
-				pending = false
-				have, chain, doubted, deleted = false, true, false, true
-				content = ""
-				r.Base, r.BaseTime = e.Origin, e.Time
-				r.Reasons = nil
 			default:
 				doubt(e)
 			}
 		}
 		if overlap {
-			deleted = false
 			unsure(start, "overlapping tool or seed times leave the order uncertain")
 		}
 		prior = start.Time
 		i = end
 	}
 	if unfinished != nil && complete() {
-		deleted = false
 		unsure(*unfinished, "a tool with no known finish may still have changed the file")
 	}
 
@@ -427,8 +400,6 @@ func rebuild(path string, evs []Evidence, comparison bool) (FileResult, bool) {
 		r.Verdict = VerdictComplete
 	case have:
 		r.Verdict = VerdictPartial
-	case deleted:
-		r.Verdict = VerdictDeleted
 	default:
 		r.Verdict = VerdictNone
 	}

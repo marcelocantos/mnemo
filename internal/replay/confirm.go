@@ -241,9 +241,20 @@ func object(raw, fields string) (map[string]json.RawMessage, string) {
 	return out, ""
 }
 
+const mismatch = "request and result do not describe the same operation"
+
+func sameOperation(ok bool) string {
+	if ok {
+		return ""
+	}
+	return mismatch
+}
+
 type recordRule struct {
 	input, result string
-	agrees        func(*claudeResult, map[string]json.RawMessage) bool
+	// agrees is empty when request and result describe one operation,
+	// and otherwise says what is wrong.
+	agrees func(*claudeResult, map[string]json.RawMessage) string
 }
 
 // The only transcript records that may certify content. Adding a row or
@@ -253,33 +264,37 @@ type recordRule struct {
 var certification = map[[2]string]recordRule{
 	// memdirStamped is outside the schema. A memory stamp may change
 	// the written content, and the record does not prove those bytes.
-	{"claude", "Write"}: {"file_path content", "type filePath content originalFile structuredPatch userModified", func(c *claudeResult, in map[string]json.RawMessage) bool {
+	{"claude", "Write"}: {"file_path content", "type filePath content originalFile structuredPatch userModified", func(c *claudeResult, in map[string]json.RawMessage) string {
 		var body string
 		if c.Content == nil || json.Unmarshal(in["content"], &body) != nil || body != *c.Content {
-			return false
+			return mismatch
 		}
-		switch c.Type {
-		case "create":
-			return c.OriginalFile == nil && len(c.StructuredPatch) == 0
-		case "update":
-			return c.OriginalFile != nil && *c.OriginalFile != "" && len(c.StructuredPatch) > 0 && transition(*c.OriginalFile, body, c.StructuredPatch)
+		switch {
+		case c.Type == "create" && c.OriginalFile == nil && len(c.StructuredPatch) == 0:
+			return ""
+		case c.Type == "update" && (c.OriginalFile == nil || *c.OriginalFile == ""):
+			// Without the old text the patch cannot be checked against
+			// the content, and the file's encoding is unknown.
+			return "Write update omits the file's previous content"
+		case c.Type == "update" && len(c.StructuredPatch) > 0 && transition(*c.OriginalFile, body, c.StructuredPatch):
+			return ""
 		}
-		return false
+		return mismatch
 	}},
 	// nearbyLines is context for display. Actual replacement strings,
 	// the pre-image and the structured patch still decide the transition.
-	{"claude", "Edit"}: {"file_path old_string new_string replace_all", "filePath oldString newString replaceAll originalFile structuredPatch userModified contentNotInModelContext staleRecovered nearbyLines", func(c *claudeResult, in map[string]json.RawMessage) bool {
+	{"claude", "Edit"}: {"file_path old_string new_string replace_all", "filePath oldString newString replaceAll originalFile structuredPatch userModified contentNotInModelContext staleRecovered nearbyLines", func(c *claudeResult, in map[string]json.RawMessage) string {
 		var old, new string
 		var all bool
-		return c.OldString != nil && c.NewString != nil && c.ReplaceAll != nil &&
+		return sameOperation(c.OldString != nil && c.NewString != nil && c.ReplaceAll != nil &&
 			json.Unmarshal(in["old_string"], &old) == nil && old == *c.OldString &&
 			json.Unmarshal(in["new_string"], &new) == nil && new == *c.NewString &&
-			(in["replace_all"] == nil || json.Unmarshal(in["replace_all"], &all) == nil) && all == *c.ReplaceAll && len(c.StructuredPatch) > 0
+			(in["replace_all"] == nil || json.Unmarshal(in["replace_all"], &all) == nil) && all == *c.ReplaceAll && len(c.StructuredPatch) > 0)
 	}},
 	// allow_large changes the size permission only. The result still
 	// has to contain every line and pass the same truncation checks.
-	{"claude", "Read"}: {"file_path offset limit allow_large", "type file", func(c *claudeResult, _ map[string]json.RawMessage) bool {
-		return c.Type == "text" && c.File != nil && c.File.StartLine == 1 && c.File.NumLines == c.File.TotalLines && !c.File.Truncated
+	{"claude", "Read"}: {"file_path offset limit allow_large", "type file", func(c *claudeResult, _ map[string]json.RawMessage) string {
+		return sameOperation(c.Type == "text" && c.File != nil && c.File.StartLine == 1 && c.File.NumLines == c.File.TotalLines && !c.File.Truncated)
 	}},
 }
 
@@ -350,10 +365,7 @@ func confirmationRejection(r evidenceRow, c *claudeResult, path string) string {
 			}
 		}
 	}
-	if !rule.agrees(c, in) {
-		return "request and result do not describe the same operation"
-	}
-	return ""
+	return rule.agrees(c, in)
 }
 
 // patchOps lists the file operations of an apply_patch, in order.

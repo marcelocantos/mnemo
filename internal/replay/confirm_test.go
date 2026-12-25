@@ -159,7 +159,7 @@ func TestPatchNeedsItsOwnOperationAndPathConfirmed(t *testing.T) {
 
 	got := rebuildBoth(t, tr)
 	notComplete(t, got, "new", p("wrong-path"), p("wrong-op"), p("no-files"), p("extra"), p("one-of-two"), p("two-of-two"), p("trailing"))
-	if r := got[filepath.ToSlash(p("kept"))]; r.Verdict == replay.VerdictDeleted {
+	if r := got[filepath.ToSlash(p("kept"))]; r.Verdict != replay.VerdictNone || r.Content != nil {
 		t.Errorf("an unconfirmed delete: %+v", r)
 	}
 	checkFiles(t, got, map[string]wantFile{
@@ -535,8 +535,7 @@ func spoiledClaimsNothing(t *testing.T, kind int) {
 		key := filepath.ToSlash(name(i))
 		b, a := before[key], after[key]
 		seen[b.Verdict]++
-		if claims(a.Verdict) > max(claims(b.Verdict), claims(replay.VerdictPartial)) ||
-			a.Verdict == replay.VerdictDeleted && b.Verdict != replay.VerdictDeleted {
+		if claims(a.Verdict) > max(claims(b.Verdict), claims(replay.VerdictPartial)) {
 			t.Errorf("f%03d: %q %q became %s %q %v", i, b.Verdict, b.Content, a.Verdict, a.Content, a.Reasons)
 		}
 		// Kinds 7 to 9 report WEAK as applied, so it may be shown, but only

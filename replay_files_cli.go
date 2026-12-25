@@ -405,9 +405,12 @@ func runJudgedReplay(rdb *replay.DB, o judgedOpts) int {
 		}
 		return status
 	}
-	fmt.Printf("replay-files: %d files: %d complete, %d complete-text, %d partial, %d seed-only, %d none\n", len(files),
-		counts[replay.VerdictComplete], counts[replay.VerdictCompleteText], counts[replay.VerdictPartial], counts[replay.VerdictSeedOnly],
-		counts[replay.VerdictNone])
+	// Every verdict is named here, so the counts add up to the total.
+	var tally []string
+	for _, v := range replay.Verdicts {
+		tally = append(tally, fmt.Sprintf("%d %s", counts[v], v))
+	}
+	fmt.Printf("replay-files: %d files: %s\n", len(files), strings.Join(tally, ", "))
 	if o.dryRun {
 		fmt.Println("  dry run: nothing written")
 	} else {
@@ -427,8 +430,17 @@ func runJudgedReplay(rdb *replay.DB, o judgedOpts) int {
 			fmt.Printf("             %s\n", why)
 		}
 	}
-	if counts[replay.VerdictPartial]+counts[replay.VerdictNone] > 0 {
-		fmt.Println("  complete files carry certified bytes. Check encoding and line endings for complete-text files and compare partial copies before use.")
+	if counts[replay.VerdictComplete] > 0 {
+		fmt.Println("  complete files carry certified bytes.")
+	}
+	if counts[replay.VerdictCompleteText] > 0 {
+		fmt.Println("  complete-text files are right line by line: check their encoding, byte-order mark and line endings.")
+	}
+	if counts[replay.VerdictSeedOnly] > 0 {
+		fmt.Println("  seed-only files are your seed unchanged: nothing recorded says they stayed that way.")
+	}
+	if counts[replay.VerdictPartial] > 0 {
+		fmt.Println("  partial files are not accounted for in full: compare them before use, never apply them blind.")
 	}
 	return status
 }

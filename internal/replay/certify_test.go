@@ -287,7 +287,7 @@ func weakEvidenceNeverRaises(t *testing.T, unnamed bool) {
 		if rank(a.Verdict) < rank(b.Verdict) {
 			lowered++
 		}
-		if rank(a.Verdict) > rank(b.Verdict) || a.Verdict == replay.VerdictDeleted && b.Verdict != replay.VerdictDeleted {
+		if rank(a.Verdict) > rank(b.Verdict) {
 			t.Errorf("f%03d: weak evidence turned %s %q into %s %q %v", i, b.Verdict, b.Content, a.Verdict, a.Content, a.Reasons)
 		}
 		if strings.Contains(string(a.Content), "WEAK") {
@@ -295,7 +295,7 @@ func weakEvidenceNeverRaises(t *testing.T, unnamed bool) {
 		}
 	}
 	// The histories have to exercise something for this to mean anything.
-	if seen[replay.VerdictComplete] < 20 || seen[replay.VerdictNone] < 10 || seen[replay.VerdictDeleted] != 0 || seen[replay.VerdictPartial] < 5 ||
+	if seen[replay.VerdictComplete] < 20 || seen[replay.VerdictNone] < 10 || seen[replay.VerdictPartial] < 5 ||
 		seen[replay.VerdictCompleteText] < 2 || lowered < 20 {
 		t.Fatalf("thin histories: %v, %d lowered", seen, lowered)
 	}

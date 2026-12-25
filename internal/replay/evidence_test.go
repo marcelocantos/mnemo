@@ -150,9 +150,11 @@ func TestRebuildAppendAndDelete(t *testing.T) {
 	if r.Verdict != VerdictNone {
 		t.Fatalf("an append with no base gave %s", r.Verdict)
 	}
-	r = Rebuild(evPath, []Evidence{full(1, "a\n", "Write"), evAt(2, Evidence{Kind: EvAbsent, Origin: "Delete", link: true})})
-	if r.Verdict != VerdictDeleted || r.Content != nil {
-		t.Fatalf("delete: verdict=%s", r.Verdict)
+	// No record certifies a deletion, so none is a link: a claimed one
+	// only casts doubt on the image before it.
+	r = Rebuild(evPath, []Evidence{full(1, "a\n", "Write"), evAt(2, Evidence{Kind: "absent", Origin: "Delete", link: true})})
+	if r.Verdict != VerdictPartial || string(r.Content) != "a\n" || len(r.Reasons) == 0 {
+		t.Fatalf("delete: verdict=%s content=%q reasons=%v", r.Verdict, r.Content, r.Reasons)
 	}
 }
 
@@ -308,10 +310,6 @@ func TestRebuildInexactBytesAreNotComplete(t *testing.T) {
 	if r := Rebuild(evPath, []Evidence{full(1, "a\nb\nc\n", "Write"), delta(2, "b\n", "")}); r.Verdict != VerdictComplete || string(r.Content) != "a\nc\n" {
 		t.Errorf("whole-line deletion: %+v", r)
 	}
-	seen := evAt(2, Evidence{Kind: EvCheck, StartLine: 1, Lines: []string{"a"}, Origin: "read_file"})
-	if r := Rebuild(evPath, []Evidence{evAt(1, Evidence{Kind: EvAbsent, Origin: "Delete", link: true}), seen}); r.Verdict == VerdictDeleted {
-		t.Errorf("a file read after its removal is still called deleted")
-	}
 }
 
 // The rule itself, over random histories: evidence that is not a link, of
@@ -327,7 +325,7 @@ func TestUnlinkedEvidenceNeverRaisesAVerdict(t *testing.T) {
 		nl := []string{"\n", "\r\n"}[rng.IntN(2)]
 		return pick() + nl + pick() + nl
 	}
-	kinds := []EvidenceKind{EvFull, EvDelta, EvCheck, EvOpaque, EvAbsent, EvSeen, EvMissing, "not-yet-invented"}
+	kinds := []EvidenceKind{EvFull, EvDelta, EvCheck, EvOpaque, EvSeen, EvMissing, "not-yet-invented"}
 	// at gives each piece of evidence its own call, at a time that may
 	// tie with or overlap another.
 	seq := int64(0)
@@ -356,8 +354,6 @@ func TestUnlinkedEvidenceNeverRaisesAVerdict(t *testing.T) {
 			return at(Evidence{Kind: EvFull, link: true, TextOnly: true, Content: []byte(strings.ReplaceAll(seen, "\r", "")), Origin: "Read"})
 		case 3, 4:
 			return at(Evidence{Kind: EvDelta, link: true, Old: pick(), New: pick(), Origin: "Edit"})
-		case 5:
-			return at(Evidence{Kind: EvAbsent, link: true, Origin: "Delete"})
 		}
 		return at(Evidence{Kind: EvFull, link: true, Seed: true, Content: []byte(text()), Origin: "seed"})
 	}
@@ -391,12 +387,12 @@ func TestUnlinkedEvidenceNeverRaisesAVerdict(t *testing.T) {
 		if rank[a.Verdict] < rank[b.Verdict] {
 			lowered++
 		}
-		if rank[a.Verdict] > rank[b.Verdict] || a.Verdict == VerdictDeleted && b.Verdict != VerdictDeleted ||
+		if rank[a.Verdict] > rank[b.Verdict] ||
 			string(b.Content) != string(a.Content) || b.Content == nil && a.Content != nil || strings.Contains(string(a.Content), "WEAK") {
 			t.Fatalf("trial %d: %s %q became %s %q\n%+v", trial, b.Verdict, b.Content, a.Verdict, a.Content, mixed)
 		}
 	}
-	if seen[VerdictComplete] < 500 || seen[VerdictCompleteText] < 100 || seen[VerdictDeleted] < 100 || seen[VerdictSeedOnly] < 100 || lowered < 1000 {
+	if seen[VerdictComplete] < 500 || seen[VerdictCompleteText] < 100 || seen[VerdictSeedOnly] < 100 || lowered < 1000 {
 		t.Fatalf("thin histories: %v, %d lowered", seen, lowered)
 	}
 }

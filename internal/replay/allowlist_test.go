@@ -215,6 +215,9 @@ func TestWriteStatusMustMatchExactly(t *testing.T) {
 		{"missing-status", ""},
 		{"ok-is-not-status", "ok"},
 		{"extra-status", "File created successfully at: %s (file state is current in your context — no need to Read it back)\nBut the write was undone."},
+		{"trailing-space", "File created successfully at: %s "},
+		{"trailing-newline", "File created successfully at: %s (file state is current in your context — no need to Read it back)\n"},
+		{"leading-space", " File created successfully at: %s"},
 		{"near-match", "File created successfully at: %s (file state is current in your context - no need to Read it back)"},
 	} {
 		p := filepath.Join(dir, tc.name)
@@ -268,6 +271,37 @@ func TestClaudeSchemaFields(t *testing.T) {
 		reasons := got[filepath.ToSlash(path)].Reasons
 		if !strings.Contains(strings.Join(reasons, "\n"), fmt.Sprintf("unknown field %q", name)) {
 			t.Errorf("%s: reasons %v do not name the unknown field %q", path, reasons, name)
+		}
+	}
+}
+
+// A Write update whose result leaves out the old text is common in real
+// transcripts. The reason has to say so: "do not describe the same
+// operation" sent the reader looking for a mismatch that is not there.
+func TestWriteUpdateWithoutPreImageSaysSo(t *testing.T) {
+	dir := t.TempDir()
+	tr := newTranscript(dir)
+	hunk := map[string]any{"oldStart": 1, "newStart": 1, "oldLines": 1, "newLines": 1, "lines": []any{"-before", "+after"}}
+	want := map[string]string{}
+	for name, result := range map[string]map[string]any{
+		"absent": {},
+		"null":   {"originalFile": nil},
+		"empty":  {"originalFile": ""},
+		"wrong":  {"originalFile": "other\n"},
+	} {
+		p := filepath.Join(dir, name)
+		result["type"], result["filePath"], result["content"], result["structuredPatch"] = "update", p, "after\n", []any{hunk}
+		tr.call("Write", map[string]any{"file_path": p, "content": "after\n"}, result)
+		want[p] = "Write update omits the file's previous content"
+		if name == "wrong" {
+			want[p] = "request and result do not describe the same operation"
+		}
+	}
+	got := rebuildBoth(t, tr)
+	for p, reason := range want {
+		r := got[filepath.ToSlash(p)]
+		if r.Verdict != replay.VerdictPartial || len(r.Reasons) != 1 || !strings.Contains(r.Reasons[0], reason) {
+			t.Errorf("%s: %s %q, want partial with %q", filepath.Base(p), r.Verdict, r.Reasons, reason)
 		}
 	}
 }
