@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDefaultAddrIsLoopback(t *testing.T) {
@@ -194,6 +195,13 @@ func TestRefusedListenNamesHoldingPID(t *testing.T) {
 		t.Skipf("IPv4 loopback unavailable: %v", err)
 	}
 	defer ln.Close()
+
+	// This test asserts that the holder is named, not how fast. The 2 s
+	// production bound is for startup, and a loaded machine can take
+	// longer than that to run lsof; the bound has its own test.
+	origTimeout := listenHolderProbeTimeout
+	listenHolderProbeTimeout = time.Minute
+	t.Cleanup(func() { listenHolderProbeTimeout = origTimeout })
 
 	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
 	pid := strconv.Itoa(os.Getpid())

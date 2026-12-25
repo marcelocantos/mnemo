@@ -339,50 +339,71 @@ func TestWatchAdditionalClaudeHome(t *testing.T) {
 	s := newTestStore(t, filepath.Join(defaultHome, "projects"))
 	s.SetClaudeHomes([]string{defaultHome, bizHome})
 
-	ctx, cancel := context.WithCancel(context.Background())
+	// This is a deadlock bound, not a latency assertion. FSEvents gives no
+	// delivery time: on 2026-12-25, with fseventsd saturated (load average
+	// 139), a raw stream that had already delivered one event took 13 s
+	// for the next create and lost another outright.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	watchDone := make(chan error, 1)
 	go func() { watchDone <- s.Watch(ctx) }()
-
-	// Wait until watcher is running.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if s.WatchTelemetrySnapshot().Running {
-			break
+	await := func(message string, ready func() bool) {
+		t.Helper()
+		tick := time.NewTicker(25 * time.Millisecond)
+		defer tick.Stop()
+		for !ready() {
+			select {
+			case <-tick.C:
+			case <-ctx.Done():
+				t.Fatalf("%s (watch telemetry: %+v)", message, s.WatchTelemetrySnapshot())
+			}
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
-	if !s.WatchTelemetrySnapshot().Running {
-		t.Fatal("watcher did not start")
-	}
+	await("watcher did not start", func() bool { return s.WatchTelemetrySnapshot().Running })
 
 	// Write a transcript, a memory, and a skill into the additional Claude home.
-	writeJSONL(t, filepath.Join(bizHome, "projects"), "-work-live", "live-biz-sess", []map[string]any{
-		metaMsg("user", "Live watched business transcript", "2026-12-11T13:00:00Z", "/work/canticode/live", "main"),
-		msg("assistant", "Watched reply.", "2026-12-11T13:00:02Z"),
-	})
-	if err := os.WriteFile(filepath.Join(bizHome, "projects", "-work-live", "memory", "live_mem.md"),
+	live := []string{
+		writeJSONL(t, filepath.Join(bizHome, "projects"), "-work-live", "live-biz-sess", []map[string]any{
+			metaMsg("user", "Live watched business transcript", "2026-12-11T13:00:00Z", "/work/canticode/live", "main"),
+			msg("assistant", "Watched reply.", "2026-12-11T13:00:02Z"),
+		}),
+		filepath.Join(bizHome, "projects", "-work-live", "memory", "live_mem.md"),
+		filepath.Join(bizHome, "skills", "live-skill", "SKILL.md"),
+	}
+	if err := os.WriteFile(live[1],
 		[]byte("---\nname: live biz mem\ndescription: watched\ntype: project\n---\nWatched memory.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(bizHome, "skills", "live-skill", "SKILL.md"),
+	if err := os.WriteFile(live[2],
 		[]byte("---\nname: live-biz-skill\ndescription: watched skill\n---\nSkill body.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// Poll until all three arrive via the watcher.
-	deadline = time.Now().Add(8 * time.Second)
+	// Wait until all three arrive via the watcher. A single notification
+	// may be late or lost, so keep signalling the files: this tests that
+	// the additional home is routed, not one event's delivery. Leave more
+	// than Watch's 300ms debounce between signals.
+	const signalInterval = time.Second
+	nextSignal := time.Now().Add(signalInterval)
 	var gotHome, gotEmail string
 	var gotMem, gotSkill int
-	for time.Now().Before(deadline) {
+	await("the additional home's files never reached the index", func() bool {
 		_ = s.readDB.QueryRow(`SELECT claude_home, account_email FROM session_meta WHERE session_id = 'live-biz-sess'`).Scan(&gotHome, &gotEmail)
 		_ = s.readDB.QueryRow(`SELECT COUNT(*) FROM memories WHERE name = 'live biz mem'`).Scan(&gotMem)
 		_ = s.readDB.QueryRow(`SELECT COUNT(*) FROM skills WHERE name = 'live-biz-skill'`).Scan(&gotSkill)
 		if gotHome == bizHome && gotEmail == "biz@canticode.com" && gotMem == 1 && gotSkill == 1 {
-			break
+			return true
 		}
-		time.Sleep(50 * time.Millisecond)
-	}
+		if now := time.Now(); !now.Before(nextSignal) {
+			for _, p := range live {
+				if err := os.Chtimes(p, now, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			nextSignal = now.Add(signalInterval)
+		}
+		return false
+	})
 	cancel()
 	<-watchDone
 
