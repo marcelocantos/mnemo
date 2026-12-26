@@ -5,6 +5,9 @@ package filesnap
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -17,6 +20,100 @@ type Policy struct {
 	Roots []string
 	// Exclude are absolute directories inside a root that are never read.
 	Exclude []string
+	// Home is the user's home folder. No root may hold it: it has keys,
+	// mail and browser profiles in it.
+	Home string
+
+	// excludeIDs are Exclude as the disk knows them. The same directory
+	// can be named in other ways: in another letter case, say.
+	excludeIDs []os.FileInfo
+}
+
+// resolved returns the policy with real paths, which are what the rules
+// are applied to, and with the roots it refuses left out. The error says what is
+// wrong with any root. It reads the disk, and is done again now and then because links change.
+func (p Policy) resolved() (Policy, error) {
+	out := Policy{Home: p.Home}
+	var refused []error
+	for _, r := range p.Roots {
+		r = real(filepath.Clean(r))
+		if err := p.tooBroad(r); err != nil {
+			refused = append(refused, err)
+			continue
+		}
+		// It stays a root, as it may be on a volume that comes back. But
+		// it may be a slip in the config, and then nothing is ever kept.
+		if _, err := os.Stat(r); err != nil {
+			refused = append(refused, fmt.Errorf("root is away: %w", err))
+		}
+		out.Roots = append(out.Roots, r)
+	}
+	for _, x := range p.Exclude {
+		x = filepath.Clean(x)
+		out.Exclude = append(out.Exclude, x)
+		if r := real(x); r != x {
+			out.Exclude = append(out.Exclude, r)
+		}
+		if fi, err := os.Stat(x); err == nil {
+			out.excludeIDs = append(out.excludeIDs, fi)
+		}
+	}
+	return out, errors.Join(refused...)
+}
+
+// tooBroad says why root, a real path, may not be a root, or nil.
+func (p Policy) tooBroad(root string) error {
+	if p.Home == "" {
+		return nil
+	}
+	home := real(p.Home)
+	broad := Within(home, root)
+	if fi, err := os.Stat(root); err == nil {
+		// Compared on the disk too: /System/Volumes/Data/Users is /Users.
+		for dir := home; !broad; dir = filepath.Dir(dir) {
+			if up, err := os.Stat(dir); err == nil {
+				broad = os.SameFile(up, fi)
+			}
+			if dir == filepath.Dir(dir) {
+				break
+			}
+		}
+	}
+	if broad {
+		return fmt.Errorf("root %s is too broad: it holds the home folder; name the directories that hold work", root)
+	}
+	return nil
+}
+
+func (p Policy) excluded(fi os.FileInfo) bool {
+	for _, x := range p.excludeIDs {
+		if os.SameFile(x, fi) {
+			return true
+		}
+	}
+	return false
+}
+
+// covers reports whether files in the tree at path can be under a root.
+func (p Policy) covers(path string) bool {
+	for _, r := range p.Roots {
+		if Within(r, path) {
+			return true // the tree starts above the root
+		}
+	}
+	return p.Root(path) != ""
+}
+
+// real resolves the links in a path, as far as the path exists.
+func real(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	parent := filepath.Dir(p)
+	if parent == p {
+		return p
+	}
+	return filepath.Join(real(parent), filepath.Base(p))
 }
 
 // credentialNames match any component of a path, in any letter case. The
@@ -97,7 +194,7 @@ func CredentialContent(b []byte) string {
 	return ""
 }
 
-// Within reports whether path is dir or inside it.
+// Within reports whether path is dir or inside it. Nothing is inside "".
 func Within(path, dir string) bool {
-	return path == dir || strings.HasPrefix(path, strings.TrimSuffix(dir, string(filepath.Separator))+string(filepath.Separator))
+	return dir != "" && (path == dir || strings.HasPrefix(path, strings.TrimSuffix(dir, string(filepath.Separator))+string(filepath.Separator)))
 }

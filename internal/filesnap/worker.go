@@ -22,7 +22,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -49,6 +51,7 @@ const (
 	touchGap    = 3 * time.Second
 	watchGap    = time.Minute
 	watchFor    = 30 * time.Minute
+	retryGap    = 10 * time.Minute // for a tree that fails, after watchFor
 	touchCost   = 10
 	watchCost   = 30
 	scanWorkers = 2
@@ -64,76 +67,111 @@ type watch struct {
 	ended    time.Time
 	took     time.Duration
 	scanning bool
+	begun    time.Time // when the running scan began
 	err      error
 	failed   time.Time // first failure since the last success
 }
 
+// next is when the tree is to be scanned again.
 func (w *watch) next() time.Time {
-	if w.due {
+	switch {
+	case w.due:
 		return w.ended.Add(max(touchGap, touchCost*w.took))
+	case w.err != nil && w.ended.Sub(w.touched) > watchFor:
+		return w.ended.Add(max(retryGap, watchCost*w.took))
 	}
 	return w.ended.Add(max(watchGap, watchCost*w.took))
 }
 
+// session is one open store with the work going on in it. A volume that
+// stops answering strands that work: the worker leaves it behind and goes
+// on with another store, and the last one out closes this.
+type session struct {
+	db      *DB
+	dir     string
+	work    sync.WaitGroup
+	slots   chan struct{}
+	placed  map[string]map[string]placed // by tree; see guard.memo
+	pruning atomic.Bool
+}
+
 // Worker follows tool calls and scans what they touch.
+//
+// mu is never held while a disk is waited for, so that Status always
+// answers.
 type Worker struct {
 	cfg Config
 
 	mu      sync.Mutex
-	db      *DB
-	dir     string // the directory db is in
-	away    error  // why Dir is not in use
-	last    error  // why nothing is being stored
+	policy  Policy // cfg.Policy, resolved
+	refused error  // what is wrong with its roots
+	open    *session
+	away    error // why Dir is not in use
+	last    error // why nothing is being stored
+	low     error // why nothing is being added: the volume is nearly full
 	trees   map[string]*watch
+	usage   Usage
 	scans   int
 	stored  int
 	busy    time.Duration
 	started time.Time
+	beat    time.Time // when the loop last came round
 }
 
-// NewWorker returns a worker for cfg. Roots are resolved through links
-// once, because scans compare real paths.
+// NewWorker returns a worker for cfg. It does not touch the disk, which
+// may not answer.
 func NewWorker(cfg Config) *Worker {
-	for _, list := range []*[]string{&cfg.Policy.Roots, &cfg.Policy.Exclude} {
-		var real []string
-		for _, p := range *list {
-			if r, err := filepath.EvalSymlinks(p); err == nil {
-				p = r
-			}
-			real = append(real, filepath.Clean(p))
-		}
-		*list = real
-	}
-	// The store must not take snapshots of itself.
-	for _, d := range []string{cfg.Dir, cfg.Fallback} {
-		if d != "" {
-			cfg.Policy.Exclude = append(cfg.Policy.Exclude, d)
-		}
-	}
 	return &Worker{cfg: cfg, trees: map[string]*watch{}, started: time.Now()}
+}
+
+// resolve brings the policy up to date with the links on the disk.
+func (w *Worker) resolve() {
+	p := w.cfg.Policy
+	p.Exclude = append([]string(nil), p.Exclude...)
+	var stores []string
+	// The store must not take snapshots of itself.
+	for _, d := range []string{w.cfg.Dir, w.cfg.Fallback} {
+		if d == "" {
+			continue
+		}
+		if d = filepath.Clean(d); w.reach(d) == nil {
+			p.Exclude = append(p.Exclude, d)
+		} else {
+			stores = append(stores, d) // not there to resolve, or to read
+		}
+	}
+	p, err := p.resolved()
+	p.Exclude = append(p.Exclude, stores...)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err != nil && w.refused == nil {
+		slog.Warn("file snapshots: check the roots", "err", err)
+	}
+	w.policy, w.refused = p, err
 }
 
 // Run follows feed until ctx ends.
 func (w *Worker) Run(ctx context.Context, next func(context.Context) ([]string, error)) {
-	defer w.closeStore()
+	defer w.closeStore(true)
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
-	var opened, pruned time.Time
-	var scans sync.WaitGroup
-	defer scans.Wait()
-	slots := make(chan struct{}, scanWorkers)
+	var checked, pruned time.Time
 	resumed := false
 	for {
-		if now := time.Now(); now.Sub(opened) >= retryDest {
-			opened = now
-			// The store must not change under a running scan.
+		now := time.Now()
+		w.mu.Lock()
+		w.beat = now
+		w.mu.Unlock()
+		if now.Sub(checked) >= retryDest {
+			checked = now
+			w.resolve()
 			if w.wantsReopen() {
-				scans.Wait()
 				w.openStore()
 			}
-			if !resumed && w.store() != nil {
+			w.space(w.session())
+			if s := w.session(); s != nil && !resumed {
 				resumed = true
-				w.resume(now)
+				w.resume(s, now)
 			}
 		}
 		paths, err := next(ctx)
@@ -141,31 +179,17 @@ func (w *Worker) Run(ctx context.Context, next func(context.Context) ([]string, 
 			slog.Warn("file snapshots: cannot read new tool calls", "err", err)
 		}
 		w.Touch(paths, time.Now())
-		if db := w.store(); db != nil {
-			if time.Since(pruned) >= pruneEvery {
+		if s := w.session(); s != nil {
+			if time.Since(pruned) >= pruneEvery && s.pruning.CompareAndSwap(false, true) {
 				pruned = time.Now()
-				if n, err := db.Prune(pruned.Add(-w.cfg.Keep), w.cfg.MaxBytes); err != nil {
-					slog.Warn("file snapshots: prune failed", "err", err)
-				} else if n > 0 {
-					slog.Info("file snapshots: pruned", "versions", n)
-				}
-			}
-			for {
-				t := w.take(time.Now())
-				if t == nil {
-					break
-				}
-				select {
-				case slots <- struct{}{}:
-				case <-ctx.Done():
-					return
-				}
-				scans.Add(1)
+				s.work.Add(1)
 				go func() {
-					defer func() { <-slots; scans.Done() }()
-					w.scan(ctx, db, t)
+					defer s.work.Done()
+					defer s.pruning.Store(false)
+					w.prune(s)
 				}()
 			}
+			w.dispatch(ctx, s)
 		}
 		select {
 		case <-ctx.Done():
@@ -175,63 +199,106 @@ func (w *Worker) Run(ctx context.Context, next func(context.Context) ([]string, 
 	}
 }
 
-// Touch notes that calls named these paths.
-func (w *Worker) Touch(paths []string, now time.Time) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	for _, p := range paths {
-		p = real(p)
-		t, ok := w.cfg.Policy.findTree(p)
-		if !ok {
-			continue
+// dispatch starts the scans that are due, as far as there are slots.
+func (w *Worker) dispatch(ctx context.Context, s *session) {
+	for ctx.Err() == nil {
+		select {
+		case s.slots <- struct{}{}:
+		default:
+			return
 		}
-		e := w.trees[t.path]
-		if !t.git {
-			// No repository says which files here matter, so only the
-			// ones a call names are kept.
-			if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {
-				if e == nil {
-					continue
-				}
-			}
+		t := w.take(time.Now())
+		if t == nil {
+			<-s.slots
+			return
 		}
-		if e == nil {
-			e = &watch{tree: t, named: map[string]bool{}}
-			w.trees[t.path] = e
-		}
-		e.touched, e.due = now, true
-		if !t.git {
-			e.named[p] = true
-		}
+		s.work.Add(1)
+		go func() {
+			defer s.work.Done()
+			defer func() { <-s.slots }()
+			w.scan(ctx, s, t)
+		}()
 	}
 }
 
-// real resolves the links in a path, as far as the path exists.
-func real(p string) string {
-	if r, err := filepath.EvalSymlinks(p); err == nil {
-		return r
+func (w *Worker) prune(s *session) {
+	n, err := s.db.Prune(time.Now().Add(-w.cfg.Keep), w.cfg.MaxBytes)
+	if err != nil {
+		slog.Warn("file snapshots: prune failed", "err", err)
+	} else if n > 0 {
+		slog.Info("file snapshots: pruned", "versions", n)
 	}
-	parent := filepath.Dir(p)
-	if parent == p {
-		return p
+	w.measure(s)
+}
+
+// measure notes what the store holds, for Status.
+func (w *Worker) measure(s *session) {
+	u, err := s.db.Usage()
+	if err != nil {
+		slog.Warn("file snapshots: cannot measure the store", "err", err)
+		return
 	}
-	return filepath.Join(real(parent), filepath.Base(p))
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.open == s {
+		w.usage = u
+	}
+}
+
+// Touch notes that calls named these paths.
+func (w *Worker) Touch(paths []string, now time.Time) {
+	w.mu.Lock()
+	policy := w.policy
+	w.mu.Unlock()
+	type touch struct {
+		tree
+		path    string
+		regular bool
+	}
+	var touches []touch
+	for _, p := range paths {
+		p = real(p)
+		if t, ok := policy.findTree(p); ok {
+			fi, err := os.Lstat(p)
+			touches = append(touches, touch{t, p, err == nil && fi.Mode().IsRegular()})
+		}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, t := range touches {
+		e := w.trees[t.tree.path]
+		if e == nil {
+			// Outside a repository nothing says which files matter, so
+			// only the ones a call names are kept.
+			if !t.git && !t.regular {
+				continue
+			}
+			e = &watch{tree: t.tree, named: map[string]bool{}}
+			w.trees[t.tree.path] = e
+		}
+		e.touched, e.due = now, true
+		if !t.git {
+			e.named[t.path] = true
+		}
+	}
 }
 
 // take claims the tree that has waited longest, if any is due.
 func (w *Worker) take(now time.Time) *watch {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.low != nil {
+		return nil // they stay due
+	}
 	var best *watch
 	for path, e := range w.trees {
 		if e.scanning {
 			continue
 		}
-		if !e.due && now.Sub(e.touched) > watchFor {
-			// A failure stays on show for a day.
-			if e.err == nil || now.Sub(e.touched) > 24*time.Hour {
-				delete(w.trees, path)
-			}
+		// After its last call a tree is watched for a while. One whose
+		// scans fail is tried for a day, and stays on show meanwhile.
+		if quiet := now.Sub(e.touched); !e.due && quiet > watchFor && (e.err == nil || quiet > 24*time.Hour) {
+			delete(w.trees, path)
 			continue
 		}
 		if now.Before(e.next()) {
@@ -242,28 +309,36 @@ func (w *Worker) take(now time.Time) *watch {
 		}
 	}
 	if best != nil {
-		best.scanning, best.due = true, false
+		best.scanning, best.due, best.begun = true, false, now
 	}
 	return best
 }
 
-func (w *Worker) scan(ctx context.Context, db *DB, e *watch) {
+func (w *Worker) scan(ctx context.Context, s *session, e *watch) {
+	low := w.space(s)
 	w.mu.Lock()
+	if low {
+		e.scanning, e.due = false, true
+		w.mu.Unlock()
+		return
+	}
 	named := make([]string, 0, len(e.named))
 	for p := range e.named {
 		named = append(named, p)
 	}
+	if s.placed[e.path] == nil {
+		s.placed[e.path] = map[string]placed{}
+	}
+	sc := &Scanner{db: s.db, policy: w.policy, limits: w.cfg.Limits, placed: s.placed[e.path]}
 	w.mu.Unlock()
 
-	var res Result
-	err := w.space()
 	begun := time.Now()
-	if err == nil {
-		s := &Scanner{db: db, policy: w.cfg.Policy, limits: w.cfg.Limits}
-		res, err = s.Scan(ctx, e.tree, named)
-	}
+	res, err := sc.Scan(ctx, e.tree, named)
 	if ctx.Err() != nil {
 		return
+	}
+	if res.Stored > 0 {
+		w.measure(s)
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -271,6 +346,12 @@ func (w *Worker) scan(ctx context.Context, db *DB, e *watch) {
 	w.scans++
 	w.busy += e.took
 	w.stored += res.Stored
+	if errors.Is(err, errOutside) {
+		if w.trees[e.path] == e {
+			delete(w.trees, e.path)
+		}
+		return
+	}
 	if err != nil {
 		if e.err == nil {
 			e.failed = e.ended
@@ -288,24 +369,30 @@ func (w *Worker) scan(ctx context.Context, db *DB, e *watch) {
 	}
 }
 
-func (w *Worker) space() error {
-	if w.cfg.Free == nil || w.cfg.MinFree <= 0 {
-		return nil
+// space notes whether the store's volume has room, and reports whether it
+// is too low.
+func (w *Worker) space(s *session) bool {
+	var low error
+	if s != nil && w.cfg.Free != nil && w.cfg.MinFree > 0 {
+		if free, err := w.cfg.Free(s.dir); err == nil && free < w.cfg.MinFree {
+			low = fmt.Errorf("%s has %d MiB free, under the %d MiB kept clear", s.dir, free>>20, w.cfg.MinFree>>20)
+		}
 	}
-	w.mu.Lock()
-	dir := w.dir
-	w.mu.Unlock()
-	free, err := w.cfg.Free(dir)
-	if err == nil && free < w.cfg.MinFree {
-		return fmt.Errorf("%s has %d MiB free, under the %d MiB kept clear", dir, free>>20, w.cfg.MinFree>>20)
-	}
-	return nil
-}
-
-func (w *Worker) store() *DB {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.db
+	if w.open == s {
+		if low != nil && w.low == nil {
+			slog.Warn("file snapshots: stopped", "err", low)
+		}
+		w.low = low
+	}
+	return low != nil
+}
+
+func (w *Worker) session() *session {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.open
 }
 
 func (w *Worker) reach(dir string) error {
@@ -320,22 +407,23 @@ func (w *Worker) reach(dir string) error {
 // wantsReopen reports whether the store in use is the wrong one: none, the
 // fallback while Dir is back, or one whose file has gone.
 func (w *Worker) wantsReopen() bool {
-	w.mu.Lock()
-	db, dir := w.db, w.dir
-	w.mu.Unlock()
+	s := w.session()
 	want := w.cfg.Dir
-	if w.reach(want) != nil {
+	if w.reach(want) != nil && w.cfg.Fallback != "" {
 		want = w.cfg.Fallback
 	}
-	if db == nil || dir != want {
+	if s == nil || s.dir != want {
 		return true
 	}
-	_, err := os.Stat(db.Path())
+	if w.reach(want) != nil {
+		return true
+	}
+	_, err := os.Stat(s.db.Path())
 	return errors.Is(err, fs.ErrNotExist)
 }
 
 func (w *Worker) openStore() {
-	w.closeStore()
+	w.closeStore(false)
 	try := func(dir string) (*DB, error) {
 		if dir == "" {
 			return nil, errors.New("no directory")
@@ -352,54 +440,89 @@ func (w *Worker) openStore() {
 		dir = w.cfg.Fallback
 		db, err = try(dir)
 	}
+	var s *session
+	if err == nil {
+		s = &session{db: db, dir: dir, slots: make(chan struct{}, scanWorkers), placed: map[string]map[string]placed{}}
+	}
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if away != nil && w.away == nil {
 		slog.Warn("file snapshots: the configured directory is away", "dir", w.cfg.Dir, "err", away, "using", dir)
 	}
 	w.away, w.last = away, err
-	if err != nil {
-		return
+	w.open, w.usage = s, Usage{}
+	if s != nil {
+		// Every tree under watch is new to this store, or out of date in
+		// it. A scan left behind in the old one keeps the old entry.
+		for path, e := range w.trees {
+			named := make(map[string]bool, len(e.named))
+			for p := range e.named {
+				named[p] = true
+			}
+			w.trees[path] = &watch{tree: e.tree, touched: e.touched, due: true, named: named}
+		}
+		slog.Info("file snapshots: storing", "dir", dir, "roots", w.policy.Roots)
 	}
-	w.db, w.dir = db, dir
-	// Every tree under watch is new to this store, or out of date in it.
-	for _, e := range w.trees {
-		e.due = true
+	w.mu.Unlock()
+	if s != nil {
+		w.measure(s)
 	}
-	slog.Info("file snapshots: storing", "dir", dir, "roots", w.cfg.Policy.Roots)
 }
 
-func (w *Worker) closeStore() {
+// closeStore lets go of the store, which closes when the work in it has
+// ended. Only wait waits for that.
+func (w *Worker) closeStore(wait bool) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.db != nil {
-		w.db.Close()
+	s := w.open
+	w.open = nil
+	w.mu.Unlock()
+	if s == nil {
+		return
 	}
-	w.db, w.dir = nil, ""
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.work.Wait()
+		s.db.Close()
+	}()
+	if wait {
+		<-done
+	}
 }
 
 // resume rescans what was active when the daemon last stopped.
-func (w *Worker) resume(now time.Time) {
-	db := w.store()
-	rows, err := db.db.Query("SELECT path, git FROM trees WHERE verified_at > ?", now.Add(-24*time.Hour).UnixNano())
+func (w *Worker) resume(s *session, now time.Time) {
+	trees, err := s.db.activeSince(now.Add(-24 * time.Hour))
 	if err != nil {
 		slog.Warn("file snapshots: cannot resume", "err", err)
 		return
 	}
-	defer rows.Close()
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for rows.Next() {
-		var t tree
-		if err := rows.Scan(&t.path, &t.git); err != nil {
-			return
-		}
+	for _, t := range trees {
 		// A tree deleted while the daemon was down is scanned too: that
 		// scan records the loss.
-		if w.trees[t.path] == nil && w.cfg.Policy.Root(t.path) != "" {
+		if w.trees[t.path] == nil && w.policy.covers(t.path) {
 			w.trees[t.path] = &watch{tree: t, named: map[string]bool{}, touched: now, due: true}
 		}
 	}
+}
+
+// activeSince lists the trees scanned after from.
+func (d *DB) activeSince(from time.Time) ([]tree, error) {
+	rows, err := d.db.Query("SELECT path, git FROM trees WHERE verified_at > ?", from.UnixNano())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []tree
+	for rows.Next() {
+		var t tree
+		if err := rows.Scan(&t.path, &t.git); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
 }
 
 // Status is what the worker is doing.
@@ -418,35 +541,46 @@ type Status struct {
 // FailingFor is how long a tree's scans may fail before Status says so.
 const FailingFor = 5 * time.Minute
 
-// Status reports the worker's state.
+// stuckFor is how long a scan, or one round of the loop, may take before
+// Status calls it stuck. git gets gitTimeout for each of its few calls.
+const stuckFor = 5 * gitTimeout
+
+// Status reports the worker's state from memory. It never touches a disk:
+// it has to answer when one does not.
 func (w *Worker) Status() Status {
 	w.mu.Lock()
-	st := Status{Dir: w.dir, Watching: len(w.trees), Scans: w.scans, Stored: w.stored, Busy: w.busy}
+	defer w.mu.Unlock()
+	st := Status{Watching: len(w.trees), Scans: w.scans, Stored: w.stored, Busy: w.busy, Usage: w.usage}
+	if w.open != nil {
+		st.Dir = w.open.dir
+	}
 	if w.away != nil {
 		st.Away = w.away.Error()
 	}
-	if w.last != nil {
-		st.Err = w.last.Error()
+	now := time.Now()
+	var stuck error
+	if w.beat.IsZero() {
+		if long := now.Sub(w.started); long > stuckFor {
+			stuck = fmt.Errorf("not started after %s", long.Round(time.Minute))
+		}
+	} else if long := now.Sub(w.beat); long > stuckFor {
+		stuck = fmt.Errorf("stuck for %s; a disk may not be answering", long.Round(time.Minute))
 	}
+	var why []string
+	for _, err := range []error{stuck, w.last, w.low, w.refused} {
+		if err != nil {
+			why = append(why, err.Error())
+		}
+	}
+	st.Err = strings.Join(why, "; ")
 	for _, e := range w.trees {
-		if e.err != nil && time.Since(e.failed) >= FailingFor {
+		switch {
+		case e.scanning && now.Sub(e.begun) > stuckFor:
+			st.Failing = append(st.Failing, fmt.Sprintf("%s: a scan has been running for %s; a disk may not be answering", e.path, now.Sub(e.begun).Round(time.Minute)))
+		case e.err != nil && now.Sub(e.failed) >= FailingFor:
 			st.Failing = append(st.Failing, e.path+": "+e.err.Error())
 		}
 	}
-	dir := w.dir
-	w.mu.Unlock()
 	sort.Strings(st.Failing)
-	if dir != "" {
-		// A connection of its own: the worker's one may be mid-scan.
-		if db, err := OpenRead(dir); err == nil {
-			st.Usage, err = db.Usage()
-			db.Close()
-			if err != nil {
-				st.Err = err.Error()
-			}
-		} else {
-			st.Err = err.Error()
-		}
-	}
 	return st
 }

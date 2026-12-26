@@ -36,6 +36,27 @@ work tree around it and keeps each changed file's bytes.
   recorded too: they date a loss. A missing root is an error, never a
   deletion.
 
+### What a record may claim
+
+`complete` rests on these intervals, so one rule covers them all: **an
+interval is claimed only as far as the path was proved to lead to the same
+unchanged file at both ends.**
+
+- A file is looked at by path before it is read and again after the time
+  the record gives. If a rename put another file there meanwhile, the read
+  is thrown away.
+- A file's change time says how long its bytes have held, not how long the
+  file has been at this path: `mv gen.new gen` leaves the times of the
+  files in it alone. So an interval also starts no earlier than its
+  directories arrived, which their own change times tell.
+- A scan vouches, by record, for the files it looked at and found
+  unchanged. The end of every other record in the tree is fixed where it
+  stood: the file was excluded, or its root went away, or it went over to
+  another tree.
+- Where the disk keeps no such times (Windows, FAT, anything in whole
+  seconds) each sighting stands for itself. The same bytes seen twice are
+  two records, with no claim about the time between.
+
 ## Where it lives
 
 `file_snapshots.dir`, a SQLite database of its own holding each distinct
@@ -59,8 +80,9 @@ is small enough to add to the hourly off-site backup.
 Defaults: 20 GB in all (`max_gb`), 30 days for a version that a later one
 replaced (`keep_days`), 1 MB for one file (`max_file_mb`). A file's newest
 version never expires by age, since it may be the last copy; it goes only
-when space runs out, after every replaced version. Scans stop while the
-volume has less than 10 GB free, and the doctor says so.
+when space runs out, after every replaced version. The size counts the
+write-ahead log, which is emptied after each prune. Scans stop while the
+volume has less than 10 GB free, and the doctor says so at once.
 
 Measured beside the live daemon on 26 December, a busy evening with about
 25 trees active: 4 MB for the first look, then about 10 MB in 67
@@ -94,15 +116,23 @@ After losing a home folder:
 
 ## Privacy
 
-- **Allowlist.** Nothing outside `roots` is read. `/` and the home folder
-  are refused as roots, because they hold keys, mail and browser profiles.
+- **Allowlist.** Nothing outside `roots` is read. A root that holds the
+  home folder is refused, because that has keys, mail and browser profiles
+  in it. That is judged on the disk, so a link or another spelling does not
+  get round it.
+- **Real paths only.** Each file is reached from its root one directory at
+  a time, and a link at any step is refused, so the path the rules judged
+  is the file that is read. A directory that becomes a link counts as
+  deleted. Excluded directories, the store among them, are recognised by
+  what they are on the disk as well as by name.
 - **`.gitignore` holds.** In a repository the file list comes from git, so
   ignored files are never opened by a scan.
 - **Credential files are refused** by name (`.env*`, `id_*`, `*.pem`,
   `.netrc`, cloud and CLI credential files), and by content for private
   keys. The record says a file was withheld and why, never what it held.
-- The store is readable by its owner only (0600, in a 0700 folder), and
-  nothing sends it anywhere.
+- The store is readable by its owner only (0600, in a 0700 folder), also
+  when the folder and files were there before. A folder that holds other
+  things keeps its mode. Nothing sends the store anywhere.
 
 A token pasted into an ordinary source file is kept, as it already is in
 the transcript and in git. Treat the store like `mnemo.db`.
@@ -149,7 +179,11 @@ beside an installed daemon, `cmd/snapshot-watch`.
   that is appended to all day costs its full compressed size each time,
   which is why the limit is low. Storing files in chunks would fix both.
 - Only macOS and Linux have a change time to rely on. On Windows a version
-  is known to hold from the moment it was read.
+  is known to hold only at the moments it was read.
+- A directory moved away and back between two scans, with another in its
+  place meanwhile, is not noticed.
+- A program that writes through a memory map changes bytes before the
+  change time shows it.
 
 ## Considered and not chosen
 

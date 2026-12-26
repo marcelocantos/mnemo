@@ -10,7 +10,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,8 +35,9 @@ type Limits struct {
 // Scanner takes snapshots into a DB.
 type Scanner struct {
 	db     *DB
-	policy Policy
+	policy Policy // resolved
 	limits Limits
+	placed map[string]placed // see guard.memo
 	// Now and ChangeTime let a measurement replay past events. Now is
 	// time.Now, and ChangeTime the inode's change time, when nil.
 	Now        func() time.Time
@@ -72,12 +73,13 @@ type last struct {
 	ctime   int64
 	ino     int64
 	blob    int64
-	fileID  int64 // files.id
+	readAt  int64
+	end     int64 // when the version was last known to hold
 }
 
 // Scan brings the store up to date with one tree. Afterwards every file
 // the store knows in it has, as its newest version, what was on disk when
-// the scan began or later.
+// the scan began or later, or a version whose end is already fixed.
 //
 // For a git work tree the files are those git reports changed or
 // untracked (so .gitignore holds), those in commits made since the last
@@ -97,19 +99,25 @@ func (s *Scanner) Scan(ctx context.Context, t tree, named []string) (Result, err
 		return Result{}, err
 	}
 
+	g := s.guard()
+	defer g.close()
 	head := oldHead
 	wanted := append([]string(nil), named...)
-	gone := false
-	if root := s.policy.Root(t.path); root != "" {
-		// An unmounted volume is not a deletion.
-		if _, err := os.Lstat(root); err != nil {
-			return Result{}, fmt.Errorf("root is away: %w", err)
-		}
+	treeGone := false
+	if s.policy.Root(t.path) != "" {
+		_, err = g.enter(t.path)
+	} else if s.policy.covers(t.path) {
+		// The tree starts above a root, and the roots are looked at below.
+		_, err = os.Lstat(t.path)
+	} else {
+		err = errOutside
 	}
-	if _, err := os.Lstat(t.path); errors.Is(err, os.ErrNotExist) {
+	if gone(err) {
 		// The work tree itself is gone. Its files are too, and that is
 		// worth recording: it dates the loss.
-		gone = true
+		treeGone = true
+	} else if err != nil {
+		return Result{}, err
 	} else if t.git {
 		since := began.Add(-firstLook)
 		if verified != 0 {
@@ -124,42 +132,55 @@ func (s *Scanner) Scan(ctx context.Context, t tree, named []string) (Result, err
 	for p := range known {
 		wanted = append(wanted, p)
 	}
+	sort.Strings(wanted) // directory by directory, for the guard
 
 	var recs []record
 	var res Result
+	// The versions this scan found to hold still. The tree's verified_at
+	// vouches for these and for the ones it adds, and for no other.
+	holds := map[int64]bool{}
 	budget := s.limits.MaxNew
-	seen := make(map[string]bool, len(wanted))
 	type candidate struct {
 		path string
 		info os.FileInfo
 	}
 	var changed []candidate
-	for _, p := range wanted {
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		if s.policy.Root(p) == "" {
+	var away error
+	for i, p := range wanted {
+		if i > 0 && p == wanted[i-1] {
 			continue
 		}
 		old, have := known[p]
-		fi, err := os.Lstat(p)
+		// was records a state without bytes, if it is news.
+		was := func(state State, reason string) {
+			switch {
+			case !have:
+			case old.state == state:
+				holds[old.version] = true
+			default:
+				recs = append(recs, record{path: p, state: state, reason: reason, readAt: s.now()})
+			}
+		}
+		fi, since, err := g.look(p)
 		switch {
-		case err == nil && !fi.Mode().IsRegular():
+		case errors.Is(err, errOutside):
+		case isAway(err):
+			away = err
+		case gone(err):
+			reason := ""
+			if !errors.Is(err, fs.ErrNotExist) {
+				reason = err.Error()
+			}
+			was(Absent, reason)
+		case err != nil:
+			was(Unread, err.Error())
+		case !fi.Mode().IsRegular():
 			// A directory or link where a file was: the file is gone.
-			if have && old.state != Absent {
-				recs = append(recs, record{path: p, state: Absent, reason: "replaced by " + kind(fi), readAt: s.now()})
-			}
-		case err == nil:
-			if !have || !s.same(p, fi, old) {
-				changed = append(changed, candidate{p, fi})
-			}
-		case errors.Is(err, os.ErrNotExist) || notDirectory(err):
-			if have && old.state != Absent {
-				recs = append(recs, record{path: p, state: Absent, readAt: s.now()})
-			}
-		case have && old.state != Unread:
-			recs = append(recs, record{path: p, state: Unread, reason: err.Error(), readAt: s.now()})
+			was(Absent, "replaced by "+kind(fi))
+		case have && s.same(p, fi, since, old):
+			holds[old.version] = true
+		default:
+			changed = append(changed, candidate{p, fi})
 		}
 	}
 	// Newest first, so that the size limit defers the stale ones.
@@ -170,15 +191,19 @@ func (s *Scanner) Scan(ctx context.Context, t tree, named []string) (Result, err
 		}
 		if budget <= 0 {
 			// Its recorded version is out of date, so say when that one
-			// was last known to hold. Without this the tree's new
-			// verified_at would vouch for it.
-			if old, have := known[c.path]; have && old.state != Unread {
+			// was last known to hold.
+			if old, have := known[c.path]; have && old.state == Unread {
+				holds[old.version] = true
+			} else if have {
 				recs = append(recs, record{path: c.path, state: Unread, reason: "changed, and waiting for the next scan", readAt: s.now()})
 			}
 			res.Waiting++
 			continue
 		}
-		r := s.read(c.path)
+		r, err := s.read(c.path)
+		if err != nil {
+			return Result{}, err
+		}
 		budget -= int64(len(r.body))
 		recs = append(recs, r)
 	}
@@ -189,21 +214,23 @@ func (s *Scanner) Scan(ctx context.Context, t tree, named []string) (Result, err
 	}
 	defer tx.Rollback()
 	if treeID == 0 {
-		if gone || len(recs) == 0 && !t.git {
-			return res, nil
+		if treeGone || len(recs) == 0 && !t.git {
+			return res, away
 		}
-		r, err := tx.Exec("INSERT INTO trees (path, git) VALUES (?, ?)", t.path, t.git)
-		if err != nil {
-			return Result{}, err
-		}
-		if treeID, err = r.LastInsertId(); err != nil {
+		if err := tx.QueryRow(`INSERT INTO trees (path, git) VALUES (?, ?)
+			ON CONFLICT(path) DO UPDATE SET git = excluded.git RETURNING id`, t.path, t.git).Scan(&treeID); err != nil {
 			return Result{}, err
 		}
 	}
 	for _, r := range recs {
-		if err := s.store(tx, treeID, r, known[r.path], verified); err != nil {
+		id, err := s.store(tx, treeID, r)
+		if err != nil {
 			return Result{}, fmt.Errorf("%s: %w", r.path, err)
 		}
+		holds[id] = true
+	}
+	if err := vouch(tx, treeID, holds); err != nil {
+		return Result{}, err
 	}
 	if _, err := tx.Exec("UPDATE trees SET head = ?, verified_at = ?, waiting = ? WHERE id = ?", head, began.UnixNano(), res.Waiting, treeID); err != nil {
 		return Result{}, err
@@ -212,7 +239,26 @@ func (s *Scanner) Scan(ctx context.Context, t tree, named []string) (Result, err
 		return Result{}, err
 	}
 	res.Stored, res.Took = len(recs), time.Since(wall)
-	return res, nil
+	return res, away
+}
+
+func (s *Scanner) guard() *guard {
+	if s.placed == nil {
+		s.placed = map[string]placed{}
+	}
+	return &guard{policy: s.policy, memo: s.placed, changeTime: s.ChangeTime, now: s.now}
+}
+
+// newest selects each file's newest version. Its end is fixed, or is the
+// last scan that vouched for it.
+const newest = `SELECT f.path, v.id, v.state, COALESCE(v.blob, 0), v.size, v.mtime, v.ctime, v.ino, v.read_at,
+	CASE WHEN v.seen_at != 0 THEN v.seen_at ELSE MAX(v.read_at, t.verified_at) END
+	FROM files f JOIN trees t ON t.id = f.tree
+	JOIN versions v ON v.id = (SELECT MAX(id) FROM versions WHERE file = f.id) `
+
+func (l *last) scan(row interface{ Scan(...any) error }) (path string, err error) {
+	err = row.Scan(&path, &l.version, &l.state, &l.blob, &l.size, &l.mtime, &l.ctime, &l.ino, &l.readAt, &l.end)
+	return path, err
 }
 
 func (s *Scanner) known(ctx context.Context, treeID int64) (map[string]last, error) {
@@ -220,16 +266,15 @@ func (s *Scanner) known(ctx context.Context, treeID int64) (map[string]last, err
 	if treeID == 0 {
 		return out, nil
 	}
-	rows, err := s.db.db.QueryContext(ctx, `SELECT f.path, f.id, v.id, v.state, COALESCE(v.blob, 0), v.size, v.mtime, v.ctime, v.ino
-		FROM files f JOIN versions v ON v.id = (SELECT MAX(id) FROM versions WHERE file = f.id) WHERE f.tree = ?`, treeID)
+	rows, err := s.db.db.QueryContext(ctx, newest+"WHERE f.tree = ?", treeID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var p string
 		var l last
-		if err := rows.Scan(&p, &l.fileID, &l.version, &l.state, &l.blob, &l.size, &l.mtime, &l.ctime, &l.ino); err != nil {
+		p, err := l.scan(rows)
+		if err != nil {
 			return nil, err
 		}
 		out[p] = l
@@ -237,143 +282,249 @@ func (s *Scanner) known(ctx context.Context, treeID int64) (map[string]last, err
 	return out, rows.Err()
 }
 
-type record struct {
-	path      string
-	state     State
-	reason    string
-	body      []byte
-	info      os.FileInfo
-	changedAt time.Time
-	readAt    time.Time
+// vouch fixes the end of every version in the tree that is not in holds,
+// before the tree's verified_at moves on, and frees the ends of those that
+// are.
+func vouch(tx *sql.Tx, treeID int64, holds map[int64]bool) error {
+	rows, err := tx.Query(`SELECT v.id, v.seen_at = 0 FROM files f
+		JOIN versions v ON v.id = (SELECT MAX(id) FROM versions WHERE file = f.id) WHERE f.tree = ?`, treeID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var shut, open []int64
+	for rows.Next() {
+		var id int64
+		var isOpen bool
+		if err := rows.Scan(&id, &isOpen); err != nil {
+			return err
+		}
+		if isOpen && !holds[id] {
+			shut = append(shut, id)
+		} else if !isOpen && holds[id] {
+			open = append(open, id)
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for _, id := range shut {
+		if err := shutVersion(tx, id); err != nil {
+			return err
+		}
+	}
+	for _, id := range open {
+		if _, err := tx.Exec("UPDATE versions SET seen_at = 0 WHERE id = ?", id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// same reports whether the file is the one recorded, by the disk's word.
-// The change time is the kernel's: no program can set it back.
-func (s *Scanner) same(path string, fi os.FileInfo, old last) bool {
-	if old.state == Absent || old.state == Unread || old.ctime == 0 {
+// shutVersion fixes a version's end at the last scan that vouched for it.
+func shutVersion(tx *sql.Tx, id int64) error {
+	_, err := tx.Exec(`UPDATE versions SET seen_at = MAX(read_at, (SELECT t.verified_at FROM files f JOIN trees t ON t.id = f.tree
+		WHERE f.id = versions.file)) WHERE id = ? AND seen_at = 0`, id)
+	return err
+}
+
+// record is one state of a file that this scan proved: it held from start
+// to readAt.
+type record struct {
+	path   string
+	state  State
+	reason string
+	body   []byte
+	info   os.FileInfo // nil when there is no file to describe
+	start  time.Time   // zero: only known at readAt
+	readAt time.Time
+}
+
+// same reports whether the file is the one recorded and has been all
+// along, by the disk's word.
+func (s *Scanner) same(path string, fi os.FileInfo, since time.Time, old last) bool {
+	if old.state == Absent || old.state == Unread || old.ctime == 0 || unixNano(since) > old.end {
 		return false
 	}
 	ino, _ := identity(fi)
-	return fi.Size() == old.size && fi.ModTime().UnixNano() == old.mtime && s.changeTime(path, fi).UnixNano() == old.ctime && ino == old.ino
+	return fi.Size() == old.size && fi.ModTime().UnixNano() == old.mtime && unixNano(s.changeTime(path, fi)) == old.ctime && ino == old.ino
+}
+
+func unixNano(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.UnixNano()
 }
 
 func (s *Scanner) changeTime(path string, fi os.FileInfo) time.Time {
 	if s.ChangeTime != nil {
 		return s.ChangeTime(path, fi)
 	}
-	_, c := identity(fi)
-	return c
+	return changeTime(fi)
 }
 
-// read takes one file's bytes, making sure it held still meanwhile.
-func (s *Scanner) read(path string) record {
-	r := record{path: path, state: Content}
-	if why := CredentialName(path); why != "" {
-		r.state, r.reason = Withheld, why
+// read takes one file's bytes. What it returns was at path from
+// record.start to record.readAt: the path led to the same unchanged file
+// before the bytes were read, and again after readAt. The error is for
+// the scan, not the file.
+func (s *Scanner) read(path string) (record, error) {
+	look := func() (os.FileInfo, time.Time, error) {
+		g := s.guard() // from the root again: a directory may have moved
+		defer g.close()
+		return g.look(path)
+	}
+	failed := func(err error) (record, error) {
+		r := record{path: path, state: Unread, reason: err.Error(), readAt: s.now()}
+		if isAway(err) || errors.Is(err, errOutside) {
+			return r, err
+		}
+		if gone(err) {
+			r.state, r.reason = Absent, ""
+		}
+		return r, nil
 	}
 	for range 3 {
-		f, err := openRegular(path)
+		before, since, err := look()
 		if err != nil {
-			r.readAt, r.info, r.body = s.now(), nil, nil
-			if errors.Is(err, os.ErrNotExist) {
-				r.state, r.reason = Absent, ""
-			} else {
-				r.state, r.reason = Unread, err.Error()
-			}
-			return r
+			return failed(err)
 		}
-		before, err := f.Stat()
-		if err == nil && r.state == Content && before.Size() <= s.limits.MaxFile {
-			r.body, err = io.ReadAll(io.LimitReader(f, s.limits.MaxFile+1))
+		if !before.Mode().IsRegular() {
+			return record{path: path, state: Absent, reason: "replaced by " + kind(before), readAt: s.now()}, nil
 		}
-		var after os.FileInfo
-		if err == nil {
-			after, err = f.Stat()
-		}
-		f.Close()
-		r.readAt = s.now()
-		if err != nil {
-			r.state, r.reason, r.body = Unread, err.Error(), nil
-			return r
-		}
-		if after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) || !s.changeTime(path, after).Equal(s.changeTime(path, before)) ||
-			r.state == Content && before.Size() <= s.limits.MaxFile && int64(len(r.body)) != after.Size() {
-			r.body = nil
+		changed := s.changeTime(path, before)
+		if wait := changed.Add(clockTick).Sub(s.now()); clockTick > 0 && wait > 0 && wait <= clockTick {
+			// Another change in this tick would leave no trace.
+			time.Sleep(wait)
 			continue
 		}
-		r.info, r.changedAt = after, s.changeTime(path, after)
-		if r.state != Content {
-			return r
+		r := record{path: path, state: Content, info: before}
+		if why := CredentialName(path); why != "" {
+			r.state, r.reason = Withheld, why // and never opened
+		} else if before.Size() > s.limits.MaxFile {
+			r.state, r.reason = TooLarge, fmt.Sprintf("%d bytes, over the limit of %d", before.Size(), s.limits.MaxFile)
+		} else {
+			g := s.guard()
+			r.body, err = g.read(path, before, s.limits.MaxFile+1)
+			g.close()
 		}
-		if after.Size() > s.limits.MaxFile {
-			r.state, r.body, r.reason = TooLarge, nil, fmt.Sprintf("%d bytes, over the limit of %d", after.Size(), s.limits.MaxFile)
-			return r
+		// Taken before the last look, so that the look covers it.
+		r.readAt = s.now()
+		after, sinceAfter, lookErr := look()
+		if lookErr != nil {
+			return failed(lookErr)
+		}
+		if !os.SameFile(before, after) || after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) ||
+			!s.changeTime(path, after).Equal(changed) || !sinceAfter.Equal(since) {
+			continue
+		}
+		if err != nil {
+			return failed(err)
+		}
+		if r.state == Content && int64(len(r.body)) != after.Size() {
+			continue
 		}
 		if why := CredentialContent(r.body); why != "" {
 			r.state, r.body, r.reason = Withheld, nil, why
 		}
-		return r
+		if !changed.IsZero() {
+			if r.start = changed.Add(clockTick); since.After(r.start) {
+				r.start = since
+			}
+		}
+		return r, nil
 	}
-	return record{path: path, state: Unread, reason: "kept changing while it was read", readAt: r.readAt}
+	return record{path: path, state: Unread, reason: "kept changing while it was read", readAt: s.now()}, nil
 }
 
-func (s *Scanner) store(tx *sql.Tx, treeID int64, r record, old last, verified int64) error {
-	fileID := old.fileID
-	if r.state == Unread && old.state == Unread {
-		return nil // still unread: nothing new to say
+// store adds what a scan found to the file's history, and returns the
+// version that says it. It trusts nothing the scan read from the store
+// earlier: another scan, or a prune, may have come between.
+func (s *Scanner) store(tx *sql.Tx, treeID int64, r record) (int64, error) {
+	var cur last
+	_, err := cur.scan(tx.QueryRow(newest+"WHERE f.path = ?", r.path))
+	have := err == nil
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
 	}
-	if fileID == 0 {
-		// A file can move between trees: a directory becomes a work tree.
-		if err := tx.QueryRow(`INSERT INTO files (path, tree) VALUES (?, ?)
-			ON CONFLICT(path) DO UPDATE SET tree = excluded.tree RETURNING id`, r.path, treeID).Scan(&fileID); err != nil {
-			return err
+	readAt := r.readAt.UnixNano()
+	if have && cur.readAt > readAt {
+		return 0, nil // seen since by a scan of another tree
+	}
+	if !have && r.state == Absent {
+		return 0, nil
+	}
+	if have {
+		// Before the file changes trees: its end is for the old one to say.
+		if err := shutVersion(tx, cur.version); err != nil {
+			return 0, err
 		}
 	}
-	// The version this replaces was last known good at the previous scan.
-	if _, err := tx.Exec(`UPDATE versions SET seen_at = MAX(read_at, ?) WHERE file = ? AND seen_at = 0`, verified, fileID); err != nil {
-		return err
+	var fileID int64
+	// A file can move between trees: a directory becomes a work tree.
+	if err := tx.QueryRow(`INSERT INTO files (path, tree) VALUES (?, ?)
+		ON CONFLICT(path) DO UPDATE SET tree = excluded.tree RETURNING id`, r.path, treeID).Scan(&fileID); err != nil {
+		return 0, err
 	}
-	var blob any
+
+	var blob int64
 	if r.state == Content {
 		sum := sha256.Sum256(r.body)
-		var id int64
-		err := tx.QueryRow("SELECT id FROM blobs WHERE sha = ?", sum[:]).Scan(&id)
+		err := tx.QueryRow("SELECT id FROM blobs WHERE sha = ?", sum[:]).Scan(&blob)
 		if errors.Is(err, sql.ErrNoRows) {
-			err = tx.QueryRow("INSERT INTO blobs (sha, size, z) VALUES (?, ?, ?) RETURNING id", sum[:], len(r.body), s.db.enc.EncodeAll(r.body, nil)).Scan(&id)
+			err = tx.QueryRow("INSERT INTO blobs (sha, size, z) VALUES (?, ?, ?) RETURNING id", sum[:], len(r.body), s.db.enc.EncodeAll(r.body, nil)).Scan(&blob)
 		}
 		if err != nil {
-			return err
-		}
-		blob = id
-		if old.state == Content && old.blob == id && old.ctime == 0 {
-			// No change time to compare, so it was read again to find out.
-			// The same bytes are the same version, seen once more.
-			_, err := tx.Exec("UPDATE versions SET read_at = ?, seen_at = 0 WHERE id = ?", r.readAt.UnixNano(), old.version)
-			return err
+			return 0, err
 		}
 	}
 	var size, mtime, ctime, ino, mode int64
-	changed := r.changedAt
 	if r.info != nil {
 		size, mtime, mode = r.info.Size(), r.info.ModTime().UnixNano(), int64(r.info.Mode())
 		ino, _ = identity(r.info)
-		if !r.changedAt.IsZero() {
-			ctime = r.changedAt.UnixNano()
-			// A disk that keeps whole seconds cannot show a second change
-			// within the same one. Look again next time.
-			if r.changedAt.Nanosecond() == 0 && r.readAt.Sub(r.changedAt) < 2*time.Second {
-				ctime = 0
-			}
-		}
+		ctime = unixNano(s.changeTime(r.path, r.info))
 	}
 	// No change time, or one after the read (a clock moved): all that is
 	// known is the moment of the read.
-	if changed.IsZero() || changed.After(r.readAt) {
-		changed = r.readAt
+	start := readAt
+	if !r.start.IsZero() && r.start.Before(r.readAt) {
+		start = r.start.UnixNano()
 	}
-	_, err := tx.Exec(`INSERT INTO versions (file, state, blob, reason, changed_at, read_at, size, mtime, ctime, ino, mode)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, fileID, r.state, blob, r.reason, changed.UnixNano(), r.readAt.UnixNano(), size, mtime, ctime, ino, mode)
-	return err
+
+	if have && cur.state == r.state && cur.blob == blob {
+		// The same again. It is one version if nothing can have come
+		// between: the new proof reaches back to the old one's end.
+		extend := start <= cur.end || r.state != Content && ctime == 0 && cur.ctime == 0
+		slide := false
+		if !extend && r.state == Content && cur.ctime == 0 {
+			// Two sightings, and no telling what was there between them.
+			// Keep the first of a run and the last.
+			var state State
+			var b int64
+			err := tx.QueryRow("SELECT state, COALESCE(blob, 0) FROM versions WHERE file = ? AND id < ? ORDER BY id DESC LIMIT 1", fileID, cur.version).Scan(&state, &b)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return 0, err
+			}
+			slide = err == nil && state == Content && b == blob
+		}
+		if extend || slide {
+			_, err := tx.Exec(`UPDATE versions SET changed_at = CASE WHEN ? THEN ? ELSE changed_at END,
+				reason = ?, read_at = ?, seen_at = 0, size = ?, mtime = ?, ctime = ?, ino = ?, mode = ? WHERE id = ?`,
+				slide, start, r.reason, readAt, size, mtime, ctime, ino, mode, cur.version)
+			return cur.version, err
+		}
+	}
+	if have && cur.state != Unread {
+		start = max(start, cur.end) // something else was there then
+	}
+	var blobArg any
+	if r.state == Content {
+		blobArg = blob
+	}
+	var id int64
+	err = tx.QueryRow(`INSERT INTO versions (file, state, blob, reason, changed_at, read_at, size, mtime, ctime, ino, mode)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`, fileID, r.state, blobArg, r.reason, start, readAt, size, mtime, ctime, ino, mode).Scan(&id)
+	return id, err
 }
 
 func kind(fi os.FileInfo) string {

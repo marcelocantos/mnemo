@@ -347,7 +347,9 @@ func (c FileSnapshotsConfig) EffectiveDirs(home string) (dir, fallback string) {
 }
 
 // Resolve returns the worker's settings. ok is false when the feature is
-// off.
+// off. It judges the names alone, without touching a disk: the worker
+// resolves links, and refuses a root that then turns out to hold the home
+// folder.
 func (c FileSnapshotsConfig) Resolve(home string) (cfg filesnap.Config, ok bool, err error) {
 	if len(c.Roots) == 0 {
 		return cfg, false, nil
@@ -360,7 +362,7 @@ func (c FileSnapshotsConfig) Resolve(home string) (cfg filesnap.Config, ok bool,
 				return nil, fmt.Errorf("file_snapshots.%s: %q is not an absolute path", key, p)
 			}
 			p = filepath.Clean(p)
-			if key == "roots" && (p == filepath.Dir(p) || p == filepath.Clean(home)) {
+			if key == "roots" && (p == filepath.Dir(p) || home != "" && filesnap.Within(filepath.Clean(home), p)) {
 				// The home folder holds keys, mail and browser profiles.
 				return nil, fmt.Errorf("file_snapshots.roots: %q is too broad; name the directories that hold work", p)
 			}
@@ -374,6 +376,7 @@ func (c FileSnapshotsConfig) Resolve(home string) (cfg filesnap.Config, ok bool,
 	if cfg.Policy.Exclude, err = abs("exclude", c.Exclude); err != nil {
 		return cfg, false, err
 	}
+	cfg.Policy.Home = home
 	if c.MaxGB < 0 || c.KeepDays < 0 || c.MaxFileMB < 0 {
 		return cfg, false, fmt.Errorf("file_snapshots: max_gb, keep_days and max_file_mb must not be negative")
 	}
@@ -1314,6 +1317,9 @@ func WriteConfig(cfg Config) error {
 		return err
 	}
 	if err := cfg.validateTerminal(); err != nil {
+		return err
+	}
+	if _, _, err := cfg.FileSnapshots.Resolve(home); err != nil {
 		return err
 	}
 	path := filepath.Join(home, ".mnemo", "config.json")

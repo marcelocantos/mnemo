@@ -1972,9 +1972,20 @@ func New(dbPath, projectDir string) (*Store, error) {
 // the OLD schema, and touching a new column fails with "no such
 // column". Workers that only read long-standing columns need not.
 func (s *Store) AwaitSchemaUpgrade() {
+	_ = s.AwaitSchemaUpgradeContext(context.Background())
+}
+
+// AwaitSchemaUpgradeContext is AwaitSchemaUpgrade for a worker that can be
+// told to stop: it gives up when ctx ends, and returns ctx's error.
+func (s *Store) AwaitSchemaUpgradeContext(ctx context.Context) error {
 	if s.upgradeDone != nil {
-		<-s.upgradeDone
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-s.upgradeDone:
+		}
 	}
+	return nil
 }
 
 // Close closes the store.
@@ -5117,12 +5128,8 @@ func (s *Store) Watch(ctx context.Context) error {
 	// Same reason as IngestAll: a watcher that ingests during CREATE
 	// INDEX is another writer on the lock the migration needs. Honour
 	// cancellation so Close is not stuck behind a long upgrade.
-	if s.upgradeDone != nil {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-s.upgradeDone:
-		}
+	if err := s.AwaitSchemaUpgradeContext(ctx); err != nil {
+		return err
 	}
 
 	projectDirs := s.projectDirs()

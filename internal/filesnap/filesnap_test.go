@@ -508,7 +508,7 @@ func TestWorkerFallsBackAndReturns(t *testing.T) {
 		t.Fatal("no store yet, and none wanted")
 	}
 	w.openStore()
-	defer w.closeStore()
+	defer w.closeStore(true)
 	if st := w.Status(); st.Dir != fallback || st.Away == "" || st.Err != "" {
 		t.Fatalf("with the volume away: %+v", st)
 	}
@@ -531,16 +531,25 @@ func TestWorkerStopsShortOfAFullDisk(t *testing.T) {
 	f := newFixture(t)
 	w := NewWorker(Config{Dir: filepath.Join(filepath.Dir(f.root), "s2"), Policy: Policy{Roots: []string{f.root}},
 		MinFree: 100, Free: func(string) (int64, error) { return 99, nil }})
+	w.resolve()
 	w.openStore()
-	defer w.closeStore()
+	defer w.closeStore(true)
 	write(t, f.path("a"), "x")
 	w.Touch([]string{f.path("a")}, time.Now())
 	e := w.take(time.Now())
 	if e == nil {
 		t.Fatal("nothing due")
 	}
-	w.scan(context.Background(), w.store(), e)
-	if e.err == nil || !strings.Contains(e.err.Error(), "free") {
-		t.Errorf("scanned with the disk full: %v", e.err)
+	w.scan(context.Background(), w.session(), e)
+	if st := w.Status(); st.Scans != 0 || !strings.Contains(st.Err, "free") {
+		t.Errorf("scanned with the disk full, or did not say so: %+v", st)
+	}
+	if w.take(time.Now().Add(time.Hour)) != nil {
+		t.Error("the next scan goes ahead with the disk still full")
+	}
+	w.cfg.Free = func(string) (int64, error) { return 101, nil }
+	w.space(w.session())
+	if w.take(time.Now().Add(time.Hour)) != e || w.Status().Err != "" {
+		t.Error("the scan was not made up for once there was room")
 	}
 }

@@ -204,3 +204,62 @@ func TestSnapshotsWithoutAnIndex(t *testing.T) {
 		t.Errorf("%s %q as of %s %v", r.Verdict, r.Content, r.AsOf, r.Reasons)
 	}
 }
+
+// A file that was gone, or could not be read, at the last look is not
+// "complete" because a call wrote it since the first look that found it so.
+func TestLaterLooksOutrankTheWriteBetweenThem(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "f")
+	tr := newTranscript(dir)
+	tr.read(filepath.Join(dir, "g"), "g", 1, 1, 1) // 1-2
+	tr.write(f, "written\n")                       // 3-4
+	storetest.WriteJSONL(t, dir, "repo", "s", tr.entries)
+	s := storetest.NewStore(t, dir)
+	if err := s.IngestAll(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := replay.OpenReadOnly(s.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	since, until := at(0), at(60)
+	for _, tc := range []struct {
+		name   string
+		states []seen
+		want   replay.Verdict
+	}{
+		{"nothing seen", nil, replay.VerdictComplete},
+		{"gone again", []seen{{f, string(filesnap.Absent), "", 2, 20}}, replay.VerdictPartial},
+		{"still unreadable", []seen{{f, string(filesnap.Unread), "", 2, 20}}, replay.VerdictPartial},
+		{"gone before the write only", []seen{{f, string(filesnap.Absent), "", 1, 2}}, replay.VerdictComplete},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := replay.NewDB(db).CollectEvidence(replay.EvidenceScope{Since: &since, Until: &until,
+				Snapshots: []*filesnap.DB{snapshotStore(t, tc.states...)}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r := replay.Rebuild(f, got[f]); r.Verdict != tc.want || string(r.Content) != "written\n" {
+				t.Errorf("%s %q %v, want %s", r.Verdict, r.Content, r.Reasons, tc.want)
+			}
+		})
+	}
+}
+
+// Both stores can hold a version from the same change, one of them seen
+// for longer. The longer sight counts, whichever store is read first.
+func TestTheLongestSightOfAVersionCounts(t *testing.T) {
+	const content = string(filesnap.Content)
+	short, long := snapshotStore(t, seen{"/w/a", content, "a\n", 3, 5}), snapshotStore(t, seen{"/w/a", content, "a\n", 3, 20})
+	for _, stores := range [][]*filesnap.DB{{short, long}, {long, short}} {
+		since, until := at(0), at(30)
+		got, err := replay.SnapshotTimeline(replay.EvidenceScope{Since: &since, Until: &until, Snapshots: stores})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := replay.Rebuild("/w/a", got["/w/a"]); !r.AsOf.Equal(at(20)) {
+			t.Errorf("as of %s, want %s", r.AsOf, at(20))
+		}
+	}
+}

@@ -16,3 +16,7 @@ func identity(fi os.FileInfo) (ino int64, changed time.Time) {
 	}
 	return int64(st.Ino), time.Unix(st.Ctimespec.Unix())
 }
+
+// clockTick is how far a change time can lag the change: APFS records the
+// exact time.
+const clockTick time.Duration = 0

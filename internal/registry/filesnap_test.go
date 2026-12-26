@@ -144,3 +144,57 @@ func TestReloadStartsAndStopsFileSnapshots(t *testing.T) {
 		t.Errorf("a refused root must show in the health check: %+v", h)
 	}
 }
+
+// A worker stuck on a disk must not hold a config change up, nor the
+// shutdown that waits for the same lock. The next one waits its turn.
+func TestReloadDoesNotWaitForAStuckWorker(t *testing.T) {
+	r := NewRegistry(context.Background(), store.Config{}, "")
+	defer r.Close()
+	home := t.TempDir()
+	stuck := make(chan struct{})
+	e := &userEntry{store: storetest.NewStore(t, t.TempDir()), homeDir: home, bgStarted: true, snapDone: stuck, snapCancel: func() {}}
+	r.mu.Lock()
+	r.stores["u"] = e
+	r.mu.Unlock()
+	dir := filepath.Join(t.TempDir(), "snaps")
+	reloaded := make(chan struct{})
+	go func() {
+		defer close(reloaded)
+		r.Reload(store.Config{FileSnapshots: store.FileSnapshotsConfig{Roots: []string{"~/work"}, Dir: dir}})
+	}()
+	select {
+	case <-reloaded:
+	case <-time.After(20 * time.Second):
+		t.Fatal("Reload waits for the stuck worker")
+	}
+	if w, err := e.fileSnapshots(); w == nil || err != nil || w.Status().Dir != "" {
+		t.Errorf("the new worker went ahead of the old one: %v %v", w, err)
+	}
+	close(stuck)
+	eventually(t, "the new worker takes over", func() bool {
+		w, _ := e.fileSnapshots()
+		return w != nil && w.Status().Dir == dir
+	})
+}
+
+// The doctor speaks of file snapshots, not of the backup code they borrow.
+func TestAwayIsNotReportedAsABackupProblem(t *testing.T) {
+	r := NewRegistry(context.Background(), store.Config{}, "")
+	defer r.Close()
+	home := t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, ".mnemo"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	e := &userEntry{store: storetest.NewStore(t, t.TempDir()), homeDir: home}
+	r.startFileSnapshots(e, store.FileSnapshotsConfig{Roots: []string{"~/work"}, Dir: filepath.Join(t.TempDir(), "volume", "snaps")})
+	defer r.stopFileSnapshots(e)
+	var h diag.CheckResult
+	eventually(t, "the fallback in use", func() bool {
+		w, err := e.fileSnapshots()
+		h = fileSnapshotsHealth(w, err, home)
+		return strings.Contains(h.Detail, "fallback")
+	})
+	if h.Severity == diag.OK || strings.Contains(h.Detail, "backup") {
+		t.Errorf("%+v", h)
+	}
+}

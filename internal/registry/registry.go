@@ -135,14 +135,14 @@ type userEntry struct {
 	watchMu           sync.Mutex         // guards watchCancel
 	watchCancel       context.CancelFunc // cancels the realtime watcher; nil when not running
 	watchWorkers      sync.WaitGroup     // tracks watcher goroutine for hot-reload
-	snapMu            sync.Mutex         // guards snap and snapCancel
+	snapMu            sync.Mutex         // guards the four below
 	snap              *filesnap.Worker   // nil when file snapshots are off
 	snapErr           error              // why they could not start
 	snapCancel        context.CancelFunc
-	snapWorkers       sync.WaitGroup
-	homeDir           string // remembered for Reload's ~/ expansion
-	bgStarted         bool   // true after startWorkers launched singleton bg work
-	projectDir        string // transcript root for deferred startWorkers
+	snapDone          chan struct{} // closed when the last one started has ended
+	homeDir           string        // remembered for Reload's ~/ expansion
+	bgStarted         bool          // true after startWorkers launched singleton bg work
+	projectDir        string        // transcript root for deferred startWorkers
 }
 
 // NewRegistry builds an empty Registry. The baseCtx is cancelled on

@@ -5,8 +5,10 @@ package registry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/marcelocantos/mnemo/internal/backup"
@@ -18,6 +20,11 @@ import (
 // startFileSnapshots starts keeping copies of the files agents change
 // (🎯T299), if the config names any roots. It takes the section as an
 // argument because startWorkers runs with r.mu held and Reload without.
+//
+// Neither this nor stopFileSnapshots waits for anything, or touches a
+// disk: Reload holds reloadMu, which Close needs, and startWorkers r.mu,
+// which everything needs. The goroutine does the waiting, first for the
+// worker before it, which may be stuck on a disk.
 func (r *Registry) startFileSnapshots(e *userEntry, section store.FileSnapshotsConfig) {
 	cfg, on, err := section.Resolve(e.homeDir)
 	e.snapMu.Lock()
@@ -31,43 +38,62 @@ func (r *Registry) startFileSnapshots(e *userEntry, section store.FileSnapshotsC
 		return
 	}
 	cfg.Free = backup.FreeBytes
-	// Away gives up on a volume that does not answer.
-	cfg.Reach = func(dir string) error { return backup.Away(dir, "") }
+	cfg.Reach = func(dir string) error {
+		// Away gives up on a volume that does not answer. Its error is
+		// about backups, and this is not one.
+		if err := backup.Away(dir, ""); err != nil {
+			return errors.New("not available: " + strings.TrimPrefix(err.Error(), backup.ErrDestinationUnavailable.Error()+": "))
+		}
+		return nil
+	}
 	w := filesnap.NewWorker(cfg)
 	ctx, cancel := context.WithCancel(r.baseCtx)
-	e.snap, e.snapCancel = w, cancel
+	before, done := e.snapDone, make(chan struct{})
+	e.snap, e.snapCancel, e.snapDone = w, cancel, done
 	e.workers.Add(1)
-	e.snapWorkers.Add(1)
 	go func() {
 		defer e.workers.Done()
-		defer e.snapWorkers.Done()
-		e.store.AwaitSchemaUpgrade()
-		db, err := store.OpenReadOnly(e.store.DBPath(), 5*time.Second)
-		if err == nil {
-			defer db.Close()
-			db.SetMaxOpenConns(1)
-			var feed *filesnap.Feed
-			if feed, err = filesnap.NewFeed(ctx, db, e.homeDir); err == nil {
-				w.Run(ctx, feed.Next)
-				return
-			}
+		defer close(done)
+		defer cancel()
+		if before != nil {
+			<-before
 		}
-		if ctx.Err() == nil {
+		err := e.store.AwaitSchemaUpgradeContext(ctx)
+		if err == nil {
+			err = followToolCalls(ctx, w, e)
+		}
+		if err != nil && ctx.Err() == nil {
 			slog.Warn("file snapshots: not started", "err", err)
 			e.snapMu.Lock()
-			e.snap, e.snapErr = nil, err
+			if e.snap == w {
+				e.snap, e.snapErr = nil, err
+			}
 			e.snapMu.Unlock()
 		}
 	}()
 }
 
+// followToolCalls runs w until ctx ends. The error is why it could not.
+func followToolCalls(ctx context.Context, w *filesnap.Worker, e *userEntry) error {
+	db, err := store.OpenReadOnly(e.store.DBPath(), 5*time.Second)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	feed, err := filesnap.NewFeed(ctx, db, e.homeDir)
+	if err != nil {
+		return err
+	}
+	w.Run(ctx, feed.Next)
+	return nil
+}
+
 func (r *Registry) stopFileSnapshots(e *userEntry) {
 	e.snapMu.Lock()
-	cancel := e.snapCancel
-	e.snapMu.Unlock()
-	if cancel != nil {
-		cancel()
-		e.snapWorkers.Wait()
+	defer e.snapMu.Unlock()
+	if e.snapCancel != nil {
+		e.snapCancel()
 	}
 }
 
@@ -96,15 +122,22 @@ func fileSnapshotsHealth(w *filesnap.Worker, startErr error, home string) diag.C
 	u := st.Usage
 	detail := fmt.Sprintf("%d versions of %d files in %.2f GiB at %s; %d trees watched, %d files withheld as credentials, %d too large",
 		u.Versions, u.Files, float64(u.Bytes)/(1<<30), st.Dir, st.Watching, u.Withheld, u.TooLarge)
-	switch {
-	case st.Err != "":
-		return diag.Warning(st.Err+"; "+detail, fix)
-	case st.Away != "":
-		return diag.Warning("using the fallback inside the home folder: "+st.Away+"; "+detail,
-			"mount the volume file_snapshots.dir is on; until then the copies would be lost with the home folder")
-	case len(st.Failing) > 0:
-		return diag.Warning(fmt.Sprintf("%d trees cannot be scanned, first %s; %s", len(st.Failing), st.Failing[0], detail), fix)
-	case filesnap.Within(st.Dir, home):
+	var wrong []string
+	todo := fix
+	if st.Away != "" {
+		wrong = append(wrong, "using the fallback inside the home folder: "+st.Away)
+		todo = "mount the volume file_snapshots.dir is on; until then the copies would be lost with the home folder"
+	}
+	if st.Err != "" {
+		wrong, todo = append(wrong, st.Err), fix
+	}
+	if len(st.Failing) > 0 {
+		wrong, todo = append(wrong, fmt.Sprintf("%d trees cannot be scanned, first %s", len(st.Failing), st.Failing[0])), fix
+	}
+	if len(wrong) > 0 {
+		return diag.Warning(strings.Join(append(wrong, detail), "; "), todo)
+	}
+	if filesnap.Within(st.Dir, home) {
 		// Chosen, not broken: a machine may have one disk.
 		detail += "; inside the home folder, so lost with it (set file_snapshots.dir to another volume)"
 	}

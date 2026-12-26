@@ -5,25 +5,8 @@
 
 package filesnap
 
-import (
-	"errors"
-	"fmt"
-	"os"
-	"syscall"
-)
+import "syscall"
 
-// openRegular opens a regular file and nothing else: not through a link,
-// and without waiting for a writer if a pipe has taken its place.
-func openRegular(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
-		f.Close()
-		return nil, fmt.Errorf("%s is not a regular file", path)
-	}
-	return f, nil
-}
-
-func notDirectory(err error) bool { return errors.Is(err, syscall.ENOTDIR) }
+// openFlags refuse a link, and do not wait for a writer if a pipe has
+// taken the file's place.
+const openFlags = syscall.O_NOFOLLOW | syscall.O_NONBLOCK

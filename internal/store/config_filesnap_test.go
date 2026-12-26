@@ -32,6 +32,8 @@ func TestFileSnapshotsResolve(t *testing.T) {
 		"home":          {Roots: []string{"~"}},
 		"home, spelled": {Roots: []string{home + "/work/.."}},
 		"disk":          {Roots: []string{"/"}},
+		"above home":    {Roots: []string{filepath.Dir(home)}},
+		"above, by ..":  {Roots: []string{"~/../.."}},
 		"relative root": {Roots: []string{"work"}},
 		"relative dir":  {Roots: []string{"~/work"}, Dir: "snaps"},
 		"negative":      {Roots: []string{"~/work"}, MaxGB: -1},

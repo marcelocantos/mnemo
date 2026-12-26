@@ -4,6 +4,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"path/filepath"
 	"testing"
@@ -125,4 +126,14 @@ func tableExists(t *testing.T, s *Store, name string) bool {
 		return false
 	}
 	return n == 1
+}
+
+// A worker told to stop during a long upgrade stops.
+func TestAwaitSchemaUpgradeContextGivesUp(t *testing.T) {
+	s := &Store{upgradeDone: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := s.AwaitSchemaUpgradeContext(ctx); err == nil {
+		t.Error("reported an upgrade that has not finished")
+	}
 }
