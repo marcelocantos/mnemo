@@ -68,34 +68,39 @@ static ssize_t writepath_counting_write(int fd, const void *buf, size_t n) {
 // slots at the counters above. The bytes counted are the ones SQLite asks
 // the kernel to write. mmap writeback of the WAL index is not a pwrite,
 // so it stays out of the total.
+//
+// Both slots or neither: it counts as installed only with both hooks in,
+// and a refusal of the second takes the first out again. Otherwise a later
+// call would save the wrapper as the original, and the next pwrite recurses.
 static int installSQLiteIssuedCounter(void) {
 	sqlite3_vfs *vfs;
-	sqlite3_syscall_ptr cur;
+	sqlite3_syscall_ptr orig_pwrite, orig_write;
 	if (writepath_issued_installed) {
 		return 0;
 	}
 	vfs = sqlite3_vfs_find(0);
-	if (vfs == 0 || vfs->xGetSystemCall == 0 || vfs->xSetSystemCall == 0) {
+	// An older VFS ends before the system-call fields.
+	if (vfs == 0 || vfs->iVersion < 3 || vfs->xGetSystemCall == 0 || vfs->xSetSystemCall == 0) {
 		return 1;
 	}
-	cur = vfs->xGetSystemCall(vfs, "pwrite");
-	if (cur == 0) {
+	orig_pwrite = vfs->xGetSystemCall(vfs, "pwrite");
+	if (orig_pwrite == 0) {
 		return 2;
 	}
-	writepath_orig_pwrite = (ssize_t (*)(int, const void *, size_t, off_t))cur;
+	orig_write = vfs->xGetSystemCall(vfs, "write");
+	if (orig_write == 0) {
+		return 5;
+	}
+	writepath_orig_pwrite = (ssize_t (*)(int, const void *, size_t, off_t))orig_pwrite;
+	writepath_orig_write = (ssize_t (*)(int, const void *, size_t))orig_write;
 	if (vfs->xSetSystemCall(vfs, "pwrite", (sqlite3_syscall_ptr)writepath_counting_pwrite) != 0) {
 		return 3;
 	}
-	// pwrite is already wrapped. A later call must not save the wrapper
-	// as the original, or the next pwrite recurses.
-	writepath_issued_installed = 1;
-	cur = vfs->xGetSystemCall(vfs, "write");
-	if (cur != 0) {
-		writepath_orig_write = (ssize_t (*)(int, const void *, size_t))cur;
-		if (vfs->xSetSystemCall(vfs, "write", (sqlite3_syscall_ptr)writepath_counting_write) != 0) {
-			return 4;
-		}
+	if (vfs->xSetSystemCall(vfs, "write", (sqlite3_syscall_ptr)writepath_counting_write) != 0) {
+		vfs->xSetSystemCall(vfs, "pwrite", orig_pwrite);
+		return 4;
 	}
+	writepath_issued_installed = 1;
 	return 0;
 }
 
@@ -131,6 +136,8 @@ func installSQLiteIssuedCounter() error {
 		return fmt.Errorf("sqlite issued counter: pwrite hook was refused")
 	case 4:
 		return fmt.Errorf("sqlite issued counter: write hook was refused")
+	case 5:
+		return fmt.Errorf("sqlite issued counter: write slot is empty")
 	default:
 		return fmt.Errorf("sqlite issued counter: install returned %d", int(rc))
 	}
