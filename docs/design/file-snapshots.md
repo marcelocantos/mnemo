@@ -63,8 +63,9 @@ when space runs out, after every replaced version. Scans stop while the
 volume has less than 10 GB free, and the doctor says so.
 
 Measured beside the live daemon on 26 December, a busy evening with about
-25 trees active: 4 MB for the first look, then about 7 MB in 45 minutes,
-which is 220 MB for a day that is busy throughout, or 90 days in 20 GB.
+25 trees active: 4 MB for the first look, then about 10 MB in 67
+minutes, which is 210 MB for a day that is busy throughout, or 95 days
+in 20 GB.
 That is over the 100 MB a day 🎯T299 asked for. CPU was 4% of one core,
 nearly all of it git.
 
@@ -124,9 +125,9 @@ No file was wrongly called `complete`. Six files are missed even in the
 best case: their work tree was first named more than an hour after the
 commit.
 
-**Live.** The same worker followed real agent work for 45 minutes, on a
-machine at a load average of 300 to 700. Of 300 files in 38 commits made
-meanwhile, 294 were held exactly as committed. Four of the others were
+**Live.** The same worker followed real agent work for 67 minutes, on a
+machine at a load average of 300 to 700. Of 451 files in 54 commits made
+meanwhile, 444 were held exactly as committed. Five of the others were
 over 1 MB. One is a Git LFS picture, where git holds a pointer and the
 store holds the picture. The last was captured, then edited again within
 the second the commit time is rounded to.
