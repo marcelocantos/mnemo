@@ -144,7 +144,7 @@ var knownStateKeys = map[string]struct{}{
 // DefaultStatePath returns ~/.mnemo/state.json for the calling user's
 // home directory.
 func DefaultStatePath() (string, error) {
-	home, err := os.UserHomeDir()
+	home, err := EffectiveHome()
 	if err != nil {
 		return "", err
 	}
