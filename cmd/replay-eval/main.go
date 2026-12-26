@@ -67,6 +67,7 @@ func main() {
 	out := flag.String("out", "", "results JSON")
 	floor := flag.String("floor", "2026-12-01T00:00:00Z", "earliest transcript time to consider")
 	engine := flag.String("engine", "evidence", "evidence (judged rebuild) or ops (the op-timeline engine, no judgement)")
+	snapDir := flag.String("snapshots", "", "file snapshot store to use as evidence")
 	flag.Parse()
 	if *casesPath == "" || *work == "" || *out == "" {
 		flag.Usage()
@@ -110,7 +111,7 @@ func main() {
 	case "ops":
 		src, err = load(db, floorT, maxEnd)
 	case "evidence":
-		src, err = loadEvidence(db, floorT, maxEnd, cases)
+		src, err = loadEvidence(db, floorT, maxEnd, cases, *snapDir)
 	default:
 		err = fmt.Errorf("unknown engine %q", *engine)
 	}

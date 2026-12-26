@@ -43,6 +43,27 @@ mnemo replay-files --legacy --since 2026-08-01T00:00:00Z --until 2026-08-26T00:0
 Design: `docs/design/transcript-file-replay.md`. Never writes into a live
 git checkout unless `--allow-live-tree` is set.
 
+**File snapshots** (🎯T299) keep the bytes of files agents change, whoever
+wrote them: a script, a formatter, git. Off until the config names roots:
+
+```json
+{"file_snapshots": {"roots": ["~/work"], "dir": "/Volumes/Other/mnemo/file-snapshots"}}
+```
+
+Put `dir` on another volume than the files, and create its parent folder
+yourself. `replay-files` then uses the snapshots by itself; its `snapshot`
+verdict means the exact bytes, as of the time shown. If the config and
+the index were lost too, name the store:
+
+```bash
+mnemo file-snapshots                       # what is held, and since when
+mnemo replay-files --since 2026-12-23T00:00:00Z --snapshots /Volumes/Other/mnemo/file-snapshots
+```
+
+Files git ignores, credential files and private keys are never kept.
+`mnemo ops doctor` reports the store under `files.snapshots`. Design:
+`docs/design/file-snapshots.md`.
+
 ## Full setup (all steps required)
 
 Installation is not complete until all four steps succeed. Do not stop

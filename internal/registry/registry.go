@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +30,7 @@ import (
 	"github.com/marcelocantos/mnemo/internal/breaker"
 	"github.com/marcelocantos/mnemo/internal/compact"
 	"github.com/marcelocantos/mnemo/internal/diag"
+	"github.com/marcelocantos/mnemo/internal/filesnap"
 	"github.com/marcelocantos/mnemo/internal/plugin"
 	"github.com/marcelocantos/mnemo/internal/reviewer"
 	"github.com/marcelocantos/mnemo/internal/store"
@@ -132,9 +134,14 @@ type userEntry struct {
 	watchMu           sync.Mutex         // guards watchCancel
 	watchCancel       context.CancelFunc // cancels the realtime watcher; nil when not running
 	watchWorkers      sync.WaitGroup     // tracks watcher goroutine for hot-reload
-	homeDir           string             // remembered for Reload's ~/ expansion
-	bgStarted         bool               // true after startWorkers launched singleton bg work
-	projectDir        string             // transcript root for deferred startWorkers
+	snapMu            sync.Mutex         // guards snap and snapCancel
+	snap              *filesnap.Worker   // nil when file snapshots are off
+	snapErr           error              // why they could not start
+	snapCancel        context.CancelFunc
+	snapWorkers       sync.WaitGroup
+	homeDir           string // remembered for Reload's ~/ expansion
+	bgStarted         bool   // true after startWorkers launched singleton bg work
+	projectDir        string // transcript root for deferred startWorkers
 }
 
 // NewRegistry builds an empty Registry. The baseCtx is cancelled on
@@ -864,10 +871,16 @@ func (r *Registry) startWorkers(username, projectDir string, e *userEntry) {
 	// Periodic backup worker (🎯T61). Opted in by default; opt out via
 	// {"backup": {"disabled": true}} in config.json.
 	r.startBackupWorker(username, e, logger)
+	// Reclaim the -wal after write bursts. Independent of the backup
+	// worker: it was started at the tail of startBackupWorker, so turning
+	// backups off on 24 Dec 2026 also stopped the only thing that
+	// truncates the -wal, which then grew to several GB (🎯T301).
+	e.store.StartWALMaintenance(r.baseCtx)
 	// Independent of backup configuration (🎯T154).
 	r.startStreamSegWatcher(e)
 	r.startStructuralRetirementBackfill(e)
 	r.startHoursWorker(e)
+	r.startFileSnapshots(e, r.cfg.FileSnapshots)
 
 	// Daemon connection sweeper (🎯T60). Marks daemon_connections rows
 	// closed once last_seen_at falls outside the idle threshold. The
@@ -1107,13 +1120,6 @@ func (r *Registry) startBackupWorker(username string, e *userEntry, logger *slog
 		defer e.workers.Done()
 		w.Run(r.baseCtx)
 	}()
-
-	// Reclaim the -wal after write bursts. Started alongside the backup
-	// worker because the two share the quiescence signal, and because the
-	// backup's own VACUUM INTO is the single longest reader on the
-	// system — the thing that lets the WAL reach its high-water mark in
-	// the first place.
-	e.store.StartWALMaintenance(r.baseCtx)
 
 	// (🎯T154: the streamseg watcher and the structural-retirement
 	// backfill used to be started here, at the tail of this function.
@@ -1571,6 +1577,19 @@ func (r *Registry) Reload(newCfg store.Config) ReloadReport {
 			// the caller is not told the live set changed.
 			report.RequiresRestart = append(report.RequiresRestart, "plugins")
 		}
+	}
+	if !reflect.DeepEqual(old.FileSnapshots, newCfg.FileSnapshots) {
+		report.Changed = append(report.Changed, "file_snapshots")
+		for _, e := range entries {
+			r.mu.Lock()
+			started := e.bgStarted
+			r.mu.Unlock()
+			if started {
+				r.stopFileSnapshots(e)
+				r.startFileSnapshots(e, newCfg.FileSnapshots)
+			}
+		}
+		report.Adopted = append(report.Adopted, "file_snapshots")
 	}
 	if !signalSourcesEqual(old.SignalSources, newCfg.SignalSources) {
 		report.Changed = append(report.Changed, "signal_sources")

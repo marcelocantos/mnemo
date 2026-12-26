@@ -39,6 +39,7 @@ var otherCommands = map[string]struct {
 	"budget":               {cmdBudget, "Spend, projection and throttle state"},
 	"edge":                 {cmdEdge, "Manage federation edges"},
 	"replay-files":         {cmdReplayFiles, "Rebuild files from transcript history, with a verdict per file"},
+	"file-snapshots":       {cmdFileSnapshots, "Show the store of files agents changed"},
 	"dedupe-entries":       {cmdDedupeEntries, "Remove duplicate entries rows (daemon must be stopped)"},
 }
 

@@ -4,7 +4,9 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -12,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/marcelocantos/mnemo/internal/filesnap"
 	"github.com/marcelocantos/mnemo/internal/replay"
 	"github.com/marcelocantos/mnemo/internal/store"
 	_ "github.com/mattn/go-sqlite3"
@@ -33,6 +36,8 @@ func cmdReplayFiles(args []string) {
 	var paths multiFlag
 	fs.Var(&paths, "path", "absolute file path to rebuild (repeatable; default: every file written in scope)")
 	seedTime := fs.String("seed-time", "", "RFC3339 time the --seed-from tree is a copy of (e.g. the backup time)")
+	var snapDirs multiFlag
+	fs.Var(&snapDirs, "snapshots", "directory of a file snapshot store (repeatable; default: file_snapshots in the config)")
 	legacy := fs.Bool("legacy", false, "use the op-timeline engine, which gives no per-file verdict")
 	fs.Usage = func() {
 		fmt.Fprint(os.Stderr, `usage: mnemo replay-files [flags]
@@ -47,6 +52,9 @@ and say for each file how far the result can be trusted:
             as complete, with a text base from a Write update, whole-file
             Read or verified Edit pre-image. Encoding, a byte-order mark
             and line endings may differ from the original file.
+  snapshot  the exact bytes mnemo read from the disk, as of the time
+            shown (needs file_snapshots in the config). Something ran
+            after that time and may have changed the file.
   partial   compare before use. The copy may contain proposed changes
             that never ran. Shell commands, including quoted heredocs,
             and unstructured results cannot certify file content.
@@ -71,6 +79,9 @@ sessions run commands, expect partial for most files and complete for few.
                        the root of a mounted backup
   --seed-time <t>      when that tree was captured (required with
                        --seed-from); edits after it are replayed onto it
+  --snapshots <dir>    a file snapshot store (repeatable). Name it when the
+                       config was lost. Without an index, snapshots alone
+                       are used.
   --out <dir>          quarantine root (default ~/.mnemo/replay/<run-id>)
   --dry-run            judge without writing files
   --json               print the report as JSON
@@ -82,11 +93,12 @@ Examples:
   mnemo replay-files --since 2026-12-23T08:45:00Z --until 2026-12-24T08:12:00Z \
       --seed-from / --seed-time 2026-12-23T08:45:00Z
   mnemo replay-files --since 2026-12-01T00:00:00Z --path ~/.config/app/settings.json
+  mnemo replay-files --since 2026-12-23T00:00:00Z --snapshots /Volumes/Other/mnemo/file-snapshots
 `)
 	}
 	_ = fs.Parse(args)
 
-	if (*legacy && (len(paths) > 0 || *seedTime != "")) || (!*legacy && *noSeed) || fs.NArg() != 0 {
+	if (*legacy && (len(paths) > 0 || *seedTime != "" || len(snapDirs) > 0)) || (!*legacy && *noSeed) || fs.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "replay-files: unexpected arguments or flags for the selected engine")
 		os.Exit(2)
 	}
@@ -101,12 +113,22 @@ Examples:
 		os.Exit(1)
 	}
 	dbPath := filepath.Join(home, ".mnemo", "mnemo.db")
-	db, err := replay.OpenReadOnly(dbPath)
-	if err != nil {
+	var snaps []*filesnap.DB
+	if !*legacy {
+		if snaps, err = openSnapshots(home, snapDirs); err != nil {
+			fmt.Fprintf(os.Stderr, "replay-files: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	var db *sql.DB
+	if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) && len(snaps) > 0 && *session == "" {
+		fmt.Fprintf(os.Stderr, "replay-files: there is no index at %s; using file snapshots alone\n", dbPath)
+	} else if db, err = replay.OpenReadOnly(dbPath); err != nil {
 		fmt.Fprintf(os.Stderr, "replay-files: open db: %v\n", err)
 		os.Exit(1)
+	} else {
+		defer db.Close()
 	}
-	defer db.Close()
 
 	scope := replay.Scope{SessionID: *session, Repo: *repo, Source: *source}
 	if *since != "" {
@@ -126,15 +148,23 @@ Examples:
 		scope.Until = &t
 	}
 
-	rdb := replay.NewDB(db)
+	var rdb *replay.DB
+	if db != nil {
+		rdb = replay.NewDB(db)
+	}
 	if !*legacy {
 		status := runJudgedReplay(rdb, judgedOpts{
 			scope: scope, paths: paths, seedFrom: *seedFrom, seedTime: *seedTime,
-			out: *out, home: home, dryRun: *dryRun, allowLive: *allowLive, jsonOut: *jsonOut,
+			out: *out, home: home, dryRun: *dryRun, allowLive: *allowLive, jsonOut: *jsonOut, snaps: snaps,
 		})
-		if err := db.Close(); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			status = 1
+		for _, d := range snaps {
+			d.Close()
+		}
+		if db != nil {
+			if err := db.Close(); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				status = 1
+			}
 		}
 		os.Exit(status)
 	}
@@ -214,6 +244,36 @@ type judgedOpts struct {
 	dryRun    bool
 	allowLive bool
 	jsonOut   bool
+	snaps     []*filesnap.DB
+}
+
+// openSnapshots opens the named stores, or those the config has. A named
+// store must exist; a configured one may not have been written yet.
+func openSnapshots(home string, dirs []string) ([]*filesnap.DB, error) {
+	named := len(dirs) > 0
+	if !named {
+		cfg, err := store.LoadConfig()
+		if err != nil {
+			return nil, fmt.Errorf("config: %w (name the store with --snapshots)", err)
+		}
+		dir, fallback := cfg.FileSnapshots.EffectiveDirs(home)
+		dirs = []string{dir}
+		if fallback != "" {
+			dirs = append(dirs, fallback)
+		}
+	}
+	var out []*filesnap.DB
+	for _, d := range dirs {
+		db, err := filesnap.OpenRead(d)
+		if errors.Is(err, os.ErrNotExist) && !named {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("file snapshots in %s: %w", d, err)
+		}
+		out = append(out, db)
+	}
+	return out, nil
 }
 
 // judgedFile is one row of the report.
@@ -240,7 +300,7 @@ func runJudgedReplay(rdb *replay.DB, o judgedOpts) int {
 	if o.scope.Repo != "" || o.scope.Source != "" {
 		return fail("--repo and --source apply only with --legacy")
 	}
-	es := replay.EvidenceScope{Since: o.scope.Since, Until: o.scope.Until, SessionID: o.scope.SessionID}
+	es := replay.EvidenceScope{Since: o.scope.Since, Until: o.scope.Until, SessionID: o.scope.SessionID, Snapshots: o.snaps}
 	for _, p := range o.paths {
 		abs, err := filepath.Abs(p)
 		if err != nil {
@@ -277,7 +337,13 @@ func runJudgedReplay(rdb *replay.DB, o judgedOpts) int {
 		}
 	}
 
-	byPath, err := rdb.CollectEvidence(es)
+	var byPath map[string][]replay.Evidence
+	var err error
+	if rdb != nil {
+		byPath, err = rdb.CollectEvidence(es)
+	} else {
+		byPath, err = replay.SnapshotTimeline(es)
+	}
 	if err != nil {
 		return fail("collect: %v", err)
 	}
@@ -435,6 +501,9 @@ func runJudgedReplay(rdb *replay.DB, o judgedOpts) int {
 	}
 	if counts[replay.VerdictCompleteText] > 0 {
 		fmt.Println("  complete-text files are right line by line: check their encoding, byte-order mark and line endings.")
+	}
+	if counts[replay.VerdictSnapshot] > 0 {
+		fmt.Println("  snapshot files are exact as of the time shown: check for work done after it.")
 	}
 	if counts[replay.VerdictSeedOnly] > 0 {
 		fmt.Println("  seed-only files are your seed unchanged: nothing recorded says they stayed that way.")

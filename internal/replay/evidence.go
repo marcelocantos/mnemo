@@ -84,6 +84,8 @@ type Evidence struct {
 	// Seed marks a full image supplied by the operator, not seen in a
 	// transcript.
 	Seed bool
+	// Snapshot marks a full image mnemo read from the disk itself.
+	Snapshot bool
 	// TextOnly marks a full image that is exact in its lines but not
 	// necessarily in its bytes. Claude's Read returns LF where the file
 	// has CRLF or bare CR, so a file rebuilt from a Read is the right
@@ -118,6 +120,10 @@ const (
 	// Read, which does not record carriage returns. Every line is right;
 	// a file that used CRLF comes back with LF.
 	VerdictCompleteText Verdict = "complete-text"
+	// VerdictSnapshot: the content is what mnemo read from the disk, byte
+	// for byte, as of AsOf. Something later may have changed the file, and
+	// none of it was applied.
+	VerdictSnapshot Verdict = "snapshot"
 	// VerdictSeedOnly: the content is the operator's seed and the
 	// transcripts record nothing about the file after it. That is not
 	// evidence the file stayed the same: programs change files without
@@ -132,7 +138,7 @@ const (
 )
 
 // Verdicts lists every verdict, strongest claim first.
-var Verdicts = []Verdict{VerdictComplete, VerdictCompleteText, VerdictSeedOnly, VerdictPartial, VerdictNone}
+var Verdicts = []Verdict{VerdictComplete, VerdictCompleteText, VerdictSnapshot, VerdictSeedOnly, VerdictPartial, VerdictNone}
 
 // FileResult is the rebuild of one path.
 type FileResult struct {
@@ -172,7 +178,9 @@ func SortEvidence(evs []Evidence) {
 func Rebuild(path string, evs []Evidence) FileResult {
 	SortEvidence(evs)
 	result, pending := rebuild(path, evs, false)
-	if !pending {
+	// Bytes read from the disk are worth more than a later proposal that
+	// nothing confirms.
+	if !pending || result.Verdict == VerdictSnapshot {
 		return result
 	}
 
@@ -199,6 +207,7 @@ func rebuild(path string, evs []Evidence, comparison bool) (FileResult, bool) {
 		have     bool   // content holds some image of the file
 		content  string // current image
 		seedOnly bool   // content is a seed with nothing recorded after it
+		snapshot bool   // content is a snapshot with nothing applied after it
 		textOnly bool   // the base is exact in lines, not necessarily in bytes
 		// What extends the chain reads and writes only what the chain
 		// itself established. Doubt is recorded apart, so evidence that
@@ -234,13 +243,16 @@ func rebuild(path string, evs []Evidence, comparison bool) (FileResult, bool) {
 		}
 		r.DeltasApplied, r.ChecksPassed = 0, 0
 		// Checked here so that no way of arriving at an image skips it.
-		if strings.ContainsRune(content, unicode.ReplacementChar) {
+		// Bytes from the disk were never decoded.
+		if !e.Snapshot && strings.ContainsRune(content, unicode.ReplacementChar) {
 			gap(e, "%s holds U+FFFD, which may stand for bytes that are not UTF-8", e.Origin)
 		}
 	}
 
 	// edit extends the chain by one exact replacement, or says why not.
 	edit := func(e Evidence) {
+		before := content
+		defer func() { snapshot = snapshot && content == before }()
 		if e.Append {
 			if !have {
 				gap(e, "%s appends to a file no full image of which is recorded", e.Origin)
@@ -363,7 +375,7 @@ func rebuild(path string, evs []Evidence, comparison bool) (FileResult, bool) {
 					e.TextOnly = e.TextOnly || e.writeUpdate
 					setFull(e, body)
 					pending = false
-					seedOnly = e.Seed
+					seedOnly, snapshot = e.Seed, e.Snapshot
 				}
 			case e.Kind == EvDelta:
 				edit(e)
@@ -398,6 +410,8 @@ func rebuild(path string, evs []Evidence, comparison bool) (FileResult, bool) {
 		r.Notes = append(r.Notes, "the base records text only and may differ in encoding, byte-order mark or line endings")
 	case have && complete():
 		r.Verdict = VerdictComplete
+	case have && snapshot:
+		r.Verdict, r.AsOf = VerdictSnapshot, r.BaseTime
 	case have:
 		r.Verdict = VerdictPartial
 	default:

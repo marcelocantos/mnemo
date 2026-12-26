@@ -512,6 +512,17 @@ func (r *Registry) BuildDiagRegistry(defaultUser string, daemonStart time.Time) 
 				s.BackupStagingDir(), time.Now())
 		}},
 
+		diag.Check{Name: "files.snapshots", Tier: diag.Fast, Run: func(context.Context) diag.CheckResult {
+			r.mu.Lock()
+			e := r.stores[defaultUser]
+			r.mu.Unlock()
+			if e == nil {
+				return diag.Healthy("no default-user store yet")
+			}
+			w, err := e.fileSnapshots()
+			return fileSnapshotsHealth(w, err, e.homeDir)
+		}},
+
 		diag.Check{Name: "images.describer", Tier: diag.Fast, Run: func(context.Context) diag.CheckResult {
 			disabled, err := store.ImageDescriptionDisabled()
 			if err != nil {

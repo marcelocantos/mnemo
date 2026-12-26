@@ -574,7 +574,8 @@ hyphenate the rest.
 | `mnemo print-federated-addr` | Print the mTLS listen address |
 | `mnemo ping-peer` | Probe a federation peer |
 | `mnemo edge` | Manage federation edges |
-| `mnemo replay-files` | Rebuild files from transcripts into a quarantine tree, with a verdict for each |
+| `mnemo replay-files` | Rebuild files from transcripts and file snapshots into a quarantine tree, with a verdict for each |
+| `mnemo file-snapshots` | Show what the file snapshot store holds |
 | `mnemo dedupe-entries` | Remove duplicate rows while the daemon is stopped |
 
 ```bash
@@ -587,11 +588,12 @@ mnemo ops doctor
 
 `mnemo --help` lists the commands; `mnemo <command> -h` shows one
 command's flags. Generated tool commands run against the running daemon
-and do not open the database. Three commands do not: `mnemo thread`
+and do not open the database. Four commands do not: `mnemo thread`
 list/show/new/archive read the thread files with the daemon stopped
 (`thread go` still uses the daemon); `mnemo dedupe-entries` opens the
 database and is meant to run with the daemon stopped; `mnemo
-replay-files` opens it read-only. If the daemon is not running, a
+replay-files` opens it read-only. `mnemo file-snapshots` reads only its
+own store. If the daemon is not running, a
 generated tool command says so. `--json` returns the daemon's
 `{"ok": …, "text": …}` envelope, and a tool that reports an error exits
 non-zero.

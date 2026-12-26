@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/marcelocantos/mnemo/internal/filesnap"
 )
 
 // EvidenceScope selects the transcripts to read.
@@ -22,6 +24,8 @@ type EvidenceScope struct {
 	// Paths limits the rebuild to these absolute paths. Empty means every
 	// path a file tool or a heredoc wrote in scope.
 	Paths []string
+	// Snapshots are stores of file content mnemo kept itself.
+	Snapshots []*filesnap.DB
 }
 
 var readTools = []string{"Read", "read_file", "read"}
@@ -61,12 +65,18 @@ type Timeline struct {
 	open     []Evidence // ordered by request
 	earliest []int      // earliest request in each suffix of unknown
 	until    *time.Time
+	snaps    map[string][]filesnap.Version
 }
 
 // Window selects evidence for a case, retaining one unknown writer between
 // observations. A future result cannot supply bytes at the cutoff.
 func (t *Timeline) Window(path string, since, until *time.Time) []Evidence {
 	var out []Evidence
+	seen := t.Paths[path]
+	if snaps := snapshotEvidence(path, t.snaps[path], since, until); len(snaps) > 0 {
+		seen = append(append([]Evidence(nil), seen...), snaps...)
+		SortEvidence(seen)
+	}
 	// Latest gap before each direct observation is sufficient: at
 	// that point the file is already uncertain. Search the shared
 	// timeline instead of visiting every command for every file.
@@ -87,7 +97,7 @@ func (t *Timeline) Window(path string, since, until *time.Time) []Evidence {
 		gaps = gaps[n:]
 	}
 	appendGap := func(e Evidence) { e.Path = path; out = append(out, e) }
-	for _, e := range t.Paths[path] {
+	for _, e := range seen {
 		n := sort.Search(len(gaps), func(i int) bool { return !gaps[i].Time.Before(e.Time) })
 		if n > 0 {
 			appendGap(gaps[n-1])
@@ -451,12 +461,21 @@ func (d *DB) CollectTimeline(scope EvidenceScope) (*Timeline, error) {
 		}
 	}
 	paths := scope.Paths
+	if err := timeline.addSnapshots(scope); err != nil {
+		return nil, err
+	}
 	if len(paths) == 0 {
+		for p := range timeline.snaps {
+			// One session's files are the ones it touched.
+			if _, ok := byPath[p]; !ok && scope.SessionID == "" {
+				paths = append(paths, p)
+			}
+		}
 		for p, evs := range byPath {
 			// A file only ever looked at, with no text (an image, say),
 			// gives nothing to rebuild. A rejected whole Read needs
 			// a report so schema drift is visible even without a write.
-			if slices.ContainsFunc(evs, func(e Evidence) bool {
+			if len(timeline.snaps[p]) > 0 || slices.ContainsFunc(evs, func(e Evidence) bool {
 				return !e.observed || e.Kind == EvFull || e.Kind == EvCheck || e.rejection != ""
 			}) {
 				paths = append(paths, p)

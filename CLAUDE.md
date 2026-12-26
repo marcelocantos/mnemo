@@ -294,6 +294,17 @@ written are cleared by `mnemo_ops op=dedupe_entries apply=true` or
 `mnemo dedupe-entries --apply`; both are idempotent and dry-run by
 default, and neither reclaims disk without a VACUUM.
 
+## File snapshots
+
+`internal/filesnap` keeps the bytes of files agents change, in a store of
+its own at `file_snapshots.dir`, off until the config names `roots`
+(🎯T299, `docs/design/file-snapshots.md`). The worker follows new rows in
+the index; it must never be called from ingest. The registry starts it
+with `r.mu` held, so nothing on that path may take the lock. Do not widen
+what is read: roots are an allowlist, git decides what is ignored, and
+`policy.go` refuses credential files. A scan must never write inside a
+user's repository, the git index included.
+
 ## Backups
 
 One daily snapshot is retained (`backup.keep_dailies`, default 1,

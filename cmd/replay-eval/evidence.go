@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/marcelocantos/mnemo/internal/filesnap"
 	"github.com/marcelocantos/mnemo/internal/replay"
 )
 
@@ -17,7 +18,7 @@ type evidenceSource struct {
 	timeline *replay.Timeline
 }
 
-func loadEvidence(db *sql.DB, since, until time.Time, cases []evalCase) (*evidenceSource, error) {
+func loadEvidence(db *sql.DB, since, until time.Time, cases []evalCase, snapDir string) (*evidenceSource, error) {
 	seen := map[string]bool{}
 	var paths []string
 	for _, c := range cases {
@@ -26,7 +27,16 @@ func loadEvidence(db *sql.DB, since, until time.Time, cases []evalCase) (*eviden
 			paths = append(paths, c.Abs)
 		}
 	}
-	timeline, err := replay.NewDB(db).CollectTimeline(replay.EvidenceScope{Since: &since, Until: &until, Paths: paths})
+	scope := replay.EvidenceScope{Since: &since, Until: &until, Paths: paths}
+	if snapDir != "" {
+		// Left open: the timeline reads content from it as it is asked.
+		snaps, err := filesnap.OpenRead(snapDir)
+		if err != nil {
+			return nil, err
+		}
+		scope.Snapshots = []*filesnap.DB{snaps}
+	}
+	timeline, err := replay.NewDB(db).CollectTimeline(scope)
 	if err != nil {
 		return nil, err
 	}

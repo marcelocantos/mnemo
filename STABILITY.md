@@ -339,7 +339,8 @@ are independently controlled by `linked_instances` in the configuration.
 | `resume` | see `resume --help` | all | Resume a prior session in its own CLI | Needs review |
 | `budget` | see `budget --help` | all | Monthly budget, projection and throttle state | Needs review |
 | `edge` | see `edge --help` | all | Edge/backend routing operations | Needs review |
-| `replay-files` | see `replay-files --help` | all | Replay transcript file operations into a quarantine root | Needs review |
+| `replay-files` | see `replay-files --help` | all | Replay transcript file operations and file snapshots into a quarantine root | Needs review |
+| `file-snapshots` | `--snapshots`, `--json` | all | Show what the file snapshot store holds | Needs review |
 
 This table is the whole of mnemo's argv surface. There is no mode
 selector and no stdio subcommand: bare `mnemo` runs the HTTP daemon,
@@ -749,6 +750,10 @@ Optional config file at `~/.mnemo/config.json` (since v0.15.0):
   `~/.mnemo/peers/` or an inline PEM block. Missing or empty
   disables federation entirely. Validation fails loud at startup
   on duplicate names, non-https URLs, or unresolvable certs.
+
+- `file_snapshots` — copies of the files agents change: `roots` (empty
+  is off), `exclude`, `dir`, `max_gb`, `keep_days`, `max_file_mb`.
+  See `docs/design/file-snapshots.md`.
 
 The file is the configuration; `mnemo --help-config` prints it. CLI flags
 choose the listen address and the home directory (`--addr`,

@@ -4,6 +4,7 @@
 package store
 
 import (
+	"cmp"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -14,6 +15,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/marcelocantos/mnemo/internal/filesnap"
 )
 
 // Config holds runtime configuration loaded from ~/.mnemo/config.json.
@@ -300,6 +303,100 @@ type Config struct {
 
 	// Hours configures the attended/agent hours report (🎯T202).
 	Hours HoursConfig `json:"hours,omitempty"`
+
+	// FileSnapshots keeps copies of the files agents change (🎯T299).
+	// Off until roots names something: it copies the user's work, so it
+	// waits to be told which.
+	FileSnapshots FileSnapshotsConfig `json:"file_snapshots,omitempty"`
+}
+
+// FileSnapshotsConfig says which files to keep copies of, and where.
+type FileSnapshotsConfig struct {
+	// Roots are the directories whose files may be kept. Nothing outside
+	// them is ever read. Supports ~. Empty → off.
+	Roots []string `json:"roots,omitempty"`
+	// Exclude are directories inside a root to leave alone. Supports ~.
+	Exclude []string `json:"exclude,omitempty"`
+	// Dir is where the store goes. It belongs on another volume than the
+	// files. Its parent must exist. Supports ~. Empty, or while Dir's
+	// volume is away → ~/.mnemo/file-snapshots.
+	Dir string `json:"dir,omitempty"`
+	// MaxGB is the size the store is pruned to (default 20).
+	MaxGB float64 `json:"max_gb,omitempty"`
+	// KeepDays is how long a replaced version is kept (default 30). The
+	// newest version of a file is kept until space runs out.
+	KeepDays int `json:"keep_days,omitempty"`
+	// MaxFileMB is the largest file kept (default 1).
+	MaxFileMB float64 `json:"max_file_mb,omitempty"`
+}
+
+// fileSnapshotsMinFree is what is left clear on the store's volume.
+const fileSnapshotsMinFree = 10 << 30
+
+// EffectiveDirs returns the store's directory and the one used while its
+// volume is away, which is empty when they are the same.
+func (c FileSnapshotsConfig) EffectiveDirs(home string) (dir, fallback string) {
+	def := filepath.Join(home, ".mnemo", "file-snapshots")
+	if c.Dir == "" {
+		return def, ""
+	}
+	if dir = filepath.Clean(expandHome(c.Dir, home)); dir == def {
+		return def, ""
+	}
+	return dir, def
+}
+
+// Resolve returns the worker's settings. ok is false when the feature is
+// off.
+func (c FileSnapshotsConfig) Resolve(home string) (cfg filesnap.Config, ok bool, err error) {
+	if len(c.Roots) == 0 {
+		return cfg, false, nil
+	}
+	abs := func(key string, list []string) ([]string, error) {
+		var out []string
+		for _, p := range list {
+			p = expandHome(p, home)
+			if !filepath.IsAbs(p) {
+				return nil, fmt.Errorf("file_snapshots.%s: %q is not an absolute path", key, p)
+			}
+			p = filepath.Clean(p)
+			if key == "roots" && (p == filepath.Dir(p) || p == filepath.Clean(home)) {
+				// The home folder holds keys, mail and browser profiles.
+				return nil, fmt.Errorf("file_snapshots.roots: %q is too broad; name the directories that hold work", p)
+			}
+			out = append(out, p)
+		}
+		return out, nil
+	}
+	if cfg.Policy.Roots, err = abs("roots", c.Roots); err != nil {
+		return cfg, false, err
+	}
+	if cfg.Policy.Exclude, err = abs("exclude", c.Exclude); err != nil {
+		return cfg, false, err
+	}
+	if c.MaxGB < 0 || c.KeepDays < 0 || c.MaxFileMB < 0 {
+		return cfg, false, fmt.Errorf("file_snapshots: max_gb, keep_days and max_file_mb must not be negative")
+	}
+	cfg.Dir, cfg.Fallback = c.EffectiveDirs(home)
+	if !filepath.IsAbs(cfg.Dir) {
+		return cfg, false, fmt.Errorf("file_snapshots.dir: %q is not an absolute path", c.Dir)
+	}
+	cfg.MaxBytes = int64(cmp.Or(c.MaxGB, 20) * (1 << 30))
+	cfg.Keep = time.Duration(cmp.Or(c.KeepDays, 30)) * 24 * time.Hour
+	cfg.Limits.MaxFile = int64(cmp.Or(c.MaxFileMB, 1) * (1 << 20))
+	cfg.Limits.MaxNew = max(64<<20, cfg.Limits.MaxFile)
+	cfg.MinFree = fileSnapshotsMinFree
+	return cfg, true, nil
+}
+
+func expandHome(p, home string) string {
+	if home != "" && p == "~" {
+		return home
+	}
+	if home != "" && strings.HasPrefix(p, "~/") {
+		return filepath.Join(home, p[2:])
+	}
+	return p
 }
 
 // HoursConfig configures where the hours worker reads human authorship

@@ -151,37 +151,11 @@ a script ran, not what it wrote.
   every tenth line, and only the first number is removed, so a read of
   ten lines or more can mark a correct file `partial`.
 
-### What to record going forward (proposed, not built)
+### What transcripts cannot say
 
-Transcripts cannot say what a shell command wrote, so mnemo has to look
-at the file. The proposal is **snapshot on touch**: when the daemon
-ingests a tool result live, it reads each file the call names (the
-file-tool path; for a shell command, `ShellScan.NamedPaths` and heredoc
-targets), and stores the content, zstd-compressed and keyed by SHA-256,
-in a new `file_snapshots` table with the path, the time mnemo read it,
-its mtime and the prompting tool call. Files over 1 MiB and files that
-no longer exist are skipped. Replay reads snapshots as full evidence at
-the time they were taken.
-
-Cost, measured on the same two days (43 hours): 3,968 snapshot events
-over 1,730 distinct paths; 193 MB raw, 80 MB compressed if every event
-were stored, and at least 36 MB with one copy per distinct content. That
-is 20 to 45 MB a day against a 67 GB database, and 2.5 s of reading and
-hashing in total.
-
-Expected gain: at least 83.5% of the seeded test files (1,229 of 1,472)
-were named by a tool call or a writing command in their window, so a
-snapshot would have been taken after it; today 3.1% rebuild exactly.
-That is an upper bound on exact recovery, since the snapshot holds the
-file as it was after the last command that named it. The rest were
-changed only by programs that name no file: 5.1% by nothing recorded at
-all, the remainder by git and formatters. For those, a snapshot of the
-work tree's changed files after such a command is the next step.
-
-Two conditions for it to be worth having: snapshots must be taken at
-live ingest only (a backfill would record today's content against old
-tool calls), and the database must not live only under the home folder
-it is meant to help recover. `~/.mnemo/mnemo.db` is inside `$HOME`.
+Transcripts cannot say what a shell command wrote, so mnemo looks at the
+disk as well: see [file-snapshots.md](file-snapshots.md). A snapshot is
+full evidence, exact to the byte, for the interval it was seen to hold.
 
 ---
 

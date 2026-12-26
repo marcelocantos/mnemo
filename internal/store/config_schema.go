@@ -156,6 +156,15 @@ var configDocs = map[string]configFieldDoc{
 			"ids are read, never message text. Read on every pass of the hours worker.",
 		hotReload: true,
 	},
+	"file_snapshots": {
+		summary: "Keep copies of the files agents change, so they can be rebuilt exactly.",
+		detail: "roots lists the directories whose files may be kept; empty (default) turns " +
+			"it off. Files git ignores, credential files and private keys are never kept. " +
+			"dir is the store, best on another volume (default ~/.mnemo/file-snapshots, also " +
+			"used while dir is away; its parent must exist). exclude lists directories to skip. " +
+			"max_gb (20) caps the store, keep_days (30) replaced versions, max_file_mb (1) one file.",
+		hotReload: true,
+	},
 	"backup": {
 		summary: "Daily backup snapshots: retention, window, quiescence.",
 		detail: "keep_dailies defaults to 1 and covers daily and pre-migration " +
