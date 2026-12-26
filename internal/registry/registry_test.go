@@ -471,3 +471,47 @@ func TestReloadAdoptsClaudeHomes(t *testing.T) {
 			found.ClaudeHome, found.AccountEmail, bizHome)
 	}
 }
+
+// ForUser and EnsureBackgroundWorkers start the workers with the
+// registry's lock held, so with the cost reconciler switched on its start
+// must not take that lock.
+func TestWorkersStartWithTheReconcilerOn(t *testing.T) {
+	t.Setenv("ANTHROPIC_ADMIN_API_KEY", "") // no call is made without one
+	projects := t.TempDir()
+	cfg := store.Config{Backup: store.BackupConfig{Disabled: true}, CostReconciliation: store.CostReconciliationConfig{Enabled: true}}
+	cfg.Summariser.Disabled = true
+	r := NewRegistry(context.Background(), cfg, "")
+	e := &userEntry{store: storetest.NewStore(t, projects), homeDir: t.TempDir(), projectDir: projects}
+	r.mu.Lock()
+	r.stores["u"] = e
+	r.mu.Unlock()
+	started := make(chan struct{})
+	go func() {
+		defer close(started)
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.startWorkers("u", projects, e)
+	}()
+	select {
+	case <-started:
+	case <-time.After(20 * time.Second):
+		t.Fatal("starting the workers deadlocked on the registry's lock")
+	}
+	r.Close()
+}
+
+// A process that does not hold the lease has not started its workers. A
+// config change must leave the reconciler to start with the others.
+func TestReloadLeavesTheReconcilerToTheLeaseHolder(t *testing.T) {
+	t.Setenv("ANTHROPIC_ADMIN_API_KEY", "")
+	r := NewRegistry(context.Background(), store.Config{}, "")
+	defer r.Close()
+	e := &userEntry{store: storetest.NewStore(t, t.TempDir()), homeDir: t.TempDir()}
+	r.mu.Lock()
+	r.stores["u"] = e
+	r.mu.Unlock()
+	r.Reload(store.Config{CostReconciliation: store.CostReconciliationConfig{Enabled: true}})
+	if e.reconcilerCancel != nil {
+		t.Error("the reconciler started in a process whose workers have not")
+	}
+}

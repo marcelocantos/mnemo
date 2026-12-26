@@ -129,6 +129,7 @@ type userEntry struct {
 	workers           sync.WaitGroup
 	vaultCancel       context.CancelFunc // cancels the vault sub-context; nil when vault disabled
 	vaultWorkers      sync.WaitGroup     // tracks only vault goroutines, so reload can wait for them
+	reconcilerMu      sync.Mutex         // guards reconcilerCancel
 	reconcilerCancel  context.CancelFunc // cancels the reconciler sub-context; nil when disabled
 	reconcilerWorkers sync.WaitGroup     // tracks reconciler goroutine for hot-reload
 	watchMu           sync.Mutex         // guards watchCancel
@@ -866,7 +867,7 @@ func (r *Registry) startWorkers(username, projectDir string, e *userEntry) {
 	// no outbound Admin API call is made unless the operator
 	// explicitly says so. Tracked per-userEntry so Reload can start
 	// and stop the goroutine when the flag flips.
-	r.startReconcilerWorker(e)
+	r.startReconcilerWorker(e, r.cfg.CostReconciliation.IsEnabled())
 
 	// Periodic backup worker (🎯T61). Opted in by default; opt out via
 	// {"backup": {"disabled": true}} in config.json.
@@ -967,15 +968,14 @@ func (r *Registry) stopWatchWorker(e *userEntry) {
 }
 
 // startReconcilerWorker spawns (or no-ops) the per-user Anthropic
-// Admin API reconciler goroutine. Reads the latest cfg.CostReconciliation
-// flag and tracks the cancel func + waitgroup on e so a subsequent
-// Reload can stop the goroutine cleanly when the flag flips off.
+// Admin API reconciler goroutine. Tracks the cancel func + waitgroup on e
+// so a subsequent Reload can stop the goroutine cleanly when the flag
+// flips off.
 //
-// Caller must hold no locks; this method serialises against r.mu only
-// when writing the cancel func into e. Safe to call from both
-// startWorkers (initial bring-up) and Reload (config flip).
-func (r *Registry) startReconcilerWorker(e *userEntry) {
-	enabled := r.cfg.CostReconciliation.IsEnabled()
+// It takes the flag as an argument and never takes r.mu: startWorkers
+// calls it with r.mu held (initial bring-up) and Reload without (config
+// flip).
+func (r *Registry) startReconcilerWorker(e *userEntry, enabled bool) {
 	if !enabled {
 		// Run the gated entry-point once anyway to surface the
 		// "disabled" log line at the same level/cadence as before.
@@ -984,9 +984,9 @@ func (r *Registry) startReconcilerWorker(e *userEntry) {
 		return
 	}
 	ctx, cancel := context.WithCancel(r.baseCtx)
-	r.mu.Lock()
+	e.reconcilerMu.Lock()
 	e.reconcilerCancel = cancel
-	r.mu.Unlock()
+	e.reconcilerMu.Unlock()
 	e.reconcilerWorkers.Add(1)
 	go func() {
 		defer e.reconcilerWorkers.Done()
@@ -1002,10 +1002,10 @@ func (r *Registry) startReconcilerWorker(e *userEntry) {
 // any) and waits for it to drain. Idempotent — safe to call when the
 // reconciler is already stopped.
 func (r *Registry) stopReconcilerWorker(e *userEntry) {
-	r.mu.Lock()
+	e.reconcilerMu.Lock()
 	cancel := e.reconcilerCancel
 	e.reconcilerCancel = nil
-	r.mu.Unlock()
+	e.reconcilerMu.Unlock()
 	if cancel != nil {
 		cancel()
 		e.reconcilerWorkers.Wait()
@@ -1548,12 +1548,21 @@ func (r *Registry) Reload(newCfg store.Config) ReloadReport {
 	if old.CostReconciliation.IsEnabled() != newCfg.CostReconciliation.IsEnabled() {
 		report.Changed = append(report.Changed, "cost_reconciliation.enabled")
 		for _, e := range entries {
+			// Workers that have not started yet, because another
+			// process holds the lease, start later with the config
+			// swapped in above. Starting this one now as well would
+			// leave it running twice, once out of reach.
+			r.mu.Lock()
+			started := e.bgStarted
+			r.mu.Unlock()
+			if !started {
+				continue
+			}
 			// Tear down the existing goroutine (no-op when previously
 			// disabled) then start a fresh one if the new state opts
-			// in. startReconcilerWorker reads r.cfg, which was already
-			// swapped above under r.mu.
+			// in.
 			r.stopReconcilerWorker(e)
-			r.startReconcilerWorker(e)
+			r.startReconcilerWorker(e, newCfg.CostReconciliation.IsEnabled())
 		}
 		report.Adopted = append(report.Adopted, "cost_reconciliation.enabled")
 	}
