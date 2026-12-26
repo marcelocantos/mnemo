@@ -179,7 +179,10 @@ beside an installed daemon, `cmd/snapshot-watch`.
   that is appended to all day costs its full compressed size each time,
   which is why the limit is low. Storing files in chunks would fix both.
 - Only macOS and Linux have a change time to rely on. On Windows a version
-  is known to hold only at the moments it was read.
+  is known to hold only at the moments it was read. Every recorded file is
+  also read again on each scan there, and counts towards the size limit of
+  one scan. In a tree whose recorded files are together over that limit,
+  the ones changed longest ago can go on waiting.
 - A directory moved away and back between two scans, with another in its
   place meanwhile, is not noticed.
 - A program that writes through a memory map changes bytes before the
