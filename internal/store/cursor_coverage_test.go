@@ -330,9 +330,26 @@ func TestCursorResumeMatchesAgentHelp(t *testing.T) {
 	if _, err := exec.LookPath("agent"); err != nil {
 		t.Skip("agent CLI not on PATH")
 	}
-	out, err := exec.Command("agent", "--help").CombinedOutput()
+	// The Node CLI can exit before a pipe drains (512 bytes of a 6223-byte
+	// help page on macOS). A regular file gives it synchronous output.
+	dir := t.TempDir()
+	output, err := os.CreateTemp(dir, "help-*")
 	if err != nil {
-		t.Fatalf("agent --help: %v\n%s", err, out)
+		t.Fatal(err)
+	}
+	cmdHelp := exec.Command("agent", "--help")
+	cmdHelp.Env = append(os.Environ(), "NODE_COMPILE_CACHE="+dir)
+	cmdHelp.Stdout, cmdHelp.Stderr = output, output
+	runErr := cmdHelp.Run()
+	if err := output.Close(); err != nil {
+		t.Fatal(err)
+	}
+	out, err := os.ReadFile(output.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runErr != nil {
+		t.Fatalf("agent --help: %v\n%s", runErr, out)
 	}
 	help := string(out)
 	if !strings.Contains(help, "--resume") {

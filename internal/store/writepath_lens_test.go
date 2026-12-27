@@ -885,9 +885,11 @@ func (w *walWatch) Snapshot() walSnap {
 }
 
 func (w *walWatch) poll() {
-	fi, err := os.Stat(w.path)
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	// Snapshot and the ticker must observe file sizes in processing order.
+	// A stale smaller size looks like a truncation and counts frames twice.
+	fi, err := os.Stat(w.path)
 	if err != nil {
 		if w.curFrames > 0 || w.parsed > 0 {
 			w.accumFrames += w.curFrames
