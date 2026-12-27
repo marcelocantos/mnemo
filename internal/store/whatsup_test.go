@@ -16,6 +16,7 @@ import (
 // Windows, so a bare t.Setenv("HOME", ...) is a no-op on Windows.
 func setTestHome(t *testing.T, home string) {
 	t.Helper()
+	t.Setenv(MnemoHomeEnv, home)
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 }

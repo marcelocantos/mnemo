@@ -183,10 +183,12 @@ func TestAFileThatChangesTrees(t *testing.T) {
 	tr.write("v1\n")
 	loose()
 	tr.now("v1\n")
-	// Changed, and committed long ago as far as git's log can tell.
+	// Changed, committed long ago and published: the first scan must
+	// miss v2 so this still exercises a gap during the change of tree.
 	tr.write("v2\n")
 	t.Setenv("GIT_COMMITTER_DATE", "2020-01-02T00:00:00Z")
 	git(t, f.repo, "commit", "-qam", "two")
+	git(t, f.repo, "update-ref", "refs/remotes/origin/master", "HEAD")
 	os.Unsetenv("GIT_COMMITTER_DATE")
 	f.scan()
 	tr.now("v2\n")
