@@ -71,7 +71,7 @@ var agentsGuide string
 var dashboardHTML []byte
 
 const (
-	version                   = "0.123.0"
+	version                   = "0.124.0"
 	defaultAddr               = "localhost:19419"
 	defaultFederatedAddr      = ""
 	conventionalFederatedAddr = ":19420"
