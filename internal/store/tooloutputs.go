@@ -98,6 +98,16 @@ func resolveToolOutput(preview string, toolUseResult json.RawMessage) *toolOutpu
 	if raw, ok := meta["persistedOutputPath"]; ok {
 		_ = json.Unmarshal(raw, &path)
 	}
+	if out := resolveSidecar(preview, path); out != nil {
+		return out
+	}
+	if text := toolUseResultLeaves(toolUseResult); text != "" {
+		return &toolOutputText{text: capText(text), source: ToolOutputSourceToolUseResult}
+	}
+	return &toolOutputText{source: ToolOutputSourceNone}
+}
+
+func resolveSidecar(preview, path string) *toolOutputText {
 	if path == "" {
 		if m := sidecarPathRE.FindStringSubmatch(preview); m != nil {
 			path = m[1]
@@ -106,10 +116,7 @@ func resolveToolOutput(preview string, toolUseResult json.RawMessage) *toolOutpu
 	if text, ok := readSidecar(path); ok {
 		return &toolOutputText{text: text, source: ToolOutputSourceSidecar}
 	}
-	if text := toolUseResultLeaves(toolUseResult); text != "" {
-		return &toolOutputText{text: capText(text), source: ToolOutputSourceToolUseResult}
-	}
-	return &toolOutputText{source: ToolOutputSourceNone}
+	return nil
 }
 
 // bashInputClose ends the <bash-input> block that precedes <bash-stdout>
@@ -341,9 +348,23 @@ const toolOutputRetriesSQL = `
 		mnemo_text(m.text, m.text_z), t.source
 	FROM tool_outputs t
 	JOIN messages m ON m.id = t.message_id
-	WHERE t.message_id > ? AND t.source IN ('none', 'tool_use_result')
+	WHERE t.message_id > ? AND m.is_noise = 0 AND t.source IN ('none', 'tool_use_result')
 	ORDER BY t.message_id
 	LIMIT ?`
+
+func (s *Store) retryToolOutputs(ctx context.Context) error {
+	// Claim the repair before scanning so a concurrent failed insert
+	// schedules another pass even if this one succeeds.
+	if s.toolOutputRepairNeeded.Swap(false) {
+		_, err := s.ToolOutputBackfill(ctx)
+		if err != nil {
+			s.toolOutputRepairNeeded.Store(true)
+		}
+		return err
+	}
+	_, err := s.resolveToolOutputs(ctx, toolOutputRetriesSQL)
+	return err
+}
 
 // ToolOutputBackfill fills tool_outputs for preview messages written
 // before the table existed, reading each entry's stored JSONL line for
@@ -438,26 +459,32 @@ func (s *Store) toolOutputBackfillBatch(ctx context.Context, cursor int64, query
 		// json() because a plain (uncompressed) row's raw is JSONB, which
 		// mnemo_raw passes through as it is; json() renders either form
 		// as text.
-		var raw sql.NullString
-		if c.entryID != 0 {
-			if qerr := s.readDB.QueryRowContext(ctx, `SELECT json(raw) FROM entries_v WHERE id = ?`, c.entryID).Scan(&raw); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
-				return 0, cursor, res, fmt.Errorf("read entry %d: %w", c.entryID, qerr)
+		var out *toolOutputText
+		if c.source != "" {
+			// The fallback is already indexed. Only the path can improve it.
+			var path sql.NullString
+			if c.entryID != 0 {
+				err := s.readDB.QueryRowContext(ctx, `SELECT json_extract(raw, '$.toolUseResult.persistedOutputPath') FROM entries_v WHERE id = ?`, c.entryID).Scan(&path)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return 0, cursor, res, fmt.Errorf("read sidecar path for entry %d: %w", c.entryID, err)
+				}
 			}
+			out = resolveSidecar(c.preview, path.String)
+		} else {
+			var raw sql.NullString
+			if c.entryID != 0 {
+				if qerr := s.readDB.QueryRowContext(ctx, `SELECT json(raw) FROM entries_v WHERE id = ?`, c.entryID).Scan(&raw); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+					return 0, cursor, res, fmt.Errorf("read entry %d: %w", c.entryID, qerr)
+				}
+			}
+			var entry jsonlEntry
+			if raw.Valid {
+				_ = json.Unmarshal([]byte(raw.String), &entry) // an undecodable line resolves like a missing one
+			}
+			out = resolveToolOutput(c.preview, entry.ToolUseResult)
 		}
-		var entry jsonlEntry
-		if raw.Valid {
-			_ = json.Unmarshal([]byte(raw.String), &entry) // an undecodable line resolves like a missing one
-		}
-		out := resolveToolOutput(c.preview, entry.ToolUseResult)
 		if out == nil {
-			// Passed the head check but is not a preview (a <bash-input>
-			// block followed by something else). Not a tool output; no
-			// row. The candidate filter already excludes it cheaply on
-			// the next start, so nothing is re-examined at any cost.
 			continue
-		}
-		if c.source != "" && out.source != ToolOutputSourceSidecar {
-			continue // Negative cache remains valid until the file is readable.
 		}
 		if ws == nil {
 			ws, err = s.newWriterState()

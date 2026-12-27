@@ -109,8 +109,8 @@ type Store struct {
 	// before the handles go away.
 	codec    *textCodec
 	backfill backfillState
-	// A failed startup scan must still get another chance on the watcher tick.
-	toolOutputBackfillFailed atomic.Bool
+	// A failed scan or committed preview without an output needs a repair pass.
+	toolOutputRepairNeeded atomic.Bool
 	// stemMu guards stemRunning. stemSnapMu guards the snapshot /health
 	// reads; the worker publishes it, the check does no SQL (🎯T197).
 	stemMu      sync.Mutex
@@ -1941,7 +1941,9 @@ func New(dbPath, projectDir string) (*Store, error) {
 		requires: []Capability{CapSchemaCurrent, CapCodecReady},
 		run: func(ctx context.Context) error {
 			_, err := s.ToolOutputBackfill(ctx)
-			s.toolOutputBackfillFailed.Store(err != nil)
+			if err != nil {
+				s.toolOutputRepairNeeded.Store(true)
+			}
 			return err
 		},
 	})
@@ -4401,12 +4403,13 @@ const (
 
 // writerState holds prepared statements for the two-table insert.
 type writerState struct {
-	tx        *sql.Tx
-	entryStmt *sql.Stmt
-	msgStmt   *sql.Stmt
-	codec     *textCodec
-	packed    bool // msgStmt / entryStmt carry the *_z parameters
-	packRaw   bool // entries.raw may be written compressed (fields materialised)
+	missedToolOutput bool
+	tx               *sql.Tx
+	entryStmt        *sql.Stmt
+	msgStmt          *sql.Stmt
+	codec            *textCodec
+	packed           bool // msgStmt / entryStmt carry the *_z parameters
+	packRaw          bool // entries.raw may be written compressed (fields materialised)
 	// selfToolUses holds the tool_use ids of mnemo's own tool calls
 	// written in this transaction, so their tool_results can be flagged
 	// without a lookup (🎯T190; see selfnoise.go).
@@ -4647,6 +4650,9 @@ func (s *Store) commitIngest(ws *writerState) error {
 	defer s.mu.Unlock()
 	if err := ws.tx.Commit(); err != nil {
 		return err
+	}
+	if ws.missedToolOutput {
+		s.toolOutputRepairNeeded.Store(true)
 	}
 	for _, cursor := range ws.cursors {
 		if cursor.absolute || cursor.offset >= s.offsets[cursor.path] {
@@ -4909,6 +4915,7 @@ func (s *Store) writeParsedFile(ws *writerState, pf parsedFile) error {
 		}
 		if m.output != nil && noise == 0 && msgID != 0 && s.toolOutputsWritable() {
 			if err := ws.insertToolOutput(msgID, pf.sessionID, pf.project, m.toolUseID, m.output); err != nil {
+				ws.missedToolOutput = true
 				slog.Warn("tool output insert failed", "session", pf.sessionID, "err", err)
 			}
 		}
@@ -5343,15 +5350,7 @@ func (s *Store) Watch(ctx context.Context) error {
 			// Retry unresolved previews even when the transcript is idle.
 			if s.Have(CapSchemaCurrent) && s.CompressionReady() {
 				db.enqueue("tool-output-retry", func() {
-					query := toolOutputRetriesSQL
-					if s.toolOutputBackfillFailed.Load() {
-						query = toolOutputCandidatesSQL
-					}
-					_, err := s.resolveToolOutputs(ctx, query)
-					if query == toolOutputCandidatesSQL && err == nil {
-						s.toolOutputBackfillFailed.Store(false)
-					}
-					if err != nil && ctx.Err() == nil {
+					if err := s.retryToolOutputs(ctx); err != nil && ctx.Err() == nil {
 						slog.Warn("tool output retry failed", "err", err)
 					}
 				})
@@ -8102,6 +8101,7 @@ func (s *Store) ingestClaudeOnce(path, statusClass string) error {
 				effectiveNoise == 0 && msgID != 0 && s.toolOutputsWritable() {
 				if out := resolveToolOutput(b.Text, entry.ToolUseResult); out != nil {
 					if err := ws.insertToolOutput(msgID, sessionID, project, b.ToolUseID, out); err != nil {
+						ws.missedToolOutput = true
 						slog.Warn("tool output insert failed", "session", sessionID, "err", err)
 					}
 				}

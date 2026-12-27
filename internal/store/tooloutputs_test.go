@@ -300,6 +300,37 @@ func TestToolOutputHonoursSessionFilters(t *testing.T) {
 	}
 }
 
+func TestToolOutputRetryRepairsFailedInsert(t *testing.T) {
+	isolateConfig(t)
+	project := t.TempDir()
+	s := newTestStore(t, project)
+	s.AwaitStartup()
+	dir := sidecarDir(t)
+	body := bigBody("zqxmissedinsert")
+	path := writeSidecar(t, dir, "missed.txt", body)
+	transcript := writeJSONL(t, project, "proj", "missed", []map[string]any{
+		previewEntry("2026-04-01T10:00:00Z", "missed", previewFor(path, body), nil),
+	})
+	if _, err := s.writeDB.Exec(`CREATE TRIGGER fail_output BEFORE INSERT ON tool_outputs BEGIN SELECT RAISE(ABORT, 'test'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ingestFile(transcript); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.retryToolOutputs(t.Context()); err == nil {
+		t.Fatal("missing repair after insert failure")
+	}
+	if _, err := s.writeDB.Exec("DROP TRIGGER fail_output"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.retryToolOutputs(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if s.toolOutputRepairNeeded.Load() || len(toolOutputHits(t, s, "zqxmissedinsert", UnifiedOpts{})) != 1 {
+		t.Fatal("repair did not restore search and return to cheap retries")
+	}
+}
+
 func TestToolOutputRetryPlan(t *testing.T) {
 	isolateConfig(t)
 	s := newTestStore(t, t.TempDir())
