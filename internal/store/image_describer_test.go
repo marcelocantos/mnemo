@@ -48,3 +48,34 @@ func TestHasPendingImageWork(t *testing.T) {
 		t.Fatalf("unknown table should defensively report pending work")
 	}
 }
+
+func TestInlineOccurrenceReplay(t *testing.T) {
+	s := newTestStore(t, t.TempDir())
+	imageID, err := storeImage(s.writeDB, []byte("fixture"), "image/png", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const stamp = "2026-12-27T00:00:00Z"
+	for i := 0; i < 2; i++ {
+		row, err := s.writeDB.Exec(`INSERT INTO entries (session_id, project, type, timestamp, raw)
+			VALUES ('session', 'proj', 'user', ?, jsonb('{}'))`, stamp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entryID, err := row.LastInsertId()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			recordOccurrence(s.writeDB, imageID, entryID, 0, "session", "inline", stamp)
+		}
+	}
+	var rows, entries int
+	if err := s.readDB.QueryRow(`SELECT COUNT(*), COUNT(DISTINCT entry_id) FROM image_occurrences
+		WHERE image_id = ? AND message_id IS NULL`, imageID).Scan(&rows, &entries); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 2 || entries != 2 {
+		t.Fatalf("got %d rows across %d entries, want one row for each of two entries", rows, entries)
+	}
+}

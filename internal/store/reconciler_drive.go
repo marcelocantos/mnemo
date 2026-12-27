@@ -101,14 +101,22 @@ func (t *reconcilerTracker) markStarted(name string, now time.Time) {
 	t.tryStart(name, now)
 }
 
-// tryStart marks name as started at now unless an earlier pass of it is
-// still running, in which case it reports false and changes nothing.
+// tryStart reserves an eligible pass and leaves skipped passes out of
+// the health timestamps. The reservation and cadence check share a lock.
 func (t *reconcilerTracker) tryStart(name string, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.ensure()
 	r := t.records[name]
 	if r.running {
+		return false
+	}
+	// A source-state pass walks the whole cursor table. Enforce its
+	// interval here, before launching the worker, even when wrapped by
+	// the registry's circuit breaker. Other streams can need every tick
+	// to discover new work and manage their own per-item cadence.
+	source := sourceStateReconcilerStream{}
+	if name == source.Name() && !r.lastStarted.IsZero() && now.Sub(r.lastStarted) < source.Interval() {
 		return false
 	}
 	r.running = true
@@ -190,7 +198,7 @@ func launchStreamPasses(ctx context.Context, streams []StreamReconciler, now tim
 			return
 		}
 		if track != nil && !track.tryStart(sr.Name(), now) {
-			slog.Debug("reconcile tick: previous pass still running, not relaunching",
+			slog.Debug("reconcile tick: pass running or not yet due",
 				"stream", sr.Name())
 			continue
 		}

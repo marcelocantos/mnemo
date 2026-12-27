@@ -108,10 +108,18 @@ func recordOccurrence(db *sql.DB, imageID int64, entryID int64, messageID int64,
 	if messageID > 0 {
 		msgArg = messageID
 	}
+	// An inline occurrence has no message ID. SQLite UNIQUE treats NULLs
+	// as distinct, so replay needs a null-safe check in the same statement.
+	// Keep unrelated sessions separate even without an entry or message.
 	db.Exec(`
 		INSERT OR IGNORE INTO image_occurrences
 			(image_id, entry_id, message_id, session_id, source_type, occurred_at)
-		VALUES (?, ?, ?, ?, ?, ?)`,
+		SELECT ?1, ?2, ?3, ?4, ?5, ?6
+		WHERE NOT EXISTS (
+			SELECT 1 FROM image_occurrences
+			WHERE image_id = ?1 AND entry_id IS ?2 AND message_id IS ?3
+			  AND session_id = ?4 AND source_type = ?5
+		)`,
 		imageID, entryArg, msgArg, sessionID, sourceType, occurredAt)
 }
 
@@ -242,7 +250,7 @@ func extToMime(ext string) string {
 // Pass 2: messages with image-extension file paths.
 // Both passes walk newest-first so recent content is searchable first
 // (same recency bias as IngestAll and SelectCompactionCandidates).
-// This is idempotent — image_occurrences has UNIQUE constraints.
+// recordOccurrence also deduplicates the nullable inline keys.
 func backfillImages(s *Store) {
 
 	start := time.Now()

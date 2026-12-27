@@ -5,6 +5,7 @@ package store
 
 import (
 	"context"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,6 +39,37 @@ func (f *fakeStream) Reconcile(ctx context.Context, now time.Time) (int, error) 
 		return 0, ctx.Err()
 	}
 	return 1, nil
+}
+
+func TestSourceStateDispatchCadence(t *testing.T) {
+	proj := t.TempDir()
+	live := writeJSONL(t, proj, "p", "sess-live", []map[string]any{
+		msg("user", "alive", "2026-06-01T10:00:00Z"),
+	})
+	s := newTestStore(t, proj)
+	if err := s.IngestAll(); err != nil {
+		t.Fatal(err)
+	}
+	var scans atomic.Int32
+	s.sourceStateStat = func(path string) (os.FileInfo, error) {
+		if path == live {
+			scans.Add(1)
+		}
+		return os.Stat(path)
+	}
+	fast := &fakeStream{name: "fast", interval: time.Minute}
+	streams := []StreamReconciler{sourceStateReconcilerStream{s}, fast}
+	start := time.Now()
+	for minute := 0; minute <= 15; minute++ {
+		now := start.Add(time.Duration(minute) * time.Minute)
+		DriveStreamReconcilers(t.Context(), streams, now, s.ReconcilerTracker())
+		if got, want := int(scans.Load()), 1+minute/15; got != want {
+			t.Fatalf("minute %d: %d source checks, want %d", minute, got, want)
+		}
+		if got := int(fast.ran.Load()); got != minute+1 {
+			t.Fatalf("minute %d: %d fast runs, want %d", minute, got, minute+1)
+		}
+	}
 }
 
 // TestDriveStreamReconcilersNoStarvation: a blocking stream ahead of a

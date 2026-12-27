@@ -356,3 +356,61 @@ Filed from this record on 2026-12-09. The ratchet is first. Every other target d
 - 🎯T295 owner. The running daemon includes c2953e2. Ships through /release; this filing does not release. Depends on 🎯T294 for the before/after number. Linked to 🎯T189.
 - 🎯T296 mechanical. A safetyPoll tick does not allocate the per-5 s path map. Depends on 🎯T294. The 500-path stat budget stays.
 - 🎯T297 design. The unexplained +4.7 MB/h footprint slope. Description states "Owner decision required (design)". Measurement is one detached cv job of the master build, on a copy of the data, beside the installed daemon. Depends on 🎯T294.
+
+## 2026-12-27 follow-up on v0.124.0
+
+The previous daemon (v0.123.0, PID 60100) used 1,088.95 CPU seconds
+in 4,530 seconds, or 24.0% of one core. This window included a status
+request. A five-second sample showed zstd decoding and a longer sample
+caught tool output backfill. There were no outstanding transcript bytes.
+The v0.124.0 fix restricts the normal minute timer to unresolved tool
+outputs and keeps a repair path for missed inserts.
+
+### Startup work
+
+PID 26867 started at 20:11:16 AEDT. Transcript ingest completed after
+51 seconds (122,648 sessions, 7,386,594 messages). Document ingest
+finished at 20:16:51 (44,189 files, 43,813 skipped unchanged, 39 indexed).
+Two five-minute windows, cv 11461 and 11471, averaged 82.03% and 93.89%
+of one core. Both included startup work. The shared health endpoint
+timed out at five seconds with the process in Darwin background mode
+and replied in 9 ms after normal priority was restored. Throttle batch
+work independently of request handling.
+
+**🎯T312.** At 20:27 the predicate in `dirtySegmentSessionIDs` matched
+122,655 sessions. Already 61,581 scan timestamps had advanced since
+launch. Of 103,314 scan records, 100,110 had a sealed boundary of zero.
+`SegmentSession` stores the last sealed boundary in
+`segmented_through_id`. This cannot also establish that an unsealed
+tail is unchanged. Sessions yielding no spans return before that write.
+
+**🎯T313.** At 20:28 a read-only count grouped by the four columns of
+the occurrence uniqueness constraint found 1,234,705 inline occurrences
+across 774 keys, each with a null message ID. All 774 keys were repeated.
+All 7,614 path occurrences were distinct. SQLite treats NULLs as distinct
+for uniqueness, so `INSERT OR IGNORE` alone cannot make inline replay
+idempotent. These totals span multiple runs. The query does not attribute
+all duplicates to this launch. The new insert guard prevents further
+replay of the same key. No data repair was attempted.
+
+Segmentation finished at 20:35:19. The WAL reached 12,290 MiB with a
+checkpoint blocked by a reader and fell to 64 MiB by 20:39. The image
+pass finished at 20:41:33 after 29 minutes 26 seconds (19,567 entries,
+17,825 messages). Both times are from cv 11489.
+
+### Periodic work
+
+The first five minutes after both passes used 81.56 CPU seconds (27.18%).
+An overlapping series of 300 one-second readings (cv 11536) used 65.96
+CPU seconds. Of those, 29.44 fell in seconds 19 through 25 of each minute.
+The 20:47 sample showed source-state reconciliation, safety polling and
+mirror discovery. Their overlapping work prevents per-worker attribution.
+
+**🎯T314.** There were 145,197 ingest cursors. The log recorded completed
+source-state updates at 20:18:23 and 20:20:24, despite a declared
+15-minute interval. The dispatcher checked only whether a pass was
+running. With a real transcript, the second minute tick already repeated
+the stat. The fixed dispatcher checks the interval under the reservation
+lock. The test verifies the first and sixteenth ticks, including that a
+different stream runs on every tick. 🎯T189 still covers the cost of a
+single scan.
