@@ -300,6 +300,32 @@ func TestToolOutputHonoursSessionFilters(t *testing.T) {
 	}
 }
 
+func TestToolOutputRetryPlan(t *testing.T) {
+	isolateConfig(t)
+	s := newTestStore(t, t.TempDir())
+	rows, err := s.readDB.Query("EXPLAIN QUERY PLAN "+toolOutputRetriesSQL, 0, toolOutputBackfillBatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	steps := strings.Join(plan, "\n")
+	if !strings.Contains(steps, "SEARCH t USING INDEX") || !strings.Contains(steps, "SEARCH m USING INTEGER PRIMARY KEY") || strings.Contains(steps, "messages_fts") {
+		t.Fatalf("idle retries must seek unresolved outputs and look up their messages by id:\n%s", steps)
+	}
+}
+
 // TestToolOutputBackfillFromOlderSchema: a store created before
 // tool_outputs existed, holding preview rows, upgrades in place and the
 // startup backfill fills the table from entries.raw — preferring the

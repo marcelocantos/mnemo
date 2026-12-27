@@ -56,8 +56,10 @@ func TestHuntSidecarRetryThroughWatcher(t *testing.T) {
 	body := bigBody("zqxwatchlate")
 	path := filepath.Join(dir, "late-watch.txt")
 	s := newTestStore(t, project)
+	// A known fallback needs no historical phrase match. The metadata
+	// identifies the sidecar even without the English preview sentence.
 	transcript := writeJSONL(t, project, "proj", "late-watch", []map[string]any{
-		previewEntry("2026-04-01T10:00:00Z", "late-watch", previewFor(path, body), map[string]any{"stdout": "zqxfallbackonly", "persistedOutputPath": path}),
+		previewEntry("2026-04-01T10:00:00Z", "late-watch", persistedOutputTag+"\nPreview only\n</persisted-output>", map[string]any{"stdout": "zqxfallbackonly", "persistedOutputPath": path}),
 	})
 	if err := s.ingestFile(transcript); err != nil {
 		t.Fatal(err)

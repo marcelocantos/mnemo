@@ -333,6 +333,18 @@ const toolOutputCandidatesSQL = `
 	  AND (t.source IS NULL OR t.source != 'sidecar')
 	ORDER BY m.id LIMIT ?`
 
+// The watcher already knows which previews need a file. Walk the
+// UNIQUE(message_id) index and look up just those messages by primary key.
+// Never rescan FTS or decompress prompts quoting previews on an idle tick.
+const toolOutputRetriesSQL = `
+	SELECT m.id, COALESCE(m.entry_id, 0), m.session_id, m.project, COALESCE(m.tool_use_id, ''),
+		mnemo_text(m.text, m.text_z), t.source
+	FROM tool_outputs t
+	JOIN messages m ON m.id = t.message_id
+	WHERE t.message_id > ? AND t.source IN ('none', 'tool_use_result')
+	ORDER BY t.message_id
+	LIMIT ?`
+
 // ToolOutputBackfill fills tool_outputs for preview messages written
 // before the table existed, reading each entry's stored JSONL line for
 // its toolUseResult and preferring the sidecar when it is still on
@@ -340,6 +352,10 @@ const toolOutputCandidatesSQL = `
 // UNIQUE(message_id) across runs) and idempotent: fallback rows are
 // upgraded only when their sidecar can now be read.
 func (s *Store) ToolOutputBackfill(ctx context.Context) (ToolOutputBackfillResult, error) {
+	return s.resolveToolOutputs(ctx, toolOutputCandidatesSQL)
+}
+
+func (s *Store) resolveToolOutputs(ctx context.Context, query string) (ToolOutputBackfillResult, error) {
 	var res ToolOutputBackfillResult
 	var cursor int64
 	started := time.Now()
@@ -347,7 +363,7 @@ func (s *Store) ToolOutputBackfill(ctx context.Context) (ToolOutputBackfillResul
 		if err := ctx.Err(); err != nil {
 			return res, err
 		}
-		n, last, batch, err := s.toolOutputBackfillBatch(ctx, cursor)
+		n, last, batch, err := s.toolOutputBackfillBatch(ctx, cursor, query)
 		if err != nil {
 			return res, err
 		}
@@ -376,7 +392,7 @@ func (s *Store) ToolOutputBackfill(ctx context.Context) (ToolOutputBackfillResul
 // toolOutputBackfillBatch resolves one batch of candidates after cursor.
 // It reports how many candidates it saw (zero means converged), the last
 // id examined, and the per-source counts stored.
-func (s *Store) toolOutputBackfillBatch(ctx context.Context, cursor int64) (seen int, last int64, res ToolOutputBackfillResult, err error) {
+func (s *Store) toolOutputBackfillBatch(ctx context.Context, cursor int64, query string) (seen int, last int64, res ToolOutputBackfillResult, err error) {
 	type candidate struct {
 		id, entryID        int64
 		sessionID, project string
@@ -384,7 +400,7 @@ func (s *Store) toolOutputBackfillBatch(ctx context.Context, cursor int64) (seen
 		source             string
 	}
 	var cands []candidate
-	rows, err := s.readDB.QueryContext(ctx, toolOutputCandidatesSQL, cursor, toolOutputBackfillBatch)
+	rows, err := s.readDB.QueryContext(ctx, query, cursor, toolOutputBackfillBatch)
 	if err != nil {
 		return 0, cursor, res, fmt.Errorf("select preview candidates: %w", err)
 	}
@@ -397,19 +413,23 @@ func (s *Store) toolOutputBackfillBatch(ctx context.Context, cursor int64) (seen
 		cands = append(cands, c)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, cursor, res, err
+	}
 	if len(cands) == 0 {
 		return 0, cursor, res, nil
 	}
 
-	ws, err := s.newWriterState()
-	if err != nil {
-		return 0, cursor, res, err
-	}
-	defer ws.Close()
+	// Missing sidecars are normal. Do not acquire a writer or start a
+	// transaction unless there is something to store.
+	var ws *writerState
 	committed := false
 	defer func() {
-		if !committed {
-			ws.tx.Rollback()
+		if ws != nil {
+			ws.Close()
+			if !committed {
+				ws.tx.Rollback()
+			}
 		}
 	}()
 
@@ -439,6 +459,12 @@ func (s *Store) toolOutputBackfillBatch(ctx context.Context, cursor int64) (seen
 		if c.source != "" && out.source != ToolOutputSourceSidecar {
 			continue // Negative cache remains valid until the file is readable.
 		}
+		if ws == nil {
+			ws, err = s.newWriterState()
+			if err != nil {
+				return 0, cursor, res, err
+			}
+		}
 		if err := ws.insertToolOutput(c.id, c.sessionID, c.project, c.toolUseID, out); err != nil {
 			return 0, cursor, res, fmt.Errorf("insert tool output for message %d: %w", c.id, err)
 		}
@@ -450,6 +476,9 @@ func (s *Store) toolOutputBackfillBatch(ctx context.Context, cursor int64) (seen
 		default:
 			res.None++
 		}
+	}
+	if ws == nil {
+		return len(cands), last, res, nil
 	}
 	ws.Close()
 	if err := ws.tx.Commit(); err != nil {

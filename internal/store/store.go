@@ -109,6 +109,8 @@ type Store struct {
 	// before the handles go away.
 	codec    *textCodec
 	backfill backfillState
+	// A failed startup scan must still get another chance on the watcher tick.
+	toolOutputBackfillFailed atomic.Bool
 	// stemMu guards stemRunning. stemSnapMu guards the snapshot /health
 	// reads; the worker publishes it, the check does no SQL (🎯T197).
 	stemMu      sync.Mutex
@@ -1939,6 +1941,7 @@ func New(dbPath, projectDir string) (*Store, error) {
 		requires: []Capability{CapSchemaCurrent, CapCodecReady},
 		run: func(ctx context.Context) error {
 			_, err := s.ToolOutputBackfill(ctx)
+			s.toolOutputBackfillFailed.Store(err != nil)
 			return err
 		},
 	})
@@ -5340,7 +5343,15 @@ func (s *Store) Watch(ctx context.Context) error {
 			// Retry unresolved previews even when the transcript is idle.
 			if s.Have(CapSchemaCurrent) && s.CompressionReady() {
 				db.enqueue("tool-output-retry", func() {
-					if _, err := s.ToolOutputBackfill(ctx); err != nil && ctx.Err() == nil {
+					query := toolOutputRetriesSQL
+					if s.toolOutputBackfillFailed.Load() {
+						query = toolOutputCandidatesSQL
+					}
+					_, err := s.resolveToolOutputs(ctx, query)
+					if query == toolOutputCandidatesSQL && err == nil {
+						s.toolOutputBackfillFailed.Store(false)
+					}
+					if err != nil && ctx.Err() == nil {
 						slog.Warn("tool output retry failed", "err", err)
 					}
 				})
