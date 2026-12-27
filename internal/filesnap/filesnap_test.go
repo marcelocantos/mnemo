@@ -57,6 +57,7 @@ func newFixture(t *testing.T) *fixture {
 	git(t, f.repo, "add", ".")
 	t.Setenv("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z") // before the first scan's look back
 	git(t, f.repo, "commit", "-qm", "one")
+	git(t, f.repo, "update-ref", "refs/remotes/origin/master", "HEAD")
 	os.Unsetenv("GIT_COMMITTER_DATE")
 	if f.db, err = Create(filepath.Join(base, "store")); err != nil {
 		t.Fatal(err)
@@ -177,8 +178,48 @@ func TestFirstScanSeesTheCommitJustMade(t *testing.T) {
 	write(t, f.path("new.txt"), "n\n")
 	git(t, f.repo, "add", ".")
 	git(t, f.repo, "commit", "-qm", "two")
+	git(t, f.repo, "update-ref", "refs/remotes/origin/master", "HEAD")
 	f.scan()
 	f.want("new.txt", "n")
+}
+
+func TestFirstScanKeepsOldLocalCommits(t *testing.T) {
+	f := newFixture(t)
+	t.Setenv("GIT_COMMITTER_DATE", "2021-01-01T00:00:00Z")
+	write(t, f.path("local.txt"), "first")
+	write(t, f.path("retired.txt"), "tracked")
+	git(t, f.repo, "add", ".")
+	git(t, f.repo, "commit", "-qm", "local")
+	write(t, f.path(".gitignore"), "retired.txt\n")
+	write(t, f.path("second.txt"), "second")
+	git(t, f.repo, "rm", "--cached", "retired.txt")
+	git(t, f.repo, "add", ".")
+	git(t, f.repo, "commit", "-qm", "also local")
+	write(t, f.path("retired.txt"), "private")
+
+	f.scan()
+	f.want("old.txt", "")
+	f.want("local.txt", "first")
+	f.want("second.txt", "second")
+	f.want("retired.txt", "")
+}
+
+func TestFirstScanWithoutRemoteRetriesDeferredFiles(t *testing.T) {
+	f := newFixture(t)
+	git(t, f.repo, "update-ref", "-d", "refs/remotes/origin/master")
+	write(t, f.path("fresh"), "new")
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(f.path("fresh"), later, later); err != nil {
+		t.Fatal(err)
+	}
+	f.s.limits.MaxNew = 1
+	if res := f.scan(); res.Waiting != 1 {
+		t.Errorf("waiting %d, want 1", res.Waiting)
+	}
+	f.want("old.txt", "unread")
+	f.s.limits.MaxNew = 1 << 20
+	f.scan()
+	f.want("old.txt", "unread old")
 }
 
 func TestQuietScanWritesNoVersions(t *testing.T) {

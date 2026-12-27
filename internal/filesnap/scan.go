@@ -58,8 +58,8 @@ type Result struct {
 	Took    time.Duration
 }
 
-// firstLook is how far back the first scan of a work tree looks for
-// commits. The commit that drew mnemo's attention to it is among them.
+// Even a commit already pushed may have drawn attention to this tree.
+// Local-only history gets a separate, age-independent pass.
 const firstLook = time.Hour
 
 const gitTimeout = 2 * time.Minute
@@ -194,7 +194,9 @@ func (s *Scanner) Scan(ctx context.Context, t tree, named []string) (Result, err
 			// was last known to hold.
 			if old, have := known[c.path]; have && old.state == Unread {
 				holds[old.version] = true
-			} else if have {
+			} else {
+				// Remember new paths too. Once we save HEAD, git may
+				// never name these clean files again.
 				recs = append(recs, record{path: c.path, state: Unread, reason: "changed, and waiting for the next scan", readAt: s.now()})
 			}
 			res.Waiting++
@@ -539,7 +541,7 @@ func kind(fi os.FileInfo) string {
 
 // gitChanges lists, as absolute paths, the files of the work tree that
 // may differ from what a clone would hold: changed and untracked ones, and
-// those in commits made after since.
+// those in recent commits or, on first sight, unpublished commits.
 func gitChanges(ctx context.Context, dir, oldHead string, since time.Time) (head string, paths []string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
 	defer cancel()
@@ -547,7 +549,7 @@ func gitChanges(ctx context.Context, dir, oldHead string, since time.Time) (head
 		// No optional locks: a status that refreshes the index would take
 		// index.lock and make an agent's own git command fail.
 		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir, "-c", "core.fsmonitor=false", "-c", "core.quotepath=false"}, args...)...)
-		cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
+		cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1", "LC_ALL=C")
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		cmd.WaitDelay = 5 * time.Second
@@ -583,22 +585,50 @@ func gitChanges(ctx context.Context, dir, oldHead string, since time.Time) (head
 	if head == oldHead {
 		return head, paths, nil
 	}
+	// Keep both walks bounded independently: recent published commits
+	// must not use up the allowance for unpublished work. Compare merges
+	// to their first parent to include edits made resolving a conflict.
 	names := func(revs ...string) ([]byte, error) {
-		return git(append([]string{"log", "-z", "--format=", "--name-only", "--no-renames", "--max-count=500",
-			fmt.Sprintf("--since=%d", since.Unix())}, append(revs, "--")...)...)
+		return git(append([]string{"log", "-z", "--format=", "--name-only", "--no-renames",
+			"--diff-merges=first-parent", "--max-count=500"}, append(revs, "--")...)...)
 	}
-	revs := []string{head}
+	recent := fmt.Sprintf("--since=%d", since.Unix())
+	revs := []string{recent, head}
 	if oldHead != "" {
 		revs = append(revs, "^"+oldHead)
 	}
 	if out, err = names(revs...); err != nil && oldHead != "" {
-		out, err = names(head) // the old commit is gone from the repository
+		out, err = names(recent, head) // the old commit is gone from the repository
 	}
 	if err != nil {
 		return "", nil, err
 	}
-	for _, rel := range strings.Split(string(out), "\x00") {
-		add(strings.TrimPrefix(rel, "\n"))
+	if oldHead == "" {
+		// Remote-tracking refs are local. With none, every commit
+		// reachable from this work tree's HEAD is at risk.
+		local, err := names(head, "--not", "--remotes")
+		if err != nil {
+			return "", nil, err
+		}
+		out = append(out, local...)
+	}
+	if len(out) == 0 {
+		return head, paths, nil
+	}
+	// History can name a deleted file now occupied by an ignored
+	// replacement. Only status above may nominate untracked files.
+	touched := make(map[string]bool)
+	for rel := range strings.SplitSeq(string(out), "\x00") {
+		touched[rel] = true
+	}
+	tracked, err := git("ls-files", "--cached", "-z")
+	if err != nil {
+		return "", nil, err
+	}
+	for rel := range strings.SplitSeq(string(tracked), "\x00") {
+		if touched[rel] {
+			add(rel)
+		}
 	}
 	return head, paths, nil
 }

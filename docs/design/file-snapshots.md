@@ -1,6 +1,6 @@
 # File snapshots
 
-*Status: first slice built, 2026-12-26 (🎯T299). Off until the config
+*Status: first slice shipped in v0.123.0 (🎯T299). Off until the config
 names roots.*
 
 ## Why
@@ -25,6 +25,14 @@ work tree around it and keeps each changed file's bytes.
   naming one path gets the whole tree looked at: files git reports changed
   or untracked, files in commits made since the last scan, and every file
   recorded before. Outside a repository only files a call names are kept.
+- **First sight.** Look at up to 500 recent commits (the last hour) and
+  independently up to 500 commits reachable from HEAD but from no local
+  remote-tracking ref, however old. Without such refs the second walk
+  includes all history up to that bound. This uses no fetch. A stale
+  remote-tracking ref can misstate what is on a server. Only current
+  tracked paths from history qualify. The scanner keeps today's bytes,
+  so older revisions already overwritten are still lost. A path that
+  exceeds the scan budget waits in the store for a later scan.
 - **When.** About 5 s after the call, then every minute for half an hour,
   because a command left running goes on writing. A tree that is slow to
   scan is scanned less often: 10 times its last scan's cost apart after a
@@ -151,9 +159,31 @@ the file, in the best it stays until its next commit.
 | Nothing supplied (1,524) | 20 (1.3%) | 1,285 (84.3%) | 1,518 (99.6%) |
 | Previous content supplied (1,342) | 12 (0.9%) | 1,123 (83.7%) | 1,341 (99.9%) |
 
-No file was wrongly called `complete`. Six files are missed even in the
-best case: their work tree was first named more than an hour after the
+No file was wrongly called `complete`. In this first trial six files were
+missed even in the best case. Their tree was first named over an hour after the
 commit.
+
+**First-scan change, 28 December (🎯T304).** cv job 11995 compared
+v0.125.0 and the additional history walk. Both used the same 24 December
+case list (SHA-256 `cc0c620b4fc24ae5e1f3f7d64d2d313ef37c38c8121138eb86955e954f427c9d`),
+115 simulated trees and 118,110 recorded calls and results. Every truth
+file matched its Git blob ID. For each of 494 cutoff times the built
+`mnemo replay-files` ran with the simulated store, the matching paths,
+no seed and no index. The score counts staged files equal byte for byte
+to their commit. A missing result scores zero.
+
+| How long the committed bytes lasted | v0.125.0 | With the extra walk |
+|---|---|---|
+| Until the next commit | 1,518/1,524 (99.6%) | 1,524/1,524 (100%) |
+| Until the next call | 1,285/1,524 (84.3%) | 1,285/1,524 (84.3%) |
+
+Cases 1401–1406 gained exact copies in the first run. Neither run lost
+an exact copy. In the second, 145 additional cases yielded an older
+snapshot. All returned files carried the `snapshot` verdict. The simulated
+repositories had no remote refs, so their initial base commits also
+qualified. Store size including the WAL rose from 21.6 to 30.3 MB and
+19.6 to 28.5 MB respectively. These figures include first scans and
+cannot establish daily growth in normal use.
 
 **Live.** The same worker followed real agent work for 67 minutes, on a
 machine at a load average of 300 to 700. Of 451 files in 54 commits made
@@ -170,6 +200,24 @@ its own temporary folder.
 To repeat the 24 December measurement, see `TestSimulatePastWork` (build
 tag `simulate`) and `cmd/replay-eval --snapshots`. To watch live work
 beside an installed daemon, `cmd/snapshot-watch`.
+
+## Recovery audit status on 28 December
+
+| Finding | Status |
+|---|---|
+| Compressed text dictionary, slow query, missing bases and seeds | Fixed in v0.122.0. |
+| Misleading verdicts, concurrent ordering, shell activity, replace-all | Judged replay shipped as the default in v0.122.0, with path and seed flags and the evaluator. The original 🎯T150 checklist still predates this work. |
+| Scripts, unnamed output, binary files and losing the index with the home folder | v0.123.0 added opt-in snapshots on a separate volume. 🎯T299 remains open for growth, normal-use measurement and size in status. |
+| Noisy write measurement | 🎯T298 achieved. SQLite writes are measured directly. |
+| Missing Claude Edit success forms | 🎯T300 open. |
+| WAL cleanup when backups are disabled, memory growth | Cleanup shipped. 🎯T301 remains open for resource bounds. |
+| Untested off-site restore of the index | 🎯T302 open. |
+| Codex multi-hunk updates and Grok numbered reads | 🎯T303 open. |
+| Older unpublished commits, large and append-only files | 🎯T304 first-scan results above. Efficient version storage and the larger default remain open. |
+| Tests writing live state | State path fixed in v0.123.0. 🎯T305 remains open for full home isolation. |
+| Missed lines during startup | 🎯T306 open, observed once. |
+| Snapshot path guards, Windows scan fairness and Windows backup progress race | 🎯T307, 🎯T308 and 🎯T309 open. |
+| Confidential terms | Cleared by the owner on 23 December. |
 
 ## Limits
 

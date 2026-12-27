@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -42,7 +43,7 @@ func TestRestoreAfterHomeIsDeleted(t *testing.T) {
 	}
 	profile := fmt.Sprintf(`(version 1)(allow default)(deny file-write*)(allow file-write* (subpath %q) (literal "/dev/null"))`, box)
 	cmd := exec.Command("/usr/bin/sandbox-exec", "-p", profile, os.Args[0], "-test.run=^TestRestoreAfterHomeIsDeleted$", "-test.v")
-	cmd.Env = append(os.Environ(), inside+"="+box, "TMPDIR="+box)
+	cmd.Env = append(os.Environ(), inside+"="+box, "TMPDIR="+box, "MNEMO_TEST_CANARY="+t.TempDir())
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "restored exactly") {
 		t.Fatalf("%v\n%s", err, out)
@@ -50,10 +51,15 @@ func TestRestoreAfterHomeIsDeleted(t *testing.T) {
 }
 
 func loseHomeAndRestore(t *testing.T, box string) {
-	probe := filepath.Join(filepath.Dir(box), "outside-the-sandbox")
-	if err := os.WriteFile(probe, nil, 0o600); err == nil {
-		os.Remove(probe)
+	canary := os.Getenv("MNEMO_TEST_CANARY")
+	if !filepath.IsAbs(canary) {
+		t.Fatal("missing sandbox canary directory")
+	}
+	if probe, err := os.CreateTemp(canary, "outside-the-sandbox"); err == nil {
+		probe.Close()
 		t.Fatal("the sandbox let a write out; refusing to delete anything")
+	} else if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("could not verify sandbox denial: %v", err)
 	}
 	home, volume := filepath.Join(box, "home"), filepath.Join(box, "volume")
 	repo, projects := filepath.Join(home, "work", "repo"), filepath.Join(home, "projects")
@@ -73,7 +79,9 @@ func loseHomeAndRestore(t *testing.T, box string) {
 		}
 	}
 	sh(`git init -q; git config user.email t@example.invalid; git config user.name t
-		echo .env > .gitignore; echo base > edited.txt; git add .; git commit -qm base`)
+		echo .env > .gitignore; echo base > edited.txt; git add .; git commit -qm base
+		echo unpublished > local.txt; git add local.txt
+		GIT_COMMITTER_DATE=2020-01-01T00:00:00Z git commit -qm local`)
 
 	s, err := store.New(filepath.Join(home, ".mnemo", "mnemo.db"), projects)
 	if err != nil {
@@ -102,7 +110,7 @@ func loseHomeAndRestore(t *testing.T, box string) {
 		mkdir -p gen; printf 'made\r\n' > gen/made.txt; printf '\377\000bin' > gen/raw.bin
 		echo sent > committed.txt; git add committed.txt; git commit -qm work
 		echo TOKEN=x > .env; echo k > id_rsa`)
-	files := []string{"edited.txt", "gen/made.txt", "gen/raw.bin", "committed.txt"}
+	files := []string{"edited.txt", "gen/made.txt", "gen/raw.bin", "committed.txt", "local.txt"}
 	want := map[string]string{}
 	for _, f := range files {
 		b, err := os.ReadFile(filepath.Join(repo, f))
