@@ -11,6 +11,8 @@ SHELL := /bin/bash
 export GOWORK := off
 
 BUILD_TAGS := sqlite_fts5
+# Compile the opt-in test suites on macOS without running them.
+TEST_BUILD_TAGS := $(BUILD_TAGS) audit ccusage compresslive scale scanbench simulate smoke system_test writepathlens
 # 🎯T73 Tier 3 also requires the `scale` tag so the snapshot-gated
 # tests (`//go:build scale`) compile and run.
 SCALE_TAGS := sqlite_fts5 scale
@@ -18,6 +20,7 @@ SCALE_TAGS := sqlite_fts5 scale
 bullseye:
 	@test -z "$$(gofmt -l .)" && echo "✓ fmt" || \
 	 (echo "✗ gofmt issues:"; gofmt -l .; exit 1)
+	@go vet -tags "$(TEST_BUILD_TAGS)" ./... && echo "✓ tagged test vet"
 	@go vet -tags "$(BUILD_TAGS)" ./... && echo "✓ vet"
 	@set -eu; mkdir -p bin; tmp=$$(mktemp "$(CURDIR)/bin/.mnemo.XXXXXX"); \
 	  trap 'rm -f "$$tmp"' EXIT; \

@@ -129,6 +129,7 @@ func newTestStore(t *testing.T, projectDir string) *Store {
 	// materialisation cursor, image backfills); settle all of it before
 	// the test observes the database (🎯T154).
 	s.AwaitStartup()
+	s.credentialCheck = func() error { return nil }
 	t.Cleanup(func() { s.Close() })
 	return s
 }

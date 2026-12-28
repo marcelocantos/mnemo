@@ -7,11 +7,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"os/exec"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/marcelocantos/mnemo/internal/backgroundcmd"
 )
 
 // DefaultReleaseRepo is the GitHub repo queried for latest tags.
@@ -24,18 +26,25 @@ type TagFetcher func(ctx context.Context) (string, error)
 // GHReleaseFetcher runs `gh release list` for repo and returns the
 // newest tag. repo defaults to DefaultReleaseRepo when empty.
 func GHReleaseFetcher(repo string) TagFetcher {
+	return ghReleaseFetcher(repo, backgroundcmd.CheckLoginKeychain)
+}
+
+func ghReleaseFetcher(repo string, check func() error) TagFetcher {
 	if repo == "" {
 		repo = DefaultReleaseRepo
 	}
 	return func(ctx context.Context) (string, error) {
-		cmd := exec.CommandContext(ctx, "gh", "release", "list",
+		cmd, err := backgroundcmd.GH(ctx, check, "gh", "release", "list",
 			"--repo", repo,
 			"--limit", "1",
 			"--json", "tagName")
+		if err != nil {
+			return "", err
+		}
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
+		if err := backgroundcmd.Run(ctx, cmd); err != nil {
 			msg := strings.TrimSpace(stderr.String())
 			if msg == "" {
 				msg = err.Error()
@@ -194,6 +203,12 @@ func (d *Detector) Check(ctx context.Context) CheckResult {
 	if needFetch {
 		called = true
 		latest, fetchErr = fetch(ctx)
+		if errors.Is(fetchErr, backgroundcmd.ErrKeychainUnavailable) {
+			return CheckResult{
+				Detail: "release check skipped: " + fetchErr.Error(),
+				Err:    fetchErr,
+			}
+		}
 		d.mu.Lock()
 		d.fetchCount++
 		d.checkedAt = now

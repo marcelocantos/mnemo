@@ -9,7 +9,27 @@ import (
 	"testing"
 
 	"github.com/marcelocantos/claudia"
+	"github.com/marcelocantos/mnemo/internal/backgroundcmd"
 )
+
+func TestRunnerDefersDripWhenLoginKeychainUnavailable(t *testing.T) {
+	for _, provider := range []string{"claude", "grok"} {
+		t.Run(provider, func(t *testing.T) {
+			summ := NewClaudiaSummariser(ClaudiaSummariserOpts{Provider: provider, WorkDir: t.TempDir()}).(*claudiaSummariser)
+			summ.keychainCheck = func() error { return backgroundcmd.ErrKeychainUnavailable }
+			r := &Runner{SessionID: "s", Store: newMemStore(10), Summ: summ, DripSize: 5}
+			n, err := r.Step(context.Background())
+			if n != 0 || !errors.Is(err, backgroundcmd.ErrKeychainUnavailable) || r.auto.LastTailID() != 0 {
+				t.Fatalf("expected to defer the drip before spawn or cursor advance: n=%d, tail=%d, err=%v", n, r.auto.LastTailID(), err)
+			}
+			r.Summ = &scriptedSummariser{}
+			n, err = r.Step(context.Background())
+			if n != 5 || err != nil || r.auto.LastTailID() != 5 {
+				t.Fatalf("expected to process the same drip after recovery: n=%d, tail=%d, err=%v", n, r.auto.LastTailID(), err)
+			}
+		})
+	}
+}
 
 func TestSummariserGrokFromOpts(t *testing.T) {
 	cfg := NewClaudiaSummariser(ClaudiaSummariserOpts{

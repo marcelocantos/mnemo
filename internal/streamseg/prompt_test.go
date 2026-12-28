@@ -20,7 +20,7 @@ import (
 // and data has to be stated, not implied by layout.
 func TestDripDelimitsTranscript(t *testing.T) {
 	a := New("s", Config{}, nil)
-	fresh := a.Ingest([]segment.Message{
+	fresh := a.freshMessages([]segment.Message{
 		{ID: 1, Role: "user", Text: "research X and Y. go deep with fanout."},
 	})
 	drip := renderDrip(a, fresh)

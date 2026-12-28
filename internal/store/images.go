@@ -212,7 +212,7 @@ func (s *Store) triggerImageSidecars(imageID int64, data []byte, mimeType string
 		return
 	}
 	s.runSidecar(func() { ocrOneImage(s.writeDB, imageID, data) })
-	s.runSidecar(func() { describeOneImage(s.writeDB, imageID, data, mimeType) })
+	s.runSidecar(func() { s.describeOneImage(imageID, data, mimeType) })
 	s.runSidecar(func() { embedOneImage(s.writeDB, imageID, data, mimeType) })
 }
 

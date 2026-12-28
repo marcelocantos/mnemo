@@ -29,6 +29,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/marcelocantos/mnemo/internal/backgroundcmd"
 	"github.com/marcelocantos/mnemo/internal/backup"
 	"github.com/marcelocantos/mnemo/internal/boot"
 	"github.com/marcelocantos/mnemo/internal/store/fswatch"
@@ -90,7 +91,8 @@ func IsCompactorMarker(text string) bool {
 
 // Store is a searchable index of Claude Code transcripts.
 type Store struct {
-	imgQ imageQueue // session-image scans, bounded (image_queue.go)
+	credentialCheck func() error
+	imgQ            imageQueue // session-image scans, bounded (image_queue.go)
 
 	writeDB    *sql.DB // SetMaxOpenConns(1) — Go-pool serialises writers
 	readDB     *sql.DB // default pool — many concurrent readers
@@ -3925,11 +3927,11 @@ type ghRunJSON struct {
 // seconds of subprocess + HTTP latency per repo. Now logs are
 // fetched first, then a short upsert-only section completes per repo.
 func (s *Store) pollCIForRepo(ctx context.Context, ghPath, repo string) error {
-	out, err := ctxCommand(ctx, ghPath, "run", "list",
+	out, err := s.ghOutput(ctx, ghPath, "run", "list",
 		"--repo", repo,
 		"--json", "databaseId,workflowName,headBranch,headSha,status,conclusion,createdAt,updatedAt,url",
 		"--limit", "20",
-	).Output()
+	)
 	if err != nil {
 		return fmt.Errorf("gh run list: %w", err)
 	}
@@ -3946,7 +3948,10 @@ func (s *Store) pollCIForRepo(ctx context.Context, ghPath, repo string) error {
 	logSummaries := make([]string, len(runs))
 	for i, run := range runs {
 		if run.Conclusion == "failure" {
-			logSummaries[i] = s.fetchRunLog(ctx, ghPath, repo, run.DatabaseID)
+			logSummaries[i], err = s.fetchRunLog(ctx, ghPath, repo, run.DatabaseID)
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -3970,21 +3975,33 @@ func (s *Store) pollCIForRepo(ctx context.Context, ghPath, repo string) error {
 }
 
 // fetchRunLog retrieves the last 50 lines of a failed run's log.
-func (s *Store) fetchRunLog(ctx context.Context, ghPath, repo string, runID int64) string {
-	out, err := ctxCommand(ctx, ghPath, "run", "view",
+func (s *Store) fetchRunLog(ctx context.Context, ghPath, repo string, runID int64) (string, error) {
+	cmd, err := backgroundcmd.GH(ctx, s.checkCredentialStore, ghPath, "run", "view",
 		fmt.Sprintf("%d", runID),
 		"--repo", repo,
 		"--log",
-	).CombinedOutput()
-	if err != nil && len(out) == 0 {
-		return ""
+	)
+	if err != nil {
+		return "", err
+	}
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &output
+	err = backgroundcmd.Run(ctx, cmd)
+	if errors.Is(err, backgroundcmd.ErrAbandoned) {
+		return "", err
+	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if err != nil && output.Len() == 0 {
+		return "", nil
 	}
 	// Keep last 50 lines.
-	lines := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
+	lines := strings.Split(strings.TrimRight(output.String(), "\n"), "\n")
 	if len(lines) > 50 {
 		lines = lines[len(lines)-50:]
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(lines, "\n"), nil
 }
 
 // parsedMessage is a single content block ready for insertion.
@@ -8888,6 +8905,9 @@ func (s *Store) pollGitHubForRepo(ctx context.Context, ghPath, repo string) erro
 	// identical warnings per night.
 	var errs []error
 	if err := s.fetchAndUpsertPRs(ctx, ghPath, repo, lastPR); err != nil {
+		if errors.Is(err, backgroundcmd.ErrKeychainUnavailable) || ctx.Err() != nil {
+			return err
+		}
 		if reason := permanentGitHubSkip(err); reason != "" {
 			slog.Debug("PR fetch skipped", "repo", repo, "reason", reason)
 		} else {
@@ -8933,12 +8953,12 @@ func permanentGitHubSkip(err error) string {
 
 // fetchAndUpsertPRs fetches PRs from GitHub and upserts into github_prs.
 func (s *Store) fetchAndUpsertPRs(ctx context.Context, ghPath, repo, lastUpdated string) error {
-	out, err := ctxCommand(ctx, ghPath, "pr", "list",
+	out, err := s.ghOutput(ctx, ghPath, "pr", "list",
 		"--repo", repo,
 		"--state", "all",
 		"--json", "number,title,body,state,author,createdAt,updatedAt,mergedAt,url",
 		"--limit", "100",
-	).Output()
+	)
 	if err != nil {
 		return fmt.Errorf("gh pr list: %w", withStderr(err))
 	}
@@ -8985,12 +9005,12 @@ func (s *Store) fetchAndUpsertPRs(ctx context.Context, ghPath, repo, lastUpdated
 
 // fetchAndUpsertIssues fetches issues from GitHub and upserts into github_issues.
 func (s *Store) fetchAndUpsertIssues(ctx context.Context, ghPath, repo, lastUpdated string) error {
-	out, err := ctxCommand(ctx, ghPath, "issue", "list",
+	out, err := s.ghOutput(ctx, ghPath, "issue", "list",
 		"--repo", repo,
 		"--state", "all",
 		"--json", "number,title,body,state,author,createdAt,updatedAt,url,labels",
 		"--limit", "100",
-	).Output()
+	)
 	if err != nil {
 		return fmt.Errorf("gh issue list: %w", withStderr(err))
 	}
@@ -9216,8 +9236,11 @@ var errNotGitCheckout = errors.New("not a git checkout")
 // three per reconcile pass on this machine alone.
 func ingestGitCommits(ctx context.Context, db *sql.DB, repoPath, repoName string, afterDate string) (int, error) {
 	// Verify this is actually a git repo.
-	checkCmd := ctxCommand(ctx, "git", "-C", repoPath, "rev-parse", "--git-dir")
-	if err := checkCmd.Run(); err != nil {
+	checkCmd := backgroundcmd.Command(ctx, "git", "-C", repoPath, "rev-parse", "--git-dir")
+	if err := backgroundcmd.Run(ctx, checkCmd); err != nil {
+		if errors.Is(err, backgroundcmd.ErrAbandoned) {
+			return 0, err
+		}
 		if ctx.Err() != nil {
 			return 0, ctx.Err()
 		}
@@ -9238,10 +9261,12 @@ func ingestGitCommits(ctx context.Context, db *sql.DB, repoPath, repoName string
 		"--format=%H%x00%an%x00%ae%x00%aI%x00%s%x00%b%x1e",
 		"--after=" + after,
 	}
-	cmd := ctxCommand(ctx, "git", gitArgs...)
-	out, err := cmd.Output()
+	cmd := backgroundcmd.Command(ctx, "git", gitArgs...)
+	out, err := backgroundcmd.Output(ctx, cmd)
 	if err != nil {
 		switch {
+		case errors.Is(err, backgroundcmd.ErrAbandoned):
+			return 0, err
 		case ctx.Err() != nil:
 			return 0, ctx.Err()
 		case isEmptyRepoErr(err):

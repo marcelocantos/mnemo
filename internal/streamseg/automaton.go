@@ -196,6 +196,12 @@ func (a *Automaton) State() *State { return a.state }
 // history. Older tail entries beyond MaxTail are dropped, their content
 // having already been reflected in sealed spans or the rolling summary.
 func (a *Automaton) Ingest(msgs []segment.Message) []segment.Message {
+	fresh := a.freshMessages(msgs)
+	a.ingestFresh(fresh)
+	return fresh
+}
+
+func (a *Automaton) freshMessages(msgs []segment.Message) []segment.Message {
 	var fresh []segment.Message
 	for _, m := range msgs {
 		if m.IsNoise || m.ID <= a.state.SealedThrough {
@@ -203,9 +209,10 @@ func (a *Automaton) Ingest(msgs []segment.Message) []segment.Message {
 		}
 		fresh = append(fresh, m)
 	}
-	if len(fresh) == 0 {
-		return nil
-	}
+	return fresh
+}
+
+func (a *Automaton) ingestFresh(fresh []segment.Message) {
 	// Age every open span by the messages that just arrived, and record
 	// where each one goes stale. Done here because this is the only
 	// place that sees messages in order.
@@ -229,7 +236,6 @@ func (a *Automaton) Ingest(msgs []segment.Message) []segment.Message {
 		a.state.Tail = append([]segment.Message(nil), a.state.Tail[over:]...)
 	}
 	a.state.ApproxTokens += approxTokens(fresh)
-	return fresh
 }
 
 // Apply folds a batch of events into the state and returns the spans

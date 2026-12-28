@@ -44,8 +44,9 @@ func TestRealDripRoundTrip(t *testing.T) {
 		{ID: 9, Role: "user", Text: "What should the notes emphasise?"},
 		{ID: 10, Role: "assistant", Text: "The mechanism, not the number. Readers should learn why fsync count mattered."},
 	}
-	fresh := a.Ingest(msgs)
+	fresh := a.freshMessages(msgs)
 	drip := renderDrip(a, fresh)
+	a.ingestFresh(fresh)
 	t.Logf("drip is %d bytes, %d messages", len(drip), len(fresh))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)

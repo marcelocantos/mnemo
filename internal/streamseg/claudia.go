@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/marcelocantos/claudia"
+	"github.com/marcelocantos/mnemo/internal/backgroundcmd"
 	"github.com/marcelocantos/mnemo/internal/store"
 )
 
@@ -39,9 +40,10 @@ import (
 // and it makes the linear-cost property trivially true rather than argued:
 // nothing accumulates anywhere.
 type claudiaSummariser struct {
-	workDir  string
-	model    string
-	provider claudia.Provider
+	workDir       string
+	model         string
+	provider      claudia.Provider
+	keychainCheck func() error
 
 	// ceiling bounds total tokens for this session; 0 disables.
 	ceiling int
@@ -152,6 +154,13 @@ func (c *claudiaSummariser) Ask(ctx context.Context, drip string) (string, error
 	combined := store.CompactorMarker + "\n\n" + SystemPrompt + "\n\n" + drip
 	combined = sanitizePrompt(combined)
 
+	check := c.keychainCheck
+	if check == nil {
+		check = backgroundcmd.CheckLoginKeychain
+	}
+	if err := check(); err != nil {
+		return "", err
+	}
 	task := claudia.NewTask(c.taskConfig())
 	ch, err := task.Run(ctx, combined)
 	if err != nil {

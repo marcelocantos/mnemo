@@ -100,7 +100,7 @@ func TestDescriberGoldenBatch(t *testing.T) {
 	}
 
 	start := time.Now()
-	describeBatchAndStore(s.writeDB, batch)
+	s.describeBatchAndStore(batch)
 	t.Logf("describeBatchAndStore elapsed: %v (%d images)", time.Since(start), len(batch))
 
 	// Verify each fixture got a non-error description containing at least

@@ -4,10 +4,26 @@
 package compact
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/marcelocantos/claudia"
+	"github.com/marcelocantos/mnemo/internal/backgroundcmd"
 )
+
+func TestClaudiaCallerDefersWhenLoginKeychainUnavailable(t *testing.T) {
+	for _, provider := range []string{"claude", "grok"} {
+		t.Run(provider, func(t *testing.T) {
+			caller := NewClaudiaCaller(ClaudiaCallerOpts{Provider: provider, WorkDir: t.TempDir()})
+			caller.keychainCheck = func() error { return backgroundcmd.ErrKeychainUnavailable }
+			_, err := caller.Call(context.Background(), "system", "transcript")
+			if !errors.Is(err, backgroundcmd.ErrKeychainUnavailable) || !errors.Is(err, ErrLLMUnavailable) {
+				t.Fatalf("expected an unavailable summariser before spawn, got %v", err)
+			}
+		})
+	}
+}
 
 func TestGrokConfigFromOpts(t *testing.T) {
 	cfg := NewClaudiaCaller(ClaudiaCallerOpts{

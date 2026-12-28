@@ -188,7 +188,7 @@ func TestCharacteriseImageClaim(t *testing.T) {
 	}
 
 	writeImageConfig(t, home, true)
-	describeBatchAndStore(s.writeDB, []pendingImage{{id: fresh}})
+	s.describeBatchAndStore([]pendingImage{{id: fresh}})
 	if n := descriptionCount(t, s, fresh); n != 0 {
 		t.Fatalf("cell release when disabled: rows=%d, want 0", n)
 	}
@@ -200,7 +200,7 @@ func TestCharacteriseImageClaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	describeOneImage(s.writeDB, failed, []byte("claude-image"), "image/png")
+	s.describeOneImage(failed, []byte("claude-image"), "image/png")
 	got := descriptionError(t, s, failed)
 	const wantPrefix = "claude exit:"
 	if len(got) < len(wantPrefix) || got[:len(wantPrefix)] != wantPrefix {

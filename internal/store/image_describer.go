@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/jpeg"
@@ -21,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/marcelocantos/mnemo/internal/backgroundcmd"
 	"golang.org/x/image/draw"
 )
 
@@ -30,6 +32,7 @@ var describerOnce sync.Once
 const (
 	describerBatchSize  = 10
 	describerModelLabel = "claude-code"
+	describerTimeout    = 5 * time.Minute
 	maxImageDimension   = 1568 // downscale images beyond this longest edge
 )
 
@@ -181,7 +184,7 @@ func (s *Store) StartImageDescriber() {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				drainDescriberQueue(s.writeDB)
+				s.drainDescriberQueue()
 			}()
 		}
 		wg.Wait()
@@ -191,12 +194,12 @@ func (s *Store) StartImageDescriber() {
 }
 
 // drainDescriberQueue processes pending batches until the queue is empty.
-func drainDescriberQueue(db *sql.DB) {
+func (s *Store) drainDescriberQueue() {
 	for {
-		if !imageDescriptionAllowed() {
+		if s.bgCtx.Err() != nil || !imageDescriptionAllowed() {
 			return
 		}
-		batch, err := claimPendingBatch(db, describerBatchSize)
+		batch, err := claimPendingBatch(s.writeDB, describerBatchSize)
 		if err != nil {
 			slog.Warn("image describer claim failed", "err", err)
 			return
@@ -204,7 +207,9 @@ func drainDescriberQueue(db *sql.DB) {
 		if len(batch) == 0 {
 			return
 		}
-		describeBatchAndStore(db, batch)
+		if !s.describeBatchAndStore(batch) {
+			return
+		}
 	}
 }
 
@@ -212,7 +217,7 @@ func drainDescriberQueue(db *sql.DB) {
 // the forward path when a new image is ingested. Idempotent via the
 // INSERT OR IGNORE claim — if another worker (including backfill) has
 // already claimed this image, this call is a cheap no-op.
-func describeOneImage(db *sql.DB, imageID int64, data []byte, mimeType string) {
+func (s *Store) describeOneImage(imageID int64, data []byte, mimeType string) {
 	if !imageDescriptionAllowed() {
 		return
 	}
@@ -220,7 +225,7 @@ func describeOneImage(db *sql.DB, imageID int64, data []byte, mimeType string) {
 		return
 	}
 	// Claim via placeholder row; skip if already claimed/done.
-	res, err := db.Exec(`
+	res, err := s.writeDB.Exec(`
 		INSERT OR IGNORE INTO image_descriptions
 			(image_id, name, description, model, error)
 		VALUES (?, '', '', ?, 'claiming')`,
@@ -231,7 +236,7 @@ func describeOneImage(db *sql.DB, imageID int64, data []byte, mimeType string) {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return // already claimed or described
 	}
-	describeBatchAndStore(db, []pendingImage{{id: imageID, data: data, mimeType: mimeType}})
+	s.describeBatchAndStore([]pendingImage{{id: imageID, data: data, mimeType: mimeType}})
 }
 
 // claimPendingBatch atomically claims up to n undescribed images by
@@ -292,11 +297,16 @@ func claimPendingBatch(db *sql.DB, n int) ([]pendingImage, error) {
 
 // describeBatchAndStore writes images to a temp dir, invokes claude -p,
 // parses the JSON response, and stores per-image descriptions.
-func describeBatchAndStore(db *sql.DB, batch []pendingImage) {
+// It returns false when the drain should pause with claims released.
+func (s *Store) describeBatchAndStore(batch []pendingImage) bool {
+	db := s.writeDB
+	if !s.canRunImageDescriber(batch) {
+		return false
+	}
 	tmpDir, err := os.MkdirTemp("", "mnemo-desc-")
 	if err != nil {
 		markBatchError(db, batch, fmt.Sprintf("mktemp: %v", err))
-		return
+		return true
 	}
 	defer os.RemoveAll(tmpDir)
 
@@ -317,7 +327,7 @@ func describeBatchAndStore(db *sql.DB, batch []pendingImage) {
 		paths = append(paths, path)
 	}
 	if len(paths) == 0 {
-		return
+		return true
 	}
 
 	userPrompt := "Produce name and description for the following files: " +
@@ -333,46 +343,51 @@ func describeBatchAndStore(db *sql.DB, batch []pendingImage) {
 		"--append-system-prompt", describerSystemPrompt,
 	}
 
-	cmd := exec.Command("claude", args...)
+	ctx, cancel := context.WithTimeout(s.bgCtx, describerTimeout)
+	defer cancel()
+	cmd := backgroundcmd.Command(ctx, "claude", args...)
 	cmd.Env = filterEnv(os.Environ(), "CLAUDECODE")
 	cmd.Stdin = strings.NewReader(userPrompt)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	// Recheck immediately before spending, including a toggle after claim.
-	if !imageDescriptionAllowed() {
-		for _, pi := range batch {
-			if _, err := db.Exec(`DELETE FROM image_descriptions WHERE image_id = ? AND error = 'claiming' AND model = ?`, pi.id, describerModelLabel); err != nil {
-				slog.Warn("release disabled image description claim", "image_id", pi.id, "err", err)
-			}
-		}
-		return
+	if !s.canRunImageDescriber(batch) {
+		return false
 	}
 
 	start := time.Now()
-	err = cmd.Run()
+	err = backgroundcmd.Run(ctx, cmd)
 	elapsed := time.Since(start)
 
 	if err != nil {
+		if errors.Is(err, backgroundcmd.ErrAbandoned) {
+			s.releaseImageDescriptionClaims(batch)
+			return false
+		}
+		if s.bgCtx.Err() != nil {
+			s.releaseImageDescriptionClaims(batch)
+			return false
+		}
 		errMsg := fmt.Sprintf("claude exit: %v stderr: %s", err, truncate(stderr.String(), 500))
 		markBatchError(db, batch, errMsg)
-		return
+		return true
 	}
 
 	var envelope claudeResultEnvelope
 	if err := json.Unmarshal(stdout.Bytes(), &envelope); err != nil {
 		markBatchError(db, batch, fmt.Sprintf("parse envelope: %v", err))
-		return
+		return true
 	}
 	if envelope.IsError {
 		markBatchError(db, batch, "claude reported error: "+truncate(envelope.Result, 500))
-		return
+		return true
 	}
 
 	items, parseErr := parseDescriptionArray(envelope.Result)
 	if parseErr != nil {
 		markBatchError(db, batch, fmt.Sprintf("parse descriptions: %v (raw: %s)", parseErr, truncate(envelope.Result, 400)))
-		return
+		return true
 	}
 
 	// Store each returned item, map by file path back to image ID.
@@ -411,6 +426,27 @@ func describeBatchAndStore(db *sql.DB, batch []pendingImage) {
 		"input_tokens", envelope.Usage.InputTokens,
 		"output_tokens", envelope.Usage.OutputTokens,
 	)
+	return true
+}
+
+func (s *Store) canRunImageDescriber(batch []pendingImage) bool {
+	if s.bgCtx.Err() == nil && imageDescriptionAllowed() {
+		err := s.checkCredentialStore()
+		if err == nil {
+			return true
+		}
+		slog.Warn("image description skipped", "err", err)
+	}
+	s.releaseImageDescriptionClaims(batch)
+	return false
+}
+
+func (s *Store) releaseImageDescriptionClaims(batch []pendingImage) {
+	for _, pi := range batch {
+		if _, err := s.writeDB.Exec(`DELETE FROM image_descriptions WHERE image_id = ? AND error = 'claiming' AND model = ?`, pi.id, describerModelLabel); err != nil {
+			slog.Warn("release image description claim", "image_id", pi.id, "err", err)
+		}
+	}
 }
 
 // ImageDescriptionDisabled reads the owner switch on each attempt and

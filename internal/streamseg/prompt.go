@@ -68,7 +68,7 @@ func renderDrip(a *Automaton, fresh []segment.Message) string {
 			// it sealed more often and in worse places. The bare count is
 			// context; the nudge was the part that hurt.
 			fmt.Fprintf(&b, "  %s from #%d (%d messages ago) — %s\n",
-				sp.Ref, sp.From, sp.MsgsSince, sp.Label)
+				sp.Ref, sp.From, sp.MsgsSince+len(fresh), sp.Label)
 		}
 		b.WriteString("\n")
 	} else {

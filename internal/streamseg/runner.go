@@ -122,7 +122,7 @@ func (r *Runner) Step(ctx context.Context) (int, error) {
 		})
 	}
 
-	fresh := r.auto.Ingest(msgs)
+	fresh := r.auto.freshMessages(msgs)
 	if len(fresh) == 0 {
 		return 0, nil
 	}
@@ -134,15 +134,16 @@ func (r *Runner) Step(ctx context.Context) (int, error) {
 		// becomes an unbounded one (🎯T139).
 		slog.Warn("stream segmentation stopped: session spend ceiling reached",
 			"session", r.SessionID, "err", err)
+		r.auto.ingestFresh(fresh)
 		return 0, nil
 	}
 	if err != nil {
-		// A failed drip is not a lost drip: nothing was sealed, so the
-		// same messages are re-offered next Step. Returning the count
-		// consumed would advance a cursor that never moved.
 		return 0, fmt.Errorf("summariser: %w", err)
 	}
 
+	// A skipped or failed call leaves the cursor and open spans untouched
+	// so the same messages can be offered again on the next step.
+	r.auto.ingestFresh(fresh)
 	sealed := r.auto.Apply(ParseEvents(reply))
 	// Backstop: whatever the model declined to seal and has now held far
 	// too long (🎯T132.4). Persisted alongside the model's own seals so a

@@ -16,7 +16,7 @@ import (
 // cancelGrace bounds how long a cancelled mirror call may take to
 // return. The subprocesses below sleep far longer than this, so a call
 // that returns inside the grace can only have done so by giving up on
-// them. Comfortably above subprocessWaitDelay so a loaded CI runner
+// them. Comfortably above the command's pipe wait so a loaded CI runner
 // does not turn a correct implementation into a red build.
 const cancelGrace = 10 * time.Second
 

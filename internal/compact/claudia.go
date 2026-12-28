@@ -5,10 +5,12 @@ package compact
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/marcelocantos/claudia"
+	"github.com/marcelocantos/mnemo/internal/backgroundcmd"
 	"github.com/marcelocantos/mnemo/internal/store"
 )
 
@@ -52,9 +54,10 @@ func sanitizePrompt(s string) string {
 // Each call spawns a fresh Task; sessions are not reused across calls so
 // the summariser stays stateless and trivially terminable.
 type ClaudiaCaller struct {
-	workDir  string
-	model    string
-	provider claudia.Provider
+	workDir       string
+	model         string
+	provider      claudia.Provider
+	keychainCheck func() error
 }
 
 // ClaudiaCallerOpts configures a summariser Task caller.
@@ -137,6 +140,13 @@ func (c *ClaudiaCaller) Call(ctx context.Context, systemPrompt, userPrompt strin
 	combined := store.CompactorMarker + "\n\n" + systemPrompt + "\n\n" + userPrompt
 	combined = sanitizePrompt(combined)
 
+	check := c.keychainCheck
+	if check == nil {
+		check = backgroundcmd.CheckLoginKeychain
+	}
+	if err := check(); err != nil {
+		return LLMResult{}, errors.Join(ErrLLMUnavailable, err)
+	}
 	task := claudia.NewTask(c.taskConfig())
 
 	ch, err := task.Run(ctx, combined)

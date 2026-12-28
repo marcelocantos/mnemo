@@ -4,6 +4,7 @@
 package store
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -54,16 +55,20 @@ func TestImageDescriptionDisableAppliesWithoutRestart(t *testing.T) {
 	s.StartImageDescriber()
 	s.AwaitStartup()
 	count(0)
-	describeOneImage(s.writeDB, id, []byte("fixture image"), "image/png")
+	s.describeOneImage(id, []byte("fixture image"), "image/png")
 	count(0)
 	configure(false)
-	describeOneImage(s.writeDB, id, []byte("fixture image"), "image/png")
+	s.credentialCheck = func() error { return errors.New("login keychain is locked") }
+	s.describeOneImage(id, []byte("fixture image"), "image/png")
+	count(0) // A blocked launch leaves the image eligible for backfill.
+	s.credentialCheck = func() error { return nil }
+	s.describeOneImage(id, []byte("fixture image"), "image/png")
 	count(1) // The fixture executable failed; its attempt is recorded.
 	if _, err := s.writeDB.Exec(`DELETE FROM image_descriptions`); err != nil {
 		t.Fatal(err)
 	}
 	configure(true)
-	describeOneImage(s.writeDB, id, []byte("fixture image"), "image/png")
+	s.describeOneImage(id, []byte("fixture image"), "image/png")
 	count(0)
 	configure(false)
 	batch, err := claimPendingBatch(s.writeDB, 1)
@@ -71,6 +76,6 @@ func TestImageDescriptionDisableAppliesWithoutRestart(t *testing.T) {
 		t.Fatalf("claim before toggle: %v, %v", batch, err)
 	}
 	configure(true)
-	describeBatchAndStore(s.writeDB, batch)
+	s.describeBatchAndStore(batch)
 	count(0) // A toggle after claim must not strand the placeholder.
 }
